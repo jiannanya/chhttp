@@ -44,6 +44,88 @@ These are distinct measurements, and parser speedups do not imply equal
 end-to-end HTTP speedups. The new workloads check decoded data, event counts,
 trailers or frame contents as part of each timed run.
 
+## Follow-up optimization (2026-11-30)
+
+Compared with committed revision `d364200`, this update changes three portable
+CPU hot paths:
+
+- ASCII case-insensitive equality/prefix checks retain the exact-byte fast path,
+  then check the case bit and alphabet range once for mismatches. Punctuation,
+  NUL and non-ASCII bytes retain their original semantics.
+- WebSocket masking/unmasking processes eight bytes per XOR using `memcpy` loads
+  and stores, with a scalar tail. The repeated mask is built from bytes, so the
+  implementation does not require alignment, aliasing exceptions, a particular
+  byte order, CPU intrinsics or architecture flags. Both receive and client-send
+  paths use it; mask generation and frame validation remain unchanged.
+- HTTP chunk-size parsing uses the `from_chars` stopping position to identify
+  extensions, eliminating a separate delimiter scan. Empty/overflowed lengths,
+  invalid suffixes, extension controls, size limits and fragmented input remain
+  checked.
+
+Validation on macOS arm64: Release, ASan/UBSan and Release+LTO each pass **258**
+tests (213 functional, 35 stress, 10 property); TLS/compression disabled passes
+**241** (199/33/9). Windows/Linux and big-endian hardware were not executed.
+The disabled-feature build retains two existing unused-private-field warnings.
+New coverage exhausts all 65,536 byte pairs for equality and prefixes, checks
+WebSocket payload lengths 0–271 with zero/high-bit masks and shifted frame
+positions, and extends randomized socket round trips across eight-byte tails.
+Malformed chunk lengths and extension boundaries are also covered.
+
+Measurements use the unchanged `d364200` harness, Apple M4 Max (16 logical CPUs),
+macOS 26.1, Apple Clang 17, Release `-O3 -DNDEBUG`, TLS/compression enabled and LTO
+disabled. Both executables are warmed; order alternates over six rounds. Full
+suite scale is 5; focused parser/WebSocket scale is 10. No builds or tests for
+this task run concurrently with benchmarks. CPU below means user CPU per
+operation; kernel CPU is excluded. Parser results are not network speedups.
+
+| Case |Baseline ops/s | Candidate ops/s | Throughput | User CPU |
+|---|---:|---:|---:|---:|
+| parse request head (9 fields) | 1270490 | 1341582 | +5.6% | -5.3% |
+| HTTP parse 8-byte chunks | 49169340 | 50074058 | +1.8% | +0.0% |
+| stream Base64 encode 64 KiB | 50280 | 50294 | +0.0% | -0.0% |
+| Base64 decode 64 KiB | 34640 | 34697 | +0.2% | -0.2% |
+| SSE parse 256-byte events | 8764057 | 8780360 | +0.2% | -0.4% |
+| WebSocket parse masked 256-byte frames | 4836167 | 11173096 | +131.0% | -56.8% |
+| stream 32-byte chunks over TCP | 609674 | 620432 | +1.8% | -7.3% |
+| keep-alive requests (1 connection) | 28417 | 28342 | -0.3% | -0.9% |
+| requests over 8 connections | 86566 | 86746 | +0.2% | +1.1% |
+| requests over 64 connections | 103587 | 104852 | +1.2% | -0.3% |
+| static file 1024 KiB | 3024 | 3036 | +0.4% | -0.1% |
+| buffered echo 512 KiB | 5484 | 5500 | +0.3% | -1.6% |
+| routing across 193 routes | 27792 | 27917 | +0.5% | -1.5% |
+
+Small-stream throughput remains ahead (+1.8%), as does buffered echo (+0.3%).
+Keep-alive throughput measures -0.3%; eight-connection user CPU measures +1.1%.
+These small differences are retained rather than claiming every metric improved.
+
+
+The first candidate showed a 3.2% chunk-parser throughput loss (1.9% in a
+10-round follow-up). That result led to the delimiter-scan change above. Final
+focused measurements show +5.8% request-head throughput, +2.8% chunk parsing and
++130.6% WebSocket parsing; user CPU changes are -5.4%, -5.0% and -56.7% respectively.
+The chunk CPU figure is coarsely quantized by the harness's 0.001 us precision.
+
+Raw local results (ignored build artifacts):
+
+- `build-bench/performance-nov-final-full.json`: final complete suite.
+- `build-bench/performance-nov-final-focused.json`: final focused comparison.
+- `build-bench/performance-nov-full.json` and `performance-nov-chunked.json`:
+  initial candidate and its chunk-parser follow-up, retained for transparency.
+- `build-bench/performance-nov-manifest.json`: configuration and binary hashes.
+
+```sh
+python3 benchmarks/compare.py build-bench/baseline-d364200 \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 5 \
+  --output build-bench/performance-nov-final-full.json
+python3 benchmarks/compare.py build-bench/baseline-d364200 \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 10 \
+  --cases parse chunked websocket \
+  --output build-bench/performance-nov-final-focused.json
+```
+
+The October measurements below are historical; compare each result only against
+its paired baseline, rather than comparing absolute rates across dates.
+
 ## Implementation changes (2026-10-13)
 
 - TCP writes up to 16 KiB use libuv's portable `uv_try_write` on the owning loop. A completed

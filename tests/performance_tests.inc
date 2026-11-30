@@ -270,6 +270,11 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
     for (const auto &size_line : {std::string("1;v=" + std::string(16380, 'x')),
                                 std::string("1;v=" + std::string(16381, 'x')),
                                 std::string("fffffffffffffffff"),
+                                std::string("fffffffffffffffff;x=y"),
+                                std::string(""), std::string(";x=y"),
+                                std::string("1x;x=y"), std::string("0x1"),
+                                std::string("-1"), std::string("+1"),
+                                std::string(" 1"), std::string("1 ;x=y"),
                                 std::string("1;"), std::string("1;bad\nvalue")}) {
       chhttp::detail::ReadBuffer buffer;
       buffer.append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
@@ -477,4 +482,54 @@ TEST(buffered_body_growth_preserves_fragmented_bytes_limits_and_pipeline) {
     }
   };
   run().get();
+}
+
+TEST(ascii_case_comparison_preserves_all_byte_pairs) {
+  const auto fold = [](unsigned char ch) {
+    return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch;
+  };
+  for (unsigned left = 0; left < 256; ++left) {
+    for (unsigned right = 0; right < 256; ++right) {
+      const std::string lhs(1, static_cast<char>(left));
+      const std::string rhs(1, static_cast<char>(right));
+      const bool expected = fold(left) == fold(right);
+      CHECK(chhttp::detail::iequals(lhs, rhs) == expected);
+      CHECK(chhttp::detail::istarts_with(lhs + "tail", rhs) == expected);
+    }
+  }
+  CHECK(chhttp::detail::iequals("", ""));
+  CHECK(!chhttp::detail::iequals("a", "aa"));
+  CHECK(!chhttp::detail::istarts_with("a", "aa"));
+  CHECK(chhttp::detail::istarts_with("anything", ""));
+}
+
+TEST(websocket_mask_word_tails_and_unaligned_frames) {
+  for (std::size_t length = 0; length < 272; ++length) {
+    std::string payload(length, '\0');
+    for (std::size_t i = 0; i < length; ++i)
+      payload[i] = static_cast<char>(i * 31 + length);
+    for (const auto mask : {std::array<unsigned char, 4>{0, 0, 0, 0},
+                           std::array<unsigned char, 4>{0xff, 0x80, 1, 0x7f}}) {
+      std::string frame(1, static_cast<char>(0x82));
+      if (length < 126) frame.push_back(static_cast<char>(0x80 | length));
+      else {
+        frame.push_back(static_cast<char>(0xfe));
+        frame.push_back(static_cast<char>(length >> 8));
+        frame.push_back(static_cast<char>(length));
+      }
+      frame.append(reinterpret_cast<const char *>(mask.data()), mask.size());
+      for (std::size_t i = 0; i < length; ++i)
+        frame.push_back(static_cast<char>(static_cast<unsigned char>(payload[i]) ^ mask[i % 4]));
+      // Two frames exercise both the initial alignment and a shifted cursor.
+      chhttp::detail::ReadBuffer buffer;
+      buffer.append_view(frame + frame);
+      auto channel = chhttp::detail::make_websocket_channel(
+          {}, std::move(buffer), false, {}, std::chrono::seconds(5));
+      for (int i = 0; i < 2; ++i) {
+        auto message = channel->read().get();
+        CHECK(message && message->data == payload &&
+              message->type == chhttp::WebSocket::MessageType::binary);
+      }
+    }
+  }
 }

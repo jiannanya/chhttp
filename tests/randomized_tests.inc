@@ -248,7 +248,7 @@ TEST(property_websocket_binary_frames_round_trip_length_boundaries) {
   CHECK(server.start("127.0.0.1", 0));
   auto connected = chhttp::AsyncWebSocketClient::connect("ws://127.0.0.1:" + std::to_string(server.port()) + "/").get();
   CHECK(connected);
-  for (std::size_t length : {0, 1, 124, 125, 126, 127, 65534, 65535, 65536, 131072}) {
+  for (std::size_t length : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 124, 125, 126, 127, 65534, 65535, 65536, 131072}) {
     property_case = length;
     auto payload = random_bytes(random, length);
     CHECK((*connected)->send_binary(std::as_bytes(std::span(payload))).get());

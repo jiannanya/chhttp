@@ -19,6 +19,26 @@
 namespace chhttp::detail {
 namespace {
 
+// memcpy permits unaligned payloads without aliasing violations. Constructing
+// the repeated key from bytes keeps this identical on either byte order.
+void apply_websocket_mask(std::string &payload,
+                          const std::array<unsigned char, 4> &mask) noexcept {
+  std::uint64_t key;
+  std::array<unsigned char, 8> repeated{};
+  std::memcpy(repeated.data(), mask.data(), 4);
+  std::memcpy(repeated.data() + 4, mask.data(), 4);
+  std::memcpy(&key, repeated.data(), sizeof(key));
+  std::size_t offset = 0;
+  for (; payload.size() - offset >= sizeof(key); offset += sizeof(key)) {
+    std::uint64_t word;
+    std::memcpy(&word, payload.data() + offset, sizeof(word));
+    word ^= key;
+    std::memcpy(payload.data() + offset, &word, sizeof(word));
+  }
+  for (; offset < payload.size(); ++offset)
+    payload[offset] ^= static_cast<char>(mask[offset % 4]);
+}
+
 struct ParsedHead {
   // Borrows the head bytes, so a caller must finish with the fields before it
   // advances the read buffer. Every other member owns its storage.
@@ -593,19 +613,22 @@ Task<Result<std::string>> read_body(
         fragmented_line = std::move(*line);
         size_text = fragmented_line;
       }
-      const auto extension = size_text.find(';');
-      if (extension != std::string_view::npos) {
-        const auto extension_text = size_text.substr(extension + 1);
+      std::uint64_t size = 0;
+      const auto *size_end = size_text.data() + size_text.size();
+      const auto conversion = std::from_chars(
+          size_text.data(), size_end, size, 16);
+      if (size_text.empty() || conversion.ec != std::errc{})
+        co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
+      // from_chars already locates the first non-hex byte. Inspect its suffix
+      // directly instead of scanning the size line a second time for ';'.
+      if (conversion.ptr != size_end) {
+        if (*conversion.ptr != ';')
+          co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
+        const std::string_view extension_text(
+            conversion.ptr + 1, static_cast<std::size_t>(size_end - conversion.ptr - 1));
         if (extension_text.empty() || !valid_header_value(extension_text))
           co_return ErrorInfo{Error::protocol, "Invalid chunk extension"};
-        size_text = size_text.substr(0, extension);
       }
-      std::uint64_t size = 0;
-      const auto conversion = std::from_chars(
-          size_text.data(), size_text.data() + size_text.size(), size, 16);
-      if (size_text.empty() || conversion.ec != std::errc{} ||
-          conversion.ptr != size_text.data() + size_text.size())
-        co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
       // All borrowed bytes have been inspected before consume can release a
       // large buffer. Fragmented lines were already consumed by read_line.
       if (buffered_end != std::string_view::npos) buffer.consume(buffered_end + 2);
@@ -1002,8 +1025,7 @@ public:
       std::string payload = buffer_.substr(cursor, static_cast<std::size_t>(length));
       buffer_.consume(cursor + static_cast<std::size_t>(length));
       if (masked) {
-        for (std::size_t index = 0; index < payload.size(); ++index)
-          payload[index] ^= static_cast<char>(mask[index % 4]);
+        apply_websocket_mask(payload, mask);
       }
 
       if (opcode == 8) {
@@ -1148,8 +1170,7 @@ private:
       std::random_device random;
       for (auto &byte : mask) byte = static_cast<unsigned char>(random());
       frame.append(reinterpret_cast<const char *>(mask.data()), mask.size());
-      for (std::size_t index = 0; index < payload.size(); ++index)
-        payload[index] ^= static_cast<char>(mask[index % 4]);
+      apply_websocket_mask(payload, mask);
     }
     if (payload.size() <= 64 * 1024) {
       frame += payload;

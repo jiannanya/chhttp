@@ -942,9 +942,11 @@ bool iequals(std::string_view lhs, std::string_view rhs) noexcept {
     auto left = static_cast<unsigned char>(lhs[index]);
     auto right = static_cast<unsigned char>(rhs[index]);
     if (left == right) continue;
-    if (left >= 'A' && left <= 'Z') left = static_cast<unsigned char>(left + ('a' - 'A'));
-    if (right >= 'A' && right <= 'Z') right = static_cast<unsigned char>(right + ('a' - 'A'));
-    if (left != right) return false;
+    // A case-only mismatch differs by bit 5 and must still be a letter:
+    // punctuation such as '[' and '{' must never compare equal.
+    if ((left ^ right) != 0x20) return false;
+    const auto folded = static_cast<unsigned char>(left | 0x20);
+    if (folded < 'a' || folded > 'z') return false;
   }
   return true;
 }
@@ -955,9 +957,11 @@ bool istarts_with(std::string_view value, std::string_view prefix) noexcept {
     auto left = static_cast<unsigned char>(prefix[index]);
     auto right = static_cast<unsigned char>(value[index]);
     if (left == right) continue;
-    if (left >= 'A' && left <= 'Z') left = static_cast<unsigned char>(left + ('a' - 'A'));
-    if (right >= 'A' && right <= 'Z') right = static_cast<unsigned char>(right + ('a' - 'A'));
-    if (left != right) return false;
+    // A case-only mismatch differs by bit 5 and must still be a letter:
+    // punctuation such as '[' and '{' must never compare equal.
+    if ((left ^ right) != 0x20) return false;
+    const auto folded = static_cast<unsigned char>(left | 0x20);
+    if (folded < 'a' || folded > 'z') return false;
   }
   return true;
 }
