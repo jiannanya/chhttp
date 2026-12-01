@@ -1,9 +1,32 @@
 #include "detail.hpp"
 
 #include <charconv>
+#include <cstring>
 #include <mutex>
 
 namespace chhttp {
+
+namespace {
+// Linear scan of nonempty input. memcpy allows unaligned reads; testing
+// whether either XOR contains a zero byte works on either byte order.
+std::size_t line_end(std::string_view bytes) noexcept {
+  if (bytes.front() == '\r' || bytes.front() == '\n') return 0;
+  constexpr std::uint64_t ones = 0x0101010101010101ull;
+  constexpr std::uint64_t highs = 0x8080808080808080ull;
+  std::size_t offset = 0;
+  for (; bytes.size() - offset >= 8; offset += 8) {
+    std::uint64_t word;
+    std::memcpy(&word, bytes.data() + offset, sizeof(word));
+    const auto lf = word ^ (ones * '\n');
+    const auto cr = word ^ (ones * '\r');
+    if (((lf - ones) & ~lf & highs) || ((cr - ones) & ~cr & highs)) break;
+  }
+  // Locate the first delimiter in the matching word, or inspect the short tail.
+  for (; offset < bytes.size(); ++offset)
+    if (bytes[offset] == '\r' || bytes[offset] == '\n') return offset;
+  return std::string_view::npos;
+}
+} // namespace
 
 class SseParser::Impl {
 public:
@@ -127,7 +150,7 @@ public:
         if (bytes.front() == '\n') bytes.remove_prefix(1);
         if (bytes.empty()) break;
       }
-      const auto end = bytes.find_first_of("\r\n");
+      const auto end = line_end(bytes);
       const auto count = end == std::string_view::npos ? bytes.size() : end;
       if (count > options.max_line_size ||
           line.size() > options.max_line_size - count) {

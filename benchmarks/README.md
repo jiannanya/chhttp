@@ -31,7 +31,11 @@ Failures and missing measurements stop the comparison.
 | `parse` | HTTP request headers, including query decoding |
 | `chunked` | Buffered 8-byte HTTP chunks with trailers |
 | `encoding` | 64 KiB binary streaming Base64 encode and Base64 decode |
-| `sse` | Batches of 256-byte SSE events |
+| `sse` | Formatting and parsing 256-byte SSE events |
+| `sse-format` | Formatting only, with type, ID and retry metadata |
+| `url-decode` | Escaped query decoding with percent escapes and plus signs |
+| `multipart` | Automatic boundaries and 16-part small/large buffered forms |
+| `event-matrix`, `event-batch` | SSE sizes, LF/CR/CRLF endings, fragmentation and batching |
 | `websocket` | Buffered masked 256-byte binary WebSocket frames |
 | `streaming` | 32-byte chunked response writes over loopback TCP |
 | `keep-alive`, `1-conn`, `8-conn`, `64-conn` | TCP request round trips |
@@ -43,6 +47,287 @@ client and server CPU in one process; wall time also includes kernel scheduling.
 These are distinct measurements, and parser speedups do not imply equal
 end-to-end HTTP speedups. The new workloads check decoded data, event counts,
 trailers or frame contents as part of each timed run.
+
+## Iteration study (2026-12-01)
+
+This comparison starts from the **working tree delivered at the end of the
+November 30 second pass**, including its uncommitted URL/SSE-format/StreamWriter
+changes. It is not a comparison against bare `c5a9bbc`. Original sources and the
+starting patch are retained with the measurements. Both final executables use
+the same expanded benchmark harness.
+
+Retained changes:
+
+- SSE line scanning uses portable eight-byte loads through `memcpy`, detecting
+  CR/LF with unsigned word operations and locating the first match in byte order.
+  A blank-line fast path and scalar tail serve tiny inputs without separate
+  per-feed strategies. Loads stay within the input and scanning is linear,
+  including CR-only batches. Parsing, limits, BOM handling and fragment ownership
+  remain unchanged; no alignment or byte-order assumptions are added.
+- Header-value validation uses an unsigned-byte reduction, allowing compiler
+  vectorization without intrinsics. TAB, visible ASCII and obs-text acceptance
+  is unchanged; all 256 byte values and vector/tail boundaries are tested.
+- Percent-escape decoding uses a constant 256-byte hex lookup table with explicit
+  invalid-byte rejection. It preserves both plus modes, binary output and errors.
+- Buffered multipart construction counts its complete wire size with overflow
+  checks, reserves once, and appends fields, escaped parameters and binary content
+  directly. It avoids temporary payload copies and repeated buffer growth while
+  preserving CR/LF removal in quoted parameters and filtering invalid headers.
+- Masked WebSocket receive frames copy and unmask in the same traversal, before
+  consuming the borrowed read buffer. Returned payloads still own their storage;
+  outgoing masks retain in-place handling with the same byte-order-independent
+  `memcpy` implementation. Existing tail/alignment, binary, fragmented-frame and
+  socket round-trip tests exercise both paths.
+- Automatic multipart boundaries use `to_chars` instead of stream formatting.
+  The thread-local generator and two random draws are unchanged; hexadecimal
+  output is locale independent.
+
+No public interfaces, producer flush semantics, transport fairness, TLS or
+compression settings are changed. All code remains standard C++ over the
+existing portable libuv layer. No architecture-specific compiler flags are added.
+
+### Paired results
+
+macOS 26.1, M4 Max arm64 (16 logical CPUs), Apple Clang 17, Release
+`-O3 -DNDEBUG`, TLS/compression on, LTO off. Six alternating rounds at scale 3,
+with warmups. CPU means user CPU per operation, excluding system CPU. No task
+builds, tests or sampling ran concurrently with timing. This remains a shared
+host; small differences and network results require caution.
+
+| Case | Baseline ops/s | Candidate ops/s | Throughput | User CPU |
+|---|---:|---:|---:|---:|
+| parse request head (9 fields) | 1200744 | 1254358 | +4.5% | -4.3% |
+| HTTP parse 8-byte chunks | 43878886 | 43243986 | -1.4% | +0.0% |
+| stream Base64 encode 64 KiB | 48912 | 48959 | +0.1% | -0.1% |
+| Base64 decode 64 KiB | 33866 | 34384 | +1.5% | -1.6% |
+| URL decode escaped query | 214912 | 259970 | +21.0% | -17.3% |
+| SSE format 256-byte events | 9614154 | 9583884 | -0.3% | +0.5% |
+| SSE parse 256-byte events | 8445555 | 15953368 | +88.9% | -46.8% |
+| WebSocket parse masked 256-byte frames | 10795993 | 12083054 | +11.9% | -10.8% |
+| stream 32-byte chunks over TCP | 647398 | 643340 | -0.6% | +4.7% |
+| keep-alive requests (1 connection) | 28492 | 28935 | +1.6% | -0.4% |
+| requests over 8 connections | 84688 | 84714 | +0.0% | -0.8% |
+| requests over 64 connections | 103058 | 103658 | +0.6% | +0.1% |
+| static file 1024 KiB | 3072 | 3070 | -0.0% | -0.9% |
+| buffered echo 512 KiB | 5779 | 5816 | +0.6% | -0.8% |
+| routing across 193 routes | 28200 | 28133 | -0.2% | +0.3% |
+| multipart automatic boundary | 2139070 | 6725223 | +214.4% | -68.2% |
+| multipart build 16 x 256 bytes | 246772 | 692846 | +180.8% | -64.4% |
+| multipart build 16 x 65536 bytes | 12216 | 29078 | +138.0% | -56.6% |
+
+The retained version improves request-head parsing by 4.5%, escaped URL decoding
+by 21.0%, SSE parsing by 88.9%, WebSocket parsing by 11.9%, and multipart
+construction by 138.0%–214.4%. Buffered echo is +0.6% with -0.8% user CPU.
+Full-suite negative throughput results remain visible: chunk parsing -1.4%,
+SSE formatting -0.3%, small streaming -0.6%, routing -0.2% and static files
+-0.0% after rounding. Small-stream user CPU is +4.7%, while total user+system
+CPU is essentially unchanged (-0.0%). A longer streaming repeat is recorded
+separately below. Network gains vary between paired runs and are not attributed
+solely to these local changes.
+
+The final streaming repeat uses the exact same executables for 12 alternating
+rounds at scale 20 (`final-stream-long.json`). Throughput is +0.6%, user CPU
++0.4%, and total user+system CPU -0.6%. The short-run +4.7% user-CPU
+increase did not reproduce at that magnitude. These results support near-parity
+for small streaming, not an additional CPU-saving claim.
+
+The earlier pre-fix WebSocket result (-8.1%) and streaming repeat are retained in
+`final-transport-recheck.json`. Fusing copy/unmask subsequently measured +7.8%
+WebSocket throughput in eight long rounds (`fused-mask.json`) and +11.9% in the
+final full suite. These are distinct executable versions; the negative result
+was investigated and corrected rather than discarded.
+
+The final separate event matrix uses eight rounds at scale 5: four payload sizes
+(0/32/256/4096), three line endings and whole versus 31-byte fragments, plus nine
+batched cases (the standard SSE case is repeated alongside them). Complete
+4 KiB events improve +180.5% to +182.6%; 256-byte batches improve
++123.4% to +134.3%. Empty batches range from -0.3% to +1.5%.
+Nonempty 31-byte-fragment cases improve +1.6% to +28.8%, with the 256-byte and
+4 KiB cases all above +21%. Empty-event matrix cases range from -3.2% to +1.5%;
+they are not claimed as improvements. The previous run of the same implementation measured
+those empty cases +0.1% to +10.3% (`universal-tail.json`), so their direction is not
+stable across runs. This matrix exposed the earlier CR-batch and fragment
+regressions and led to replacing the specialized scanner with one word loop.
+
+For the 16-part multipart cases, returned body capacity was 6,399 versus 6,319
+bytes (6,318-byte output), and 1,050,879 versus 1,050,799 bytes (1,050,798-byte
+output). Final retained capacity is essentially unchanged: these measurements
+do not demonstrate a large RSS reduction. The gains come from avoiding temporary
+payload strings, intermediate growth/copies and formatting overhead.
+
+### Experiments and stopping rationale
+
+Intermediate experiments use their immediate reference unless explicitly marked
+as task-start or final results. References differ between rows; percentages
+from separate rows must not be added.
+
+| Experiment | Observation | Decision |
+|---|---|---|
+| Unbounded LF then CR search | +97% SSE throughput, but CR-only batches can rescan quadratically | Reject |
+| Bounded 128-byte search | +75.8% on 256-byte SSE events | Superseded after fragment checks |
+| Blank/short-line paths | +80.1% on 256-byte events; empty-event cases near baseline | Refine |
+| Header-value reduction | +5.0% head parsing; +0.3% keep-alive | Keep |
+| Base64 pre-shifted tables | -1.8% decode throughput | Revert |
+| URL hex lookup | +8.8% escaped decode; -0.3% head parsing | Keep |
+| Header-name reduction | +2.0% initially, +0.9% in eight longer rounds | Revert: marginal |
+| Multipart direct appends | +99.4% small fields, +36.1% large fields | Keep |
+| Multipart capacity reservation | Further +7.1% small, +69.5% large | Keep |
+| Direct parameter escaping | Further +27.4% small, +0.6% large | Keep |
+| SSE 512-byte windows | +9.1% main SSE case, but -23.8% tiny CR batches | Revert |
+| Skip request-line header counting | -0.4% head parsing in eight longer rounds | Revert |
+| Boundary `to_chars` | +119.5% automatic-boundary small forms | Keep |
+| Word scan with a separate short-input strategy | 4 KiB whole events -9.4% to -9.9% vs bounded scan | Revert this variant |
+| Full batch-matrix check | Initial bounded scanner regressed empty CR/CRLF batches by 10–13% | Refine before accepting |
+| Eight-byte prefix and caller short path | Repairs empty batches; long repeats still expose 1–5% fragment overhead | Refine |
+| Choose specialized scan loop once per feed | Initially fragment -1.8% to +3.5%; later full repeat reached -6.7% | Replace |
+| Final WebSocket repeat | -8.1% vs starting build in eight long rounds | Continue instead of stopping |
+| Fused WebSocket copy/unmask | +7.8% throughput, -7.5% user CPU vs starting build | Keep |
+| Unified word scan without short/long strategy split | Against task start, 256/4096-byte fragments +29% to +46%; tiny cases -2% to -4.5% | Refine blank-line handling |
+| Word scan with blank-line fast path and scalar tail | Final nonempty fragments +1.6% to +28.8%; empty batches -0.3% to +1.5% | Keep; tiny whole/fragment cases remain mixed |
+
+Two-second process samples collected during the iteration show header parsing
+still spends substantial time in allocation/free and parsing. Multipart samples
+are dominated by output copying and the benchmark's own `memcmp` correctness
+check; that check must not be mistaken for library overhead. Streaming samples
+are dominated by socket writes, event waits and synchronization (including idle
+worker waits), rather than another large serialization hot spot. These samples
+are qualitative, not precise CPU percentages.
+
+The stopping judgment is **diminishing returns for the tested portable, API-
+preserving local changes**, not a proof of an absolute optimum. Several remaining
+micro-optimizations either failed longer repeats or traded one input's gain for
+another's regression. Larger directions—borrowed header APIs, changed buffering
+or latency policies, platform-specific I/O/SIMD, and allocator redesign—require
+separate ownership, memory, latency and platform evaluations. TLS/compression
+throughput and all possible application workloads are not exhaustively covered.
+Windows/Linux, x86 and big-endian targets were not run. No claim that those
+platforms or every workload is at its limit is made.
+
+### Validation and reproduction
+
+Release, ASan+UBSan and Release+LTO each pass **264 tests** (219 functional,
+35 stress, 10 property). Disabling TLS and compression passes **247** (205/33/9).
+New coverage includes all-byte header validation at vector/tail boundaries,
+all-byte percent-escape validity, SSE word/tail and line-limit edges under
+fragmentation, all SSE byte values at eight alignments, 10,000 CR-only events,
+and binary multipart data with escaped metadata, ignored headers and empty forms. Existing randomized protocol tests
+also pass. Optional-feature-disabled builds retain two pre-existing unused-field
+warnings in the streaming decoder.
+One ASan stress run failed while establishing a WebSocket connection during a
+host-load spike (load average 96.75); no payload comparison or sanitizer report
+failed. The targeted case, three serial full stress repeats, and then the full
+ASan suite passed. This is retained in `asan-high-load-failure.log`; the load
+observation is not a conclusive diagnosis of the transient failure.
+
+Raw records are under ignored `build-bench/iterations-dec/`: `final-full.json`,
+`final-events.json`, `final-stream-long.json`, `manifest.json`, individual
+experiment JSON/text files, and `*-sample.txt` profiles. `starting.patch` and `*.original.cpp` preserve the
+baseline sources; `baseline-final-harness` is its rebuilt executable. The
+manifest records final hashes, settings and test counts.
+
+```sh
+python3 benchmarks/compare.py build-bench/iterations-dec/baseline-final-harness \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 3 \
+  --output build-bench/iterations-dec/final-full.json
+python3 benchmarks/compare.py build-bench/iterations-dec/baseline-final-harness \
+  build-bench/chhttp_benchmarks --rounds 8 --scale 5 \
+  --cases event-matrix event-batch sse \
+  --output build-bench/iterations-dec/final-events.json
+python3 benchmarks/compare.py build-bench/iterations-dec/baseline-final-harness \
+  build-bench/chhttp_benchmarks --rounds 12 --scale 20 --cases streaming \
+  --output build-bench/iterations-dec/final-stream-long.json
+```
+
+## URL decoding, SSE formatting and stream forwarding (2026-11-30, second pass)
+
+Baseline is committed revision `c5a9bbc`, including the first November pass below.
+Both binaries include the new correctness-checked URL/SSE workloads. Existing
+workloads are unchanged (`sse` now selects formatting as well as parsing).
+
+- Escaped URL decoding writes directly into a string sized to the encoded input,
+  then shrinks to the decoded length. This avoids repeated capacity checks and
+  terminator writes. Unescaped values retain the existing direct-copy path;
+  binary bytes, plus-sign modes and malformed escape errors are preserved.
+- SSE formatting reserves the complete output once with checked size arithmetic,
+  including multiline prefixes and optional fields, and appends metadata directly
+  without concatenation temporaries. Input newline separators are replaced by
+  formatted line terminators, so capacity accounting excludes those original
+  separators. Empty/trailing lines, NUL bytes and zero/negative retry values retain
+  their existing wire representation.
+- StreamWriter forwards the sink's owning write/flush task directly instead of
+  allocating a second coroutine. The byte-span overload delegates without a
+  wrapper too. Synchronous copy/sink exceptions are captured in a failed task,
+  preserving await/get error delivery; empty writers still return false.
+
+These changes use standard C++ without platform-specific APIs or CPU instructions.
+No transport, scheduling, public-interface or TLS/compression behavior changes.
+
+The final test matrix passes **261** tests each in Release, ASan/UBSan and LTO
+(216 functional + 35 stress + 10 property), and **244** with TLS/compression off
+(202 + 33 + 9). New regression cases cover all byte values in escaped URL output,
+plus modes, malformed/truncated escapes, embedded NULs, multiline and empty SSE
+data, optional metadata and 10,000 consecutive newline separators. Existing
+randomized URL round trips and SSE parsing tests also pass. Forwarding tests cover
+suspended binary/string writes with mutated caller storage, default writers,
+flush, and both synchronous and asynchronous sink exceptions. Windows/Linux were
+not executed.
+
+Final paired measurements: Apple M4 Max, macOS 26.1 arm64, Apple Clang 17,
+Release `-O3 -DNDEBUG`, TLS/compression on, LTO off. Six alternating rounds,
+scale 3, with warmups and no concurrent task builds/tests. CPU means user CPU per
+operation. These are workload-specific results, not universal HTTP speedups.
+
+| Case |Baseline ops/s | Candidate ops/s | Throughput | User CPU |
+|---|---:|---:|---:|---:|
+| parse request head (9 fields) | 1276753 | 1280718 | +0.3% | -0.3% |
+| HTTP parse 8-byte chunks | 48875328 | 48172563 | -1.4% | +5.0% |
+| stream Base64 encode 64 KiB | 49431 | 49458 | +0.1% | -0.0% |
+| Base64 decode 64 KiB | 34620 | 34582 | -0.1% | +0.0% |
+| URL decode escaped query | 79192 | 209248 | +164.2% | -62.2% |
+| SSE format 256-byte events | 7076769 | 9173641 | +29.6% | -22.7% |
+| SSE parse 256-byte events | 8247416 | 8329331 | +1.0% | -0.8% |
+| WebSocket parse masked 256-byte frames | 10470120 | 10520834 | +0.5% | -0.5% |
+| stream 32-byte chunks over TCP | 412603 | 397631 | -3.6% | -3.5% |
+| keep-alive requests (1 connection) | 26262 | 27020 | +2.9% | -1.3% |
+| requests over 8 connections | 83290 | 83640 | +0.4% | +1.3% |
+| requests over 64 connections | 96500 | 96408 | -0.1% | -1.0% |
+| static file 1024 KiB | 2884 | 2520 | -12.6% | +4.2% |
+| buffered echo 512 KiB | 5526 | 5458 | -1.2% | +1.0% |
+| routing across 193 routes | 27344 | 27805 | +1.7% | -1.8% |
+
+The final full suite shows substantial URL/SSE-format gains and small changes
+in most other CPU cases. It does **not** establish a universal throughput gain:
+streaming is -3.6% and static-file delivery is -12.6% in this run. The six longer
+streaming runs instead measured +6.2% throughput; user CPU improved in both
+comparisons (-3.5% full suite, -8.2% focused). Full-suite streaming ranged from
+326,764–550,991 ops/s for baseline and 363,880–496,620 for candidate.
+During the final run the 16-logical-CPU host reported load averages of
+51.19 / 40.10 / 23.91. This indicates substantial shared-host load, but does not
+prove that every negative difference is noise. Static delivery is rechecked below.
+Chunk-parser user time is rounded at 0.001 us resolution; its +5.0% CPU figure
+comes from a 0.020 to 0.021 us step. Echo throughput is -1.2%. These negative
+measurements are retained; no claim of zero regression is made.
+
+A six-round static-file recheck at scale 10 measured 2,994 to 3,018 ops/s
+(+0.8% throughput, +0.6% user CPU), saved in
+`build-bench/performance-next-static-final.json`. The full-suite loss did not
+repeat in this isolated comparison; both results remain reported.
+
+Raw data and executable hashes are retained locally in
+`build-bench/performance-next-final-full.json` and
+`build-bench/performance-next-manifest.json`. The earlier exploratory comparison
+is in `performance-next-focused.json`; it predates the exact multiline capacity
+correction. `performance-next-full.json` and `performance-next-recheck.json`
+precede task forwarding and retain the streaming regression that prompted it.
+Final long streaming runs are in `performance-next-stream-final.json` (six
+rounds, scale 10): +6.2% throughput and -8.2% user CPU. To reproduce the baseline, build
+`c5a9bbc` with the current benchmark harness before building the candidate.
+
+```sh
+python3 benchmarks/compare.py build-bench/baseline-c5a9bbc \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 3 \
+  --output build-bench/performance-next-final-full.json
+```
 
 ## Follow-up optimization (2026-11-30)
 

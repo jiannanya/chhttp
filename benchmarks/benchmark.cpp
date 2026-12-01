@@ -283,6 +283,112 @@ void benchmark_sse(std::size_t iterations) {
   measurement.report("SSE parse 256-byte events", static_cast<double>(count));
 }
 
+void benchmark_url_decode(std::size_t iterations) {
+  std::string plain;
+  for (int i = 0; i < 256; ++i) plain += "path segment/with+symbols?&=";
+  const auto encoded = chhttp::url_encode(plain, true);
+  Measurement measurement;
+  for (std::size_t i = 0; i < iterations; ++i) {
+    auto decoded = chhttp::url_decode(encoded, true);
+    require(decoded && *decoded == plain);
+  }
+  measurement.report("URL decode escaped query", static_cast<double>(iterations));
+}
+
+void benchmark_sse_format(std::size_t iterations) {
+  chhttp::SseEvent event{.data = std::string(256, 's'), .event = "update",
+                       .id = "42", .retry = std::chrono::milliseconds(1000)};
+  const std::string expected = "event: update\nid: 42\nretry: 1000\ndata: " + event.data + "\n\n";
+  Measurement measurement;
+  for (std::size_t i = 0; i < iterations; ++i)
+    require(chhttp::format_sse(event) == expected);
+  measurement.report("SSE format 256-byte events", static_cast<double>(iterations));
+}
+
+void benchmark_event_matrix(std::size_t iterations) {
+  for (std::size_t size : {0u, 32u, 256u, 4096u}) {
+    for (const std::string ending : {"\n", "\r", "\r\n"}) {
+      const std::string payload(size, 's');
+      const std::string wire = "data: " + payload + ending + ending;
+      for (bool fragmented : {false, true}) {
+        chhttp::SseParser parser;
+        std::size_t count = 0;
+        parser.on_message([&](const chhttp::SseEvent &event) {
+          require(event.data == payload);
+          ++count;
+        });
+        Measurement measurement;
+        for (std::size_t i = 0; i < iterations; ++i) {
+          if (fragmented) {
+            for (std::size_t offset = 0; offset < wire.size(); offset += 31)
+              require(!parser.feed(std::string_view(wire).substr(offset, 31)));
+          } else require(!parser.feed(wire));
+        }
+        require(count == iterations && !parser.finish());
+        const std::string name = "SSE " + std::to_string(size) + " bytes " +
+            (ending == "\n" ? "LF" : ending == "\r" ? "CR" : "CRLF") +
+            (fragmented ? " split31" : " whole");
+        measurement.report(name.c_str(), static_cast<double>(iterations));
+      }
+    }
+  }
+}
+
+void benchmark_event_batch(std::size_t iterations) {
+  for (std::size_t size : {0u, 32u, 256u}) {
+    for (const std::string ending : {"\n", "\r", "\r\n"}) {
+      const std::string payload(size, 's');
+      const std::string wire = "data: " + payload + ending + ending;
+      std::string batch;
+      for (int i = 0; i < 256; ++i) batch += wire;
+      std::size_t count = 0;
+      chhttp::SseParser parser;
+      parser.on_message([&](const auto &event) { require(event.data == payload); ++count; });
+      Measurement measurement;
+      for (std::size_t i = 0; i < iterations; ++i) require(!parser.feed(batch));
+      require(count == iterations * 256 && !parser.finish());
+      const auto label = "SSE batch " + std::to_string(size) + " bytes " +
+          (ending == "\n" ? "LF" : ending == "\r" ? "CR" : "CRLF");
+      measurement.report(label.c_str(), static_cast<double>(count));
+    }
+  }
+}
+
+void benchmark_multipart(std::size_t iterations) {
+  {
+    const chhttp::MultipartForm form{{.name = "field", .content = "small value"}};
+    Measurement measurement;
+    for (std::size_t i = 0; i < iterations * 10; ++i) {
+      const auto wire = chhttp::make_multipart(form);
+      const auto boundary = std::string_view(wire.first).substr(std::string_view("multipart/form-data; boundary=").size());
+      require(wire.first.starts_with("multipart/form-data; boundary=") &&
+              boundary.starts_with("chhttp-") && wire.second.find("small value") != std::string::npos);
+    }
+    measurement.report("multipart automatic boundary", static_cast<double>(iterations) * 10);
+  }
+  for (std::size_t size : {256u, 65536u}) {
+    chhttp::MultipartForm form;
+    for (int i = 0; i < 16; ++i)
+      form.push_back({.name = "field" + std::to_string(i), .filename = "payload.bin",
+                      .content_type = "application/octet-stream", .content = std::string(size, 'm')});
+    const auto expected = chhttp::make_multipart(form, "benchmark-boundary");
+    const auto parsed = chhttp::parse_multipart(expected.second, expected.first);
+    require(parsed && parsed->size() == form.size());
+    for (std::size_t i = 0; i < form.size(); ++i)
+      require((*parsed)[i].name == form[i].name && (*parsed)[i].filename == form[i].filename &&
+              (*parsed)[i].content == form[i].content);
+    const std::size_t repeats = size > 256 ? iterations / 16 : iterations;
+    Measurement measurement;
+    for (std::size_t i = 0; i < repeats; ++i) {
+      const auto wire = chhttp::make_multipart(form, "benchmark-boundary");
+      require(wire == expected);
+    }
+    const auto label = "multipart build 16 x " + std::to_string(size) + " bytes";
+    measurement.report(label.c_str(), static_cast<double>(repeats));
+    std::printf("    output size %zu capacity %zu bytes\n", expected.second.size(), expected.second.capacity());
+  }
+}
+
 void benchmark_chunked(std::size_t iterations) {
   std::string wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
   for (int i = 0; i < 4096; ++i) wire += "8\r\n12345678\r\n";
@@ -740,6 +846,11 @@ int main(int argc, char **argv) {
                 "  websocket    buffered masked WebSocket frame parsing\n"
                 "  streaming    small streamed chunks over TCP\n"
                 "  keep-alive   single-connection round trips\n"
+                "  event-matrix  SSE payload/ending/fragmentation matrix\n"
+                "  event-batch   SSE LF/CR/CRLF batched inputs\n"
+                "  multipart     small/large multipart construction\n"
+                "  url-decode   percent/plus decoding of escaped query values\n"
+                "  sse-format   format events with data, type, ID and retry\n"
                 "  1-conn       60k requests over 1 connection\n"
                 "  8-conn       60k requests over 8 connections\n"
                 "  64-conn      120k requests over 64 connections\n"
@@ -762,6 +873,11 @@ int main(int argc, char **argv) {
   };
   std::printf("chhttp benchmarks (scale %zu), peak resident %.1f MiB\n\n", scale,
               static_cast<double>(peak_resident_bytes()) / 1048576.0);
+  if (selected("event-batch")) benchmark_event_batch(1000 * scale);
+  if (selected("multipart")) benchmark_multipart(10000 * scale);
+  if (selected("event-matrix")) benchmark_event_matrix(20000 * scale);
+  if (selected("url-decode")) benchmark_url_decode(10000 * scale);
+  if (selected("sse-format")) benchmark_sse_format(1000000 * scale);
   if (selected("parse")) benchmark_parse(200000 * scale);
   if (selected("chunked")) benchmark_chunked(256 * scale);
   if (selected("encoding")) benchmark_encoding(2048 * scale);

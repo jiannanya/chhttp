@@ -100,23 +100,37 @@ bool Request::is_streaming_body() const noexcept {
   return static_cast<bool>(body_stream);
 }
 
+namespace {
+Task<bool> failed_stream_operation(std::exception_ptr error = {}) {
+  if (error) std::rethrow_exception(error);
+  co_return false;
+}
+} // namespace
+
 Task<bool> StreamWriter::write(std::string_view data) {
-  if (!sink_) {
-    co_return false;
+  try {
+    if (!sink_) return failed_stream_operation();
+    // Sink takes ownership before returning its eager task. Forward that task
+    // without allocating another coroutine for each producer write.
+    return sink_->write(std::string(data));
+  } catch (...) {
+    // Preserve delivery of synchronous sink/copy errors through Task::get/await.
+    return failed_stream_operation(std::current_exception());
   }
-  co_return co_await sink_->write(std::string(data));
 }
 
 Task<bool> StreamWriter::write(std::span<const std::byte> data) {
   const auto *ptr = reinterpret_cast<const char *>(data.data());
-  co_return co_await write(std::string_view(ptr, data.size()));
+  return write(std::string_view(ptr, data.size()));
 }
 
 Task<bool> StreamWriter::flush() {
-  if (!sink_) {
-    co_return false;
+  try {
+    if (!sink_) return failed_stream_operation();
+    return sink_->flush();
+  } catch (...) {
+    return failed_stream_operation(std::current_exception());
   }
-  co_return co_await sink_->flush();
 }
 
 bool StreamWriter::open() const noexcept { return sink_ && sink_->open(); }
@@ -244,31 +258,36 @@ Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
   if (value.find('%') == std::string_view::npos &&
       (!plus_as_space || value.find('+') == std::string_view::npos))
     return std::string(value);
-  std::string output;
-  output.reserve(value.size());
-  const auto hex_value = [](char ch) -> int {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-    return -1;
-  };
+  // Decoding never grows the input. Write into a sized buffer to avoid a
+  // capacity check and terminator update for each output byte.
+  std::string output(value.size(), '\0');
+  std::size_t written = 0;
+  static constexpr auto hex_values = [] {
+    std::array<unsigned char, 256> result{};
+    result.fill(0xff);
+    for (unsigned char ch = '0'; ch <= '9'; ++ch) result[ch] = ch - '0';
+    for (unsigned char ch = 'a'; ch <= 'f'; ++ch) result[ch] = ch - 'a' + 10;
+    for (unsigned char ch = 'A'; ch <= 'F'; ++ch) result[ch] = ch - 'A' + 10;
+    return result;
+  }();
   for (std::size_t index = 0; index < value.size(); ++index) {
     if (value[index] == '%') {
       if (index + 2 >= value.size())
         return ErrorInfo{Error::invalid_url, "Truncated percent escape"};
-      const int high = hex_value(value[index + 1]);
-      const int low = hex_value(value[index + 2]);
-      if (high < 0 || low < 0) {
+      const int high = hex_values[static_cast<unsigned char>(value[index + 1])];
+      const int low = hex_values[static_cast<unsigned char>(value[index + 2])];
+      if ((high | low) > 15) {
         return ErrorInfo{Error::invalid_url, "Invalid percent escape"};
       }
-      output.push_back(static_cast<char>((high << 4) | low));
+      output[written++] = static_cast<char>((high << 4) | low);
       index += 2;
     } else if (plus_as_space && value[index] == '+') {
-      output.push_back(' ');
+      output[written++] = ' ';
     } else {
-      output.push_back(value[index]);
+      output[written++] = value[index];
     }
   }
+  output.resize(written);
   return output;
 }
 
@@ -363,15 +382,12 @@ bool valid_multipart_boundary(std::string_view boundary) noexcept {
   });
 }
 
-std::string quote_multipart_parameter(std::string_view value) {
-  std::string quoted;
-  quoted.reserve(value.size());
+void append_multipart_parameter(std::string &quoted, std::string_view value) {
   for (const char ch : value) {
     if (ch == '\r' || ch == '\n') continue;
     if (ch == '\\' || ch == '"') quoted.push_back('\\');
     quoted.push_back(ch);
   }
-  return quoted;
 }
 
 } // namespace
@@ -478,28 +494,84 @@ std::pair<std::string, std::string>
 make_multipart(const MultipartForm &parts, std::string boundary) {
   if (!valid_multipart_boundary(boundary)) boundary = detail::random_boundary();
   std::string body;
+  std::size_t capacity = 0;
+  const auto add_size = [&](std::size_t size) {
+    if (size > body.max_size() - capacity)
+      throw std::length_error("Multipart body is too large");
+    capacity += size;
+  };
+  const auto parameter_size = [&](std::string_view value) {
+    for (char ch : value) {
+      if (ch == '\r' || ch == '\n') continue;
+      add_size(ch == '\\' || ch == '"' ? 2 : 1);
+    }
+  };
+  add_size(boundary.size());
+  add_size(6); // closing delimiter
   for (const auto &part : parts) {
-    body += "--" + boundary + "\r\n";
-    body += "Content-Disposition: form-data; name=\"" +
-            quote_multipart_parameter(part.name) + "\"";
-    if (!part.filename.empty())
-      body += "; filename=\"" + quote_multipart_parameter(part.filename) +
-              "\"";
+    add_size(boundary.size());
+    add_size(4);
+    add_size(std::string_view("Content-Disposition: form-data; name=\"").size());
+    parameter_size(part.name);
+    add_size(3); // quote and CRLF
+    if (!part.filename.empty()) {
+      add_size(std::string_view("; filename=\"").size());
+      parameter_size(part.filename);
+      add_size(1);
+    }
+    if (!part.content_type.empty()) {
+      add_size(16);
+      add_size(part.content_type.size());
+    }
+    for (const auto &[name, value] : part.headers) {
+      if (!detail::iequals(name, "Content-Disposition") &&
+          !detail::iequals(name, "Content-Type") &&
+          detail::valid_header_name(name) && detail::valid_header_value(value)) {
+        add_size(name.size());
+        add_size(value.size());
+        add_size(4);
+      }
+    }
+    add_size(4);
+    add_size(part.content.size());
+  }
+  body.reserve(capacity);
+  for (const auto &part : parts) {
+    body.append("--");
+    body.append(boundary);
+    body.append("\r\n");
+    body.append("Content-Disposition: form-data; name=\"");
+    append_multipart_parameter(body, part.name);
+    body.push_back('"');
+    if (!part.filename.empty()) {
+      body.append("; filename=\"");
+      append_multipart_parameter(body, part.filename);
+      body.push_back('"');
+    }
     body += "\r\n";
     if (!part.content_type.empty()) {
-      body += "Content-Type: " + part.content_type + "\r\n";
+      body.append("Content-Type: ");
+      body.append(part.content_type);
+      body.append("\r\n");
     }
     for (const auto &[name, value] : part.headers) {
       if (!detail::iequals(name, "Content-Disposition") &&
           !detail::iequals(name, "Content-Type") &&
           detail::valid_header_name(name) &&
           detail::valid_header_value(value)) {
-        body += name + ": " + value + "\r\n";
+        body.append(name);
+        body.append(": ");
+        body.append(value);
+        body.append("\r\n");
       }
     }
-    body += "\r\n" + part.content + "\r\n";
+    body.append("\r\n");
+    body.append(part.content);
+    body.append("\r\n");
   }
-  body += "--" + boundary + "--\r\n";
+  body.append("--");
+  body.append(boundary);
+  body.append("--\r\n");
   return {"multipart/form-data; boundary=" + boundary, std::move(body)};
 }
 
@@ -912,9 +984,41 @@ Result<std::string> digest_auth(
 
 std::string format_sse(const SseEvent &event) {
   std::string output;
-  if (!event.event.empty()) output += "event: " + event.event + "\n";
-  if (!event.id.empty()) output += "id: " + event.id + "\n";
-  if (event.retry) output += "retry: " + std::to_string(event.retry->count()) + "\n";
+  // Reserve the data and its line prefixes up front. Checked additions retain
+  // string's length_error behavior instead of wrapping for oversized inputs.
+  std::size_t capacity = 1;
+  const auto add = [&](std::size_t size) {
+    if (size > output.max_size() - capacity)
+      throw std::length_error("SSE event is too large");
+    capacity += size;
+  };
+  const auto newlines = static_cast<std::size_t>(
+      std::count(event.data.begin(), event.data.end(), '\n'));
+  add(event.data.size() - newlines);
+  const auto lines = newlines + 1;
+  if (lines > (output.max_size() - capacity) / 7)
+    throw std::length_error("SSE event is too large");
+  add(lines * 7);
+  if (!event.event.empty()) { add(8); add(event.event.size()); }
+  if (!event.id.empty()) { add(5); add(event.id.size()); }
+  const auto retry = event.retry ? std::to_string(event.retry->count()) : std::string{};
+  if (event.retry) { add(8); add(retry.size()); }
+  output.reserve(capacity);
+  if (!event.event.empty()) {
+    output.append("event: ");
+    output.append(event.event);
+    output.push_back('\n');
+  }
+  if (!event.id.empty()) {
+    output.append("id: ");
+    output.append(event.id);
+    output.push_back('\n');
+  }
+  if (event.retry) {
+    output.append("retry: ");
+    output.append(retry);
+    output.push_back('\n');
+  }
   std::size_t start = 0;
   do {
     const auto end = event.data.find('\n', start);
@@ -1007,9 +1111,14 @@ std::vector<std::string> split_tokens(std::string_view value, char separator) {
 
 std::string random_boundary() {
   static thread_local std::mt19937_64 generator(std::random_device{}());
-  std::ostringstream stream;
-  stream << "chhttp-" << std::hex << generator() << generator();
-  return stream.str();
+  std::array<char, 32> digits{};
+  const auto first = std::to_chars(digits.data(), digits.data() + digits.size(), generator(), 16);
+  const auto second = std::to_chars(first.ptr, digits.data() + digits.size(), generator(), 16);
+  std::string result;
+  result.reserve(7 + static_cast<std::size_t>(second.ptr - digits.data()));
+  result.append("chhttp-");
+  result.append(digits.data(), static_cast<std::size_t>(second.ptr - digits.data()));
+  return result;
 }
 
 namespace {
@@ -1212,15 +1321,7 @@ constexpr std::array<bool, 256> make_token_character_table() {
   return table;
 }
 
-constexpr std::array<bool, 256> make_field_value_character_table() {
-  std::array<bool, 256> table{};
-  for (std::size_t code = 0; code < table.size(); ++code)
-    table[code] = code == '\t' || (code >= 0x20 && code != 0x7f);
-  return table;
-}
-
 inline constexpr auto token_characters = make_token_character_table();
-inline constexpr auto field_value_characters = make_field_value_character_table();
 
 } // namespace
 
@@ -1232,9 +1333,10 @@ bool valid_header_name(std::string_view value) noexcept {
 }
 
 bool valid_header_value(std::string_view value) noexcept {
-  for (const char ch : value)
-    if (!field_value_characters[static_cast<unsigned char>(ch)]) return false;
-  return true;
+  unsigned invalid = 0;
+  for (const unsigned char ch : value)
+    invalid |= (ch < 0x20 && ch != '\t') || ch == 0x7f;
+  return invalid == 0;
 }
 
 bool header_value_has_token(std::string_view value,

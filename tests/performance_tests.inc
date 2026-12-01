@@ -533,3 +533,164 @@ TEST(websocket_mask_word_tails_and_unaligned_frames) {
     }
   }
 }
+
+TEST(url_decode_preserves_binary_output_and_escape_errors) {
+  constexpr char hex[] = "0123456789ABCDEF";
+  std::string escaped = "prefix+";
+  std::string expected = "prefix ";
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    escaped += '%'; escaped += hex[byte >> 4]; escaped += hex[byte & 15];
+    expected += static_cast<char>(byte);
+  }
+  escaped += "+tail%2b%2F";
+  expected += " tail+/";
+  CHECK(chhttp::url_decode(escaped, true).value() == expected);
+  expected[6] = '+';
+  expected[263] = '+';
+  CHECK(chhttp::url_decode(escaped, false).value() == expected);
+  for (const auto input : {"%", "%0", "ok%GG", "ok%0g", "ok%g0", "%00%", "%ff%1"}) {
+    auto result = chhttp::url_decode(input, true);
+    CHECK(!result && result.error().code == chhttp::Error::invalid_url);
+  }
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    const bool hex_digit = (byte >= '0' && byte <= '9') ||
+        (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F');
+    for (unsigned position : {1, 2}) {
+      std::string escape = "%00";
+      escape[position] = static_cast<char>(byte);
+      CHECK(static_cast<bool>(chhttp::url_decode(escape)) == hex_digit);
+    }
+  }
+  CHECK(chhttp::url_decode(std::string("a\0b", 3), true).value() == std::string("a\0b", 3));
+}
+
+TEST(sse_format_preserves_multiline_binary_and_optional_fields) {
+  CHECK(chhttp::format_sse({.data = "a\nb\n", .event = "update", .id = "42",
+                           .retry = std::chrono::milliseconds(-1)}) ==
+        "event: update\nid: 42\nretry: -1\ndata: a\ndata: b\ndata: \n\n");
+  CHECK(chhttp::format_sse({.data = std::string("a\0b", 3)}) ==
+        std::string("data: a\0b\n\n", 11));
+  CHECK(chhttp::format_sse({.data = "", .retry = std::chrono::milliseconds(0)}) ==
+        "retry: 0\ndata: \n\n");
+  CHECK(chhttp::format_sse({.data = std::string(10000, '\n')}).size() == 70008);
+}
+
+TEST(stream_writer_forwarding_owns_data_and_preserves_task_errors) {
+  struct Sink final : chhttp::StreamWriter::Sink {
+    int failure = 0;
+    std::string received;
+    chhttp::Task<bool> store(std::string data) {
+      if (failure == 2) throw std::runtime_error("sink failure");
+      co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+      received = std::move(data);
+      co_return true;
+    }
+    chhttp::Task<bool> write(std::string data) override {
+      if (failure == 1) throw std::runtime_error("sink failure");
+      return store(std::move(data));
+    }
+    chhttp::Task<bool> flush() override { return write(""); }
+    bool open() const noexcept override { return true; }
+  };
+  chhttp::StreamWriter empty;
+  CHECK(!empty.write("x").get());
+  CHECK(!empty.flush().get());
+  auto sink = std::make_shared<Sink>();
+  chhttp::StreamWriter writer(sink);
+  for (bool bytes : {false, true}) {
+    std::string data(1024, 'x');
+    auto task = bytes ? writer.write(std::as_bytes(std::span(data))) : writer.write(data);
+    data.assign(1024, 'y');
+    CHECK(task.get());
+    CHECK(sink->received == std::string(1024, 'x'));
+  }
+  CHECK(writer.flush().get());
+  for (int failure : {1, 2}) {
+    sink->failure = failure;
+    for (bool flush : {false, true}) {
+      // Calling the API must return a task even for a synchronous sink error.
+      auto task = flush ? writer.flush() : writer.write("x");
+      bool caught = false;
+      try { (void)task.get(); }
+      catch (const std::runtime_error &error) { caught = std::string_view(error.what()) == "sink failure"; }
+      CHECK(caught);
+    }
+  }
+}
+
+TEST(header_value_vector_validation_checks_all_bytes_and_tails) {
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    for (std::size_t length : {1, 15, 16, 17, 31, 32, 33, 127, 128, 129}) {
+      for (std::size_t position : {std::size_t(0), length / 2, length - 1}) {
+        std::string value(length, 'x');
+        value[position] = static_cast<char>(byte);
+        const bool valid = byte == '\t' || (byte >= 0x20 && byte != 0x7f);
+        CHECK(chhttp::detail::valid_header_value(value) == valid);
+      }
+    }
+  }
+  CHECK(chhttp::detail::valid_header_value(""));
+}
+
+TEST(sse_word_scanner_preserves_delimiters_limits_and_fragments) {
+  for (const std::string ending : {"\n", "\r", "\r\n"}) {
+    for (std::size_t length : {0, 1, 2, 3, 7, 8, 9, 120, 121, 122, 123, 127, 128, 129, 255, 256, 4096}) {
+      const std::string payload(length, 'x');
+      const std::string wire = "data: " + payload + ending + ending;
+      for (std::size_t split : {1, 31, 127, 128, 129, 8192}) {
+        chhttp::SseParser parser({.max_line_size = length + 6});
+        unsigned count = 0;
+        parser.on_message([&](const auto &event) { CHECK(event.data == payload); ++count; });
+        for (std::size_t offset = 0; offset < wire.size(); offset += split)
+          CHECK(!parser.feed(std::string_view(wire).substr(offset, split)));
+        CHECK(!parser.finish() && count == 1);
+        chhttp::SseParser limited({.max_line_size = length + 5});
+        CHECK(limited.feed(wire).code == chhttp::Error::body_too_large);
+      }
+    }
+  }
+  chhttp::SseParser parser;
+  unsigned count = 0;
+  parser.on_message([&](const auto &event) { CHECK(event.data == "x"); ++count; });
+  std::string batch;
+  for (unsigned i = 0; i < 10000; ++i) batch += "data: x\r\r";
+  CHECK(!parser.feed(batch) && count == 10000);
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    if (byte == '\r' || byte == '\n') continue;
+    const std::string payload(40, static_cast<char>(byte));
+    const std::string wire = "data: " + payload + "\r\n\r\n";
+    for (std::size_t alignment = 0; alignment < 8; ++alignment) {
+      const std::string storage = std::string(alignment, 'x') + wire;
+      chhttp::SseParser binary;
+      unsigned received = 0;
+      binary.on_message([&](const auto &event) { CHECK(event.data == payload); ++received; });
+      CHECK(!binary.feed(std::string_view(storage).substr(alignment)));
+      CHECK(!binary.finish() && received == 1);
+    }
+  }
+}
+
+TEST(multipart_preallocation_preserves_escaping_headers_and_binary_content) {
+  chhttp::MultipartForm form{
+      {.name = "a\r\n\"\\b", .filename = "file\"\\.bin", .content_type = "application/octet-stream",
+       .content = std::string(256 * 1024, '\0')},
+      {.name = "empty", .content = ""}};
+  for (std::size_t i = 0; i < form[0].content.size(); ++i)
+    form[0].content[i] = static_cast<char>(i % 251);
+  form[0].headers.add("X-Valid", "retained");
+  form[0].headers.add("Bad Name", "omitted");
+  form[0].headers.add("X-Bad", "bad\r\nvalue");
+  form[0].headers.add("content-type", "ignored/type");
+  form[0].headers.add("Content-Disposition", "ignored");
+  auto [type, wire] = chhttp::make_multipart(form, "boundary-test");
+  CHECK(type == "multipart/form-data; boundary=boundary-test");
+  CHECK(wire.find("omitted") == std::string::npos && wire.find("ignored") == std::string::npos);
+  auto parsed = chhttp::parse_multipart(wire, type);
+  CHECK(parsed && parsed->size() == 2);
+  CHECK((*parsed)[0].name == "a\"\\b" && (*parsed)[0].filename == form[0].filename);
+  CHECK((*parsed)[0].content == form[0].content);
+  CHECK((*parsed)[0].content_type == form[0].content_type);
+  CHECK((*parsed)[0].headers.get("X-Valid") == "retained");
+  CHECK((*parsed)[1].name == "empty" && (*parsed)[1].content.empty());
+  CHECK(chhttp::make_multipart({}, "boundary-test").second == "--boundary-test--\r\n");
+}

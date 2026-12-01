@@ -21,7 +21,7 @@ namespace {
 
 // memcpy permits unaligned payloads without aliasing violations. Constructing
 // the repeated key from bytes keeps this identical on either byte order.
-void apply_websocket_mask(std::string &payload,
+void apply_websocket_mask(char *output, const char *input, std::size_t size,
                           const std::array<unsigned char, 4> &mask) noexcept {
   std::uint64_t key;
   std::array<unsigned char, 8> repeated{};
@@ -29,14 +29,14 @@ void apply_websocket_mask(std::string &payload,
   std::memcpy(repeated.data() + 4, mask.data(), 4);
   std::memcpy(&key, repeated.data(), sizeof(key));
   std::size_t offset = 0;
-  for (; payload.size() - offset >= sizeof(key); offset += sizeof(key)) {
+  for (; size - offset >= sizeof(key); offset += sizeof(key)) {
     std::uint64_t word;
-    std::memcpy(&word, payload.data() + offset, sizeof(word));
+    std::memcpy(&word, input + offset, sizeof(word));
     word ^= key;
-    std::memcpy(payload.data() + offset, &word, sizeof(word));
+    std::memcpy(output + offset, &word, sizeof(word));
   }
-  for (; offset < payload.size(); ++offset)
-    payload[offset] ^= static_cast<char>(mask[offset % 4]);
+  for (; offset < size; ++offset)
+    output[offset] = input[offset] ^ static_cast<char>(mask[offset % 4]);
 }
 
 struct ParsedHead {
@@ -1022,11 +1022,15 @@ public:
       if (buffer_.size() < cursor + static_cast<std::size_t>(length))
         ready = co_await need(cursor + static_cast<std::size_t>(length));
       if (ready) co_return ready;
-      std::string payload = buffer_.substr(cursor, static_cast<std::size_t>(length));
-      buffer_.consume(cursor + static_cast<std::size_t>(length));
+      std::string payload;
       if (masked) {
-        apply_websocket_mask(payload, mask);
+        payload.resize(static_cast<std::size_t>(length));
+        apply_websocket_mask(payload.data(), buffer_.data() + cursor, payload.size(), mask);
+      } else {
+        payload = buffer_.substr(cursor, static_cast<std::size_t>(length));
       }
+      // Finish decoding borrowed input before consume can release its storage.
+      buffer_.consume(cursor + static_cast<std::size_t>(length));
 
       if (opcode == 8) {
         std::uint16_t code = 1000;
@@ -1170,7 +1174,7 @@ private:
       std::random_device random;
       for (auto &byte : mask) byte = static_cast<unsigned char>(random());
       frame.append(reinterpret_cast<const char *>(mask.data()), mask.size());
-      apply_websocket_mask(payload, mask);
+      apply_websocket_mask(payload.data(), payload.data(), payload.size(), mask);
     }
     if (payload.size() <= 64 * 1024) {
       frame += payload;
