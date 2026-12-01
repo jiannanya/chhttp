@@ -18,7 +18,8 @@ def main():
     parser.add_argument("--scale", type=int, default=2)
     parser.add_argument("--cases", nargs="+", default=[
         "parse", "chunked", "encoding", "url-decode", "sse", "websocket", "streaming",
-        "keep-alive", "8-conn", "64-conn", "static", "echo", "routing", "multipart"])
+        "keep-alive", "8-conn", "64-conn", "static", "echo", "routing", "multipart",
+        "form-read", "query-fields", "url-resolve"])
     parser.add_argument("--output", type=Path, help="Save all measurements and raw output as JSON")
     args = parser.parse_args()
     if args.rounds < 1 or args.scale < 1:

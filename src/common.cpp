@@ -252,15 +252,16 @@ std::string url_encode(std::string_view value, bool space_as_plus) {
   return output;
 }
 
-Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
-  // Path segments and query values usually contain no escape at all, so the
-  // scanning loop is skipped and the result is a straight copy.
-  if (value.find('%') == std::string_view::npos &&
-      (!plus_as_space || value.find('+') == std::string_view::npos))
-    return std::string(value);
-  // Decoding never grows the input. Write into a sized buffer to avoid a
-  // capacity check and terminator update for each output byte.
-  std::string output(value.size(), '\0');
+namespace {
+bool has_url_escapes(std::string_view value, bool plus_as_space) {
+  return value.find('%') != std::string_view::npos ||
+         (plus_as_space && value.find('+') != std::string_view::npos);
+}
+
+// Decoding never grows the input. The caller sizes the destination once so
+// writing individual bytes needs no capacity check or terminator update.
+const char *decode_url_escapes(std::string_view value, bool plus_as_space,
+                               std::string &output) {
   std::size_t written = 0;
   static constexpr auto hex_values = [] {
     std::array<unsigned char, 256> result{};
@@ -273,11 +274,11 @@ Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
   for (std::size_t index = 0; index < value.size(); ++index) {
     if (value[index] == '%') {
       if (index + 2 >= value.size())
-        return ErrorInfo{Error::invalid_url, "Truncated percent escape"};
+        return "Truncated percent escape";
       const int high = hex_values[static_cast<unsigned char>(value[index + 1])];
       const int low = hex_values[static_cast<unsigned char>(value[index + 2])];
       if ((high | low) > 15) {
-        return ErrorInfo{Error::invalid_url, "Invalid percent escape"};
+        return "Invalid percent escape";
       }
       output[written++] = static_cast<char>((high << 4) | low);
       index += 2;
@@ -288,36 +289,64 @@ Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
     }
   }
   output.resize(written);
+  return nullptr;
+}
+
+bool decode_query_field(std::string_view value, std::string &output) {
+  if (value.size() > output.capacity()) output.reserve(value.size());
+  if (!has_url_escapes(value, true)) {
+    output.assign(value);
+    return true;
+  }
+  output.resize(value.size());
+  return !decode_url_escapes(value, true, output);
+}
+} // namespace
+
+Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
+  if (!has_url_escapes(value, plus_as_space)) return std::string(value);
+  std::string output(value.size(), '\0');
+  if (const char *error = decode_url_escapes(value, plus_as_space, output))
+    return ErrorInfo{Error::invalid_url, error};
   return output;
 }
 
 Params parse_query(std::string_view query) {
   Params result;
   if (!query.empty() && query.front() == '?') query.remove_prefix(1);
-  // One capacity reservation sized from the separator count avoids the repeated
-  // growth a multi-parameter query would otherwise pay for.
-  result.reserve(static_cast<std::size_t>(
-                     std::count(query.begin(), query.end(), '&')) +
-                 1);
+  if (query.empty()) return result;
+  const bool plain = !has_url_escapes(query, true);
+  // Reuse the first separator for both capacity and parsing. A single-field
+  // query needs no separator count.
+  auto end = query.find('&');
+  if (end == std::string_view::npos) {
+    result.reserve(1);
+  } else {
+    const auto rest = query.substr(end + 1);
+    result.reserve(2 + static_cast<std::size_t>(std::count(rest.begin(), rest.end(), '&')));
+  }
   std::size_t start = 0;
-  while (start <= query.size()) {
-    const auto end = query.find('&', start);
+  for (;;) {
     const auto part = query.substr(start, end == std::string_view::npos
                                              ? query.size() - start
                                              : end - start);
     if (!part.empty()) {
       const auto equal = part.find('=');
-      auto key = url_decode(part.substr(0, equal), true);
-      auto value = equal == std::string_view::npos
-                       ? Result<std::string>(std::string{})
-                       : url_decode(part.substr(equal + 1), true);
-      // Moving the decoded strings into the pair avoids a second allocation and
-      // copy of every key and value.
-      if (key && value)
-        result.emplace_back(std::move(*key), std::move(*value));
+      const auto key = part.substr(0, equal);
+      const auto value = equal == std::string_view::npos ? std::string_view{}
+                                                        : part.substr(equal + 1);
+      if (plain) {
+        result.emplace_back(key, value);
+      } else {
+        auto &[decoded_key, decoded_value] = result.emplace_back();
+        if (!decode_query_field(key, decoded_key) ||
+            !decode_query_field(value, decoded_value))
+          result.pop_back();
+      }
     }
     if (end == std::string_view::npos) break;
     start = end + 1;
+    end = query.find('&', start);
   }
   return result;
 }
@@ -335,44 +364,76 @@ std::string make_query(const Params &params) {
 
 namespace {
 
-std::vector<std::string> split_header_parameters(std::string_view value) {
-  std::vector<std::string> parameters;
-  std::size_t start = 0;
+// Consume a complete semicolon-delimited parameter. A semicolon inside a
+// quoted string is data, including when the preceding quote was escaped.
+std::optional<std::string_view> next_parameter(std::string_view &remaining) {
+  if (remaining.empty()) return std::nullopt;
   bool quoted = false;
-  bool escaped = false;
-  for (std::size_t index = 0; index <= value.size(); ++index) {
-    const char ch = index < value.size() ? value[index] : ';';
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (quoted && ch == '\\') {
-      escaped = true;
-      continue;
-    }
-    if (ch == '"') quoted = !quoted;
-    if (ch == ';' && !quoted) {
-      parameters.push_back(detail::trim(value.substr(start, index - start)));
-      start = index + 1;
-    }
+  std::size_t end = 0;
+  for (; end < remaining.size(); ++end) {
+    const char ch = remaining[end];
+    if (quoted && ch == '\\' && end + 1 < remaining.size()) ++end;
+    else if (ch == '"') quoted = !quoted;
+    else if (ch == ';' && !quoted) break;
   }
-  return parameters;
+  const auto token = remaining.substr(0, end);
+  remaining.remove_prefix(end + (end < remaining.size()));
+  if (quoted) return std::nullopt;
+  return detail::trim_whitespace(token);
 }
 
 Result<std::string> decode_header_parameter(std::string_view value) {
-  auto trimmed = detail::trim(value);
-  if (trimmed.empty() || trimmed.front() != '"') return trimmed;
-  if (trimmed.size() < 2 || trimmed.back() != '"')
+  value = detail::trim_whitespace(value);
+  if (value.empty() || value.front() != '"') return std::string(value);
+  if (value.size() < 2 || value.back() != '"')
     return ErrorInfo{Error::multipart, "Unterminated quoted parameter"};
+  value.remove_prefix(1);
+  value.remove_suffix(1);
+  const auto first_escape = value.find('\\');
+  if (first_escape == std::string_view::npos) return std::string(value);
   std::string decoded;
-  for (std::size_t index = 1; index + 1 < trimmed.size(); ++index) {
-    if (trimmed[index] == '\\' && index + 2 < trimmed.size()) ++index;
-    decoded.push_back(trimmed[index]);
+  decoded.reserve(value.size());
+  decoded.append(value.substr(0, first_escape));
+  for (auto index = first_escape; index < value.size(); ++index) {
+    if (value[index] == '\\' && index + 1 < value.size()) ++index;
+    decoded.push_back(value[index]);
   }
   return decoded;
 }
 
-bool valid_multipart_boundary(std::string_view boundary) noexcept {
+} // namespace
+
+Result<std::string> detail::multipart_boundary_parameter(std::string_view content_type) {
+  auto type = next_parameter(content_type);
+  if (!type || !iequals(*type, "multipart/form-data"))
+    return ErrorInfo{Error::multipart, "Content-Type is not multipart/form-data"};
+  while (auto token = next_parameter(content_type)) {
+    const auto equal = token->find('=');
+    if (equal != std::string_view::npos &&
+        iequals(trim_whitespace(token->substr(0, equal)), "boundary"))
+      return decode_header_parameter(token->substr(equal + 1));
+  }
+  return ErrorInfo{Error::multipart, "Missing multipart boundary"};
+}
+
+ErrorInfo detail::parse_multipart_disposition(std::string_view value, MultipartPart &part,
+                                              bool require_form_data) {
+  auto type = next_parameter(value);
+  if (require_form_data && (!type || !iequals(*type, "form-data")))
+    return {Error::multipart, "Unsupported multipart content disposition"};
+  while (auto token = next_parameter(value)) {
+    const auto equal = token->find('=');
+    if (equal == std::string_view::npos) continue;
+    auto decoded = decode_header_parameter(token->substr(equal + 1));
+    if (!decoded) return decoded.error();
+    const auto key = trim_whitespace(token->substr(0, equal));
+    if (iequals(key, "name")) part.name = std::move(*decoded);
+    else if (iequals(key, "filename")) part.filename = std::move(*decoded);
+  }
+  return {};
+}
+
+bool detail::valid_multipart_boundary(std::string_view boundary) noexcept {
   if (boundary.empty() || boundary.size() > 70 || boundary.back() == ' ')
     return false;
   constexpr std::string_view punctuation = "'()+_,-./:=? ";
@@ -382,50 +443,21 @@ bool valid_multipart_boundary(std::string_view boundary) noexcept {
   });
 }
 
-void append_multipart_parameter(std::string &quoted, std::string_view value) {
-  for (const char ch : value) {
-    if (ch == '\r' || ch == '\n') continue;
-    if (ch == '\\' || ch == '"') quoted.push_back('\\');
-    quoted.push_back(ch);
-  }
-}
-
-} // namespace
-
 Result<MultipartForm> parse_multipart(std::string_view body,
                                      std::string_view content_type,
                                      std::size_t max_parts) {
-  std::string boundary;
-  const auto parameters = split_header_parameters(content_type);
-  if (parameters.empty() ||
-      !detail::iequals(parameters.front(), "multipart/form-data"))
-    return ErrorInfo{Error::multipart, "Content-Type is not multipart/form-data"};
-  for (std::size_t index = 1; index < parameters.size(); ++index) {
-    const auto equal = parameters[index].find('=');
-    if (equal == std::string::npos ||
-        !detail::iequals(detail::trim(std::string_view(parameters[index])
-                                         .substr(0, equal)),
-                         "boundary"))
-      continue;
-    auto decoded = decode_header_parameter(
-        std::string_view(parameters[index]).substr(equal + 1));
-    if (!decoded) return decoded.error();
-    boundary = std::move(*decoded);
-    break;
-  }
-  if (boundary.empty()) {
+  auto boundary = detail::multipart_boundary_parameter(content_type);
+  if (!boundary) return boundary.error();
+  if (boundary->empty())
     return ErrorInfo{Error::multipart, "Missing multipart boundary"};
-  }
-  if (!valid_multipart_boundary(boundary)) {
+  if (!detail::valid_multipart_boundary(*boundary))
     return ErrorInfo{Error::multipart, "Invalid multipart boundary"};
-  }
-  const std::string marker = "--" + boundary;
+  const std::string delimiter = "\r\n--" + *boundary;
+  const auto marker = std::string_view(delimiter).substr(2);
   MultipartForm parts;
-  std::size_t cursor = 0;
+  auto begin = body.find(marker);
   bool closed = false;
-  while (true) {
-    auto begin = body.find(marker, cursor);
-    if (begin == std::string_view::npos) break;
+  while (begin != std::string_view::npos) {
     begin += marker.size();
     if (body.substr(begin, 2) == "--") {
       closed = true;
@@ -449,32 +481,21 @@ Result<MultipartForm> parse_multipart(std::string_view body,
       if (colon == std::string_view::npos) {
         return ErrorInfo{Error::multipart, "Malformed multipart header"};
       }
-      auto name = detail::trim(line.substr(0, colon));
-      auto value = detail::trim(line.substr(colon + 1));
-      if (!detail::valid_header_name(name) ||
-          !detail::valid_header_value(value))
+      const auto name = detail::trim_whitespace(line.substr(0, colon));
+      const auto value = detail::trim_whitespace(line.substr(colon + 1));
+      if (!detail::valid_header_name(name) || !detail::valid_header_value(value))
         return ErrorInfo{Error::multipart, "Invalid multipart header"};
-      part.headers.add(name, value);
+      part.headers.add(std::string(name), std::string(value));
       if (detail::iequals(name, "Content-Type")) part.content_type = value;
-      if (detail::iequals(name, "Content-Disposition")) {
-        const auto disposition = split_header_parameters(value);
-        for (std::size_t index = 1; index < disposition.size(); ++index) {
-          const auto &token = disposition[index];
-          const auto equals = token.find('=');
-          if (equals == std::string::npos) continue;
-          auto key = detail::trim(std::string_view(token).substr(0, equals));
-          auto val = decode_header_parameter(
-              std::string_view(token).substr(equals + 1));
-          if (!val) return val.error();
-          if (detail::iequals(key, "name")) part.name = *val;
-          if (detail::iequals(key, "filename")) part.filename = *val;
-        }
+      else if (detail::iequals(name, "Content-Disposition")) {
+        if (auto error = detail::parse_multipart_disposition(value, part, false))
+          return error;
       }
       if (line_end == std::string_view::npos || line_end >= header_end) break;
       line_start = line_end + 2;
     }
     const auto content_begin = header_end + 4;
-    const auto next = body.find("\r\n" + marker, content_begin);
+    const auto next = body.find(delimiter, content_begin);
     if (next == std::string_view::npos) {
       return ErrorInfo{Error::multipart, "Incomplete multipart body"};
     }
@@ -483,7 +504,7 @@ Result<MultipartForm> parse_multipart(std::string_view body,
     if (parts.size() > max_parts) {
       return ErrorInfo{Error::multipart, "Too many multipart parts"};
     }
-    cursor = next + 2;
+    begin = next + 2;
   }
   if (!closed)
     return ErrorInfo{Error::multipart, "Multipart body has no closing delimiter"};
@@ -492,7 +513,7 @@ Result<MultipartForm> parse_multipart(std::string_view body,
 
 std::pair<std::string, std::string>
 make_multipart(const MultipartForm &parts, std::string boundary) {
-  if (!valid_multipart_boundary(boundary)) boundary = detail::random_boundary();
+  if (!detail::valid_multipart_boundary(boundary)) boundary = detail::random_boundary();
   std::string body;
   std::size_t capacity = 0;
   const auto add_size = [&](std::size_t size) {
@@ -500,24 +521,31 @@ make_multipart(const MultipartForm &parts, std::string boundary) {
       throw std::length_error("Multipart body is too large");
     capacity += size;
   };
+  constexpr std::string_view disposition = "\r\nContent-Disposition: form-data; name=\"";
+  constexpr std::string_view filename = "\"; filename=\"";
+  constexpr std::string_view parameter_end = "\"\r\n";
+  bool plain_parameters = true;
   const auto parameter_size = [&](std::string_view value) {
+    std::size_t omitted = 0;
+    std::size_t escapes = 0;
     for (char ch : value) {
-      if (ch == '\r' || ch == '\n') continue;
-      add_size(ch == '\\' || ch == '"' ? 2 : 1);
+      omitted += ch == '\r' || ch == '\n';
+      escapes += ch == '\\' || ch == '"';
     }
+    plain_parameters &= (omitted | escapes) == 0;
+    add_size(value.size() - omitted);
+    if (escapes) add_size(escapes);
   };
   add_size(boundary.size());
   add_size(6); // closing delimiter
   for (const auto &part : parts) {
-    add_size(boundary.size());
-    add_size(4);
-    add_size(std::string_view("Content-Disposition: form-data; name=\"").size());
+    // Boundary prefix, disposition, closing quote, header/body separator and
+    // the CRLF after the content. Boundary length is at most 70 bytes.
+    add_size(2 + boundary.size() + disposition.size() + parameter_end.size() + 4);
     parameter_size(part.name);
-    add_size(3); // quote and CRLF
     if (!part.filename.empty()) {
-      add_size(std::string_view("; filename=\"").size());
+      add_size(filename.size());
       parameter_size(part.filename);
-      add_size(1);
     }
     if (!part.content_type.empty()) {
       add_size(16);
@@ -532,23 +560,32 @@ make_multipart(const MultipartForm &parts, std::string boundary) {
         add_size(4);
       }
     }
-    add_size(4);
     add_size(part.content.size());
   }
+  // Reuse the sizing pass to copy ordinary names and filenames verbatim.
+  const auto append_parameter = [&](std::string_view value) {
+    if (plain_parameters) {
+      if (value.size() == 1) body.push_back(value.front());
+      else body.append(value);
+      return;
+    }
+    for (const char ch : value) {
+      if (ch == '\r' || ch == '\n') continue;
+      if (ch == '\\' || ch == '"') body.push_back('\\');
+      body.push_back(ch);
+    }
+  };
   body.reserve(capacity);
   for (const auto &part : parts) {
     body.append("--");
     body.append(boundary);
-    body.append("\r\n");
-    body.append("Content-Disposition: form-data; name=\"");
-    append_multipart_parameter(body, part.name);
-    body.push_back('"');
+    body.append(disposition);
+    append_parameter(part.name);
     if (!part.filename.empty()) {
-      body.append("; filename=\"");
-      append_multipart_parameter(body, part.filename);
-      body.push_back('"');
+      body.append(filename);
+      append_parameter(part.filename);
     }
-    body += "\r\n";
+    body.append(parameter_end);
     if (!part.content_type.empty()) {
       body.append("Content-Type: ");
       body.append(part.content_type);
@@ -1086,12 +1123,16 @@ std::string lower(std::string_view value) {
   return output;
 }
 
-std::string trim(std::string_view value) {
+std::string_view trim_whitespace(std::string_view value) noexcept {
   while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
     value.remove_prefix(1);
   while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
     value.remove_suffix(1);
-  return std::string(value);
+  return value;
+}
+
+std::string trim(std::string_view value) {
+  return std::string(trim_whitespace(value));
 }
 
 std::vector<std::string> split_tokens(std::string_view value, char separator) {
@@ -1162,12 +1203,14 @@ std::string remove_dot_segments(std::string_view path) {
 } // namespace
 
 Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
-  std::string complete(input);
+  std::string resolved_url;
+  std::string_view complete = input;
   if (!has_url_scheme(input)) {
     if (base.empty()) return ErrorInfo{Error::invalid_url, "URL has no scheme"};
     auto resolved = resolve_url(base, input);
     if (!resolved) return resolved.error();
-    complete = std::move(*resolved);
+    resolved_url = std::move(*resolved);
+    complete = resolved_url;
   }
   for (unsigned char ch : complete) {
     if (ch <= 0x20 || ch == 0x7f)
@@ -1177,7 +1220,7 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
   if (scheme_end == std::string::npos || scheme_end == 0)
     return ErrorInfo{Error::invalid_url, "Malformed URL scheme"};
   ParsedUrl result;
-  result.scheme = lower(std::string_view(complete).substr(0, scheme_end));
+  result.scheme = lower(complete.substr(0, scheme_end));
   result.secure = result.scheme == "https" || result.scheme == "wss";
   if (result.scheme != "http" && result.scheme != "https" &&
       result.scheme != "ws" && result.scheme != "wss") {
@@ -1185,7 +1228,7 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
   }
   const auto authority_begin = scheme_end + 3;
   const auto target_begin = complete.find_first_of("/?#", authority_begin);
-  auto authority = std::string_view(complete).substr(
+  auto authority = complete.substr(
       authority_begin, target_begin == std::string::npos
                            ? std::string::npos
                            : target_begin - authority_begin);
@@ -1282,26 +1325,29 @@ Result<std::string> resolve_url(std::string_view base,
   if (!parsed_base) return parsed_base.error();
   if (reference.starts_with("//"))
     return parsed_base->scheme + ":" + std::string(reference);
-  const auto origin = parsed_base->origin();
-  if (reference.empty() || reference.front() == '#')
-    return origin + parsed_base->target;
-  if (reference.front() == '?') {
-    const auto query = parsed_base->target.find('?');
-    return origin + parsed_base->target.substr(0, query) + std::string(reference);
-  }
-  std::string combined;
-  if (reference.front() == '/') {
-    combined = std::string(reference);
+  auto resolved = parsed_base->origin();
+  const std::string_view base_target = parsed_base->target;
+  if (reference.empty()) {
+    resolved.append(base_target);
+  } else if (reference.front() == '?') {
+    resolved.append(base_target.substr(0, base_target.find('?')));
+    resolved.append(reference);
   } else {
-    auto path = parsed_base->target.substr(0, parsed_base->target.find('?'));
-    const auto slash = path.rfind('/');
-    combined = path.substr(0, slash == std::string::npos ? 0 : slash + 1) +
-               std::string(reference);
+    const auto query = reference.find('?');
+    auto path = reference.substr(0, query);
+    std::string merged;
+    if (path.front() != '/') {
+      const auto base_path = base_target.substr(0, base_target.find('?'));
+      merged.assign(base_path.substr(0, base_path.rfind('/') + 1));
+      merged.append(path);
+      path = merged;
+    }
+    // A dot segment can only follow '/' in this origin-form path.
+    if (path.find("/.") == std::string_view::npos) resolved.append(path);
+    else resolved.append(remove_dot_segments(path));
+    if (query != std::string_view::npos) resolved.append(reference.substr(query));
   }
-  const auto query_at = combined.find('?');
-  auto normalized = remove_dot_segments(std::string_view(combined).substr(0, query_at));
-  if (query_at != std::string::npos) normalized.append(combined, query_at, std::string::npos);
-  return origin + normalized;
+  return resolved;
 }
 
 namespace {
@@ -1368,6 +1414,29 @@ bool has_token(const Headers &headers, std::string_view name,
 void base64_encode_blocks(std::string_view value, char *output) noexcept {
   static constexpr std::string_view alphabet =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // Arithmetic translation lets the compiler vectorize independent triples
+  // without indexed loads from the alphabet.
+  const auto encode = [](unsigned char sextet) -> char {
+    unsigned char ch = sextet + 'A';
+    if (sextet >= 26) ch = sextet + ('a' - 26);
+    if (sextet >= 52) ch = sextet + ('0' - 52);
+    if (sextet == 62) ch = '+';
+    if (sextet == 63) ch = '/';
+    return static_cast<char>(ch);
+  };
+  constexpr std::size_t lanes = 16;
+  const auto blocks = value.size() / (3 * lanes) * lanes;
+  for (std::size_t block = 0; block < blocks; ++block) {
+    const auto a = static_cast<unsigned char>(value[block * 3]);
+    const auto b = static_cast<unsigned char>(value[block * 3 + 1]);
+    const auto c = static_cast<unsigned char>(value[block * 3 + 2]);
+    output[block * 4] = encode(a >> 2);
+    output[block * 4 + 1] = encode(((a & 3) << 4) | (b >> 4));
+    output[block * 4 + 2] = encode(((b & 15) << 2) | (c >> 6));
+    output[block * 4 + 3] = encode(c & 63);
+  }
+  output += blocks * 4;
+  value.remove_prefix(blocks * 3);
   for (std::size_t offset = 0; offset < value.size(); offset += 3) {
     const auto first = static_cast<unsigned char>(value[offset]);
     const auto second = static_cast<unsigned char>(value[offset + 1]);

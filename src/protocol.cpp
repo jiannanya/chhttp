@@ -56,7 +56,7 @@ struct ParsedHead {
 
 using TimePoint = std::chrono::steady_clock::time_point;
 
-Task<Result<Connection::ReadChunk>> timed_read(
+Task<Result<Connection::ReadChunk>> checked_read(
     const std::shared_ptr<Connection> &connection,
     const HttpReadOptions &options, std::optional<TimePoint> phase_deadline,
     std::string_view phase) {
@@ -101,6 +101,18 @@ Task<Result<Connection::ReadChunk>> timed_read(
   if (options.cancelled && options.cancelled())
     co_return ErrorInfo{Error::cancelled, "Request cancelled"};
   co_return chunk;
+}
+
+Task<Result<Connection::ReadChunk>> timed_read(
+    const std::shared_ptr<Connection> &connection,
+    const HttpReadOptions &options, std::optional<TimePoint> phase_deadline,
+    std::string_view phase) {
+  // Plain TCP already reports the socket read timeout directly. An idle
+  // keep-alive connection needs only the transport frame while it waits.
+  if (!options.cancelled && !options.deadline && !phase_deadline &&
+      connection->runtime()->on_loop_thread() && !connection->secure())
+    return connection->raw_read(options.read_timeout);
+  return checked_read(connection, options, phase_deadline, phase);
 }
 
 class StreamingDecoder {
@@ -1609,7 +1621,7 @@ public:
     }
     const auto size = data.size();
     auto error = chunked_
-                     ? co_await write_chunk(connection_, data, timeout_)
+                     ? co_await write_stream_chunk(connection_, data, timeout_)
                      : co_await connection_->write(std::move(data), timeout_);
     if (error) {
       error_ = std::move(error);
@@ -1962,6 +1974,26 @@ Task<ErrorInfo> write_chunk(const std::shared_ptr<Connection> &connection,
     return connection->write(make_chunk_frame(data), std::max(timeout, 1ms));
   // An empty producer write is a no-op, not the final zero-length HTTP chunk.
   return write_chunk_blocks(connection, data, timeout);
+}
+
+Task<ErrorInfo> write_stream_chunk(const std::shared_ptr<Connection> &connection,
+                                   std::string &data,
+                                   std::chrono::milliseconds timeout) {
+  // The producer already owns this buffer. Reuse its allocation when both
+  // the hexadecimal prefix and trailing CRLF fit in its remaining capacity.
+  if (!data.empty() && data.size() <= 64 * 1024 && data.capacity() - data.size() >= 5) {
+    std::array<char, 7> header;
+    auto end = std::to_chars(header.data(), header.data() + 5, data.size(), 16).ptr;
+    *end++ = '\r';
+    *end++ = '\n';
+    const auto length = static_cast<std::size_t>(end - header.data());
+    if (length + 2 <= data.capacity() - data.size()) {
+      data.insert(0, header.data(), length);
+      data.append("\r\n");
+      return connection->write(std::move(data), std::max(timeout, 1ms));
+    }
+  }
+  return write_chunk(connection, data, timeout);
 }
 
 Task<ErrorInfo> write_last_chunk(

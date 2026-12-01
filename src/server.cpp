@@ -364,7 +364,7 @@ public:
     if (!open_) co_return false;
     if (data.empty()) co_return true;
     auto error = chunked_
-                     ? co_await detail::write_chunk(connection_, data, timeout_)
+                     ? co_await detail::write_stream_chunk(connection_, data, timeout_)
                      : co_await connection_->write(std::move(data), timeout_);
     if (error) open_ = false;
     co_return !error;

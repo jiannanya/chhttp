@@ -37,6 +37,27 @@ struct TransportPair {
   }
 };
 
+TEST(idle_request_head_preserves_socket_and_phase_timeout_errors) {
+  for (bool phase_timeout : {false, true}) {
+    TransportPair pair;
+    pair.connect();
+    auto run = [&]() -> chhttp::Task<void> {
+      co_await chhttp::detail::resume_on(pair.runtime);
+      chhttp::detail::ReadBuffer buffer;
+      chhttp::detail::HttpReadOptions options;
+      options.read_timeout = phase_timeout ? std::chrono::seconds(5)
+                                           : std::chrono::milliseconds(20);
+      if (phase_timeout) options.header_timeout = std::chrono::milliseconds(20);
+      auto head = co_await chhttp::detail::read_request_head(pair.receiver, buffer, options);
+      CHECK(!head && head.error().code == chhttp::Error::timeout);
+      CHECK(head.error().system_code == UV_ETIMEDOUT);
+      CHECK(head.error().message == (phase_timeout ? "Response header timed out"
+                                                  : "Socket read timed out"));
+    };
+    run().get();
+  }
+}
+
 chhttp::Task<chhttp::ErrorInfo> write_transport_chunks(
     std::shared_ptr<chhttp::detail::Connection> connection, std::string payload) {
   for (std::size_t offset = 0; offset < payload.size(); offset += 16 * 1024) {
@@ -151,38 +172,43 @@ TEST(chunk_writes_own_frames_and_preserve_hex_boundaries_under_backpressure) {
         {0, ""}, {1, "1"}, {15, "f"}, {16, "10"}, {17, "11"},
         {255, "ff"}, {256, "100"}, {4095, "fff"}, {4096, "1000"},
         {65535, "ffff"}, {65536, "10000"}, {65537, ""}, {131073, ""}};
-    for (const auto &[size, hex] : cases) {
-      std::string payload(size, '\0');
-      for (std::size_t i = 0; i < size; ++i) payload[i] = static_cast<char>(i);
-      std::string expected;
-      if (size > 65536) {
-        // The large-write cases have full 64 KiB chunks and a one-byte tail.
-        for (std::size_t offset = 0; offset + 65536 <= size; offset += 65536)
-          expected += "10000\r\n" + payload.substr(offset, 65536) + "\r\n";
-        expected += "1\r\n" + payload.substr(size - 1) + "\r\n";
-      } else if (size != 0) {
-        expected = std::string(hex) + "\r\n" + payload + "\r\n";
+    for (bool reuse_storage : {false, true}) {
+      for (const auto &[size, hex] : cases) {
+        std::string payload(size, '\0');
+        for (std::size_t i = 0; i < size; ++i) payload[i] = static_cast<char>(i);
+        std::string expected;
+        if (size > 65536) {
+          // The large-write cases have full 64 KiB chunks and a one-byte tail.
+          for (std::size_t offset = 0; offset + 65536 <= size; offset += 65536)
+            expected += "10000\r\n" + payload.substr(offset, 65536) + "\r\n";
+          expected += "1\r\n" + payload.substr(size - 1) + "\r\n";
+        } else if (size != 0) {
+          expected = std::string(hex) + "\r\n" + payload + "\r\n";
+        }
+        if (reuse_storage) payload.reserve(size + 16);
+        auto writing = reuse_storage
+            ? chhttp::detail::write_stream_chunk(pair.sender, payload, std::chrono::seconds(5))
+            : chhttp::detail::write_chunk(pair.sender, payload, std::chrono::seconds(5));
+        if (size <= 65536) {
+          // The single-frame path must own its payload before it returns its
+          // transport Task, even when the peer has not started reading yet.
+          std::string{}.swap(payload);
+        }
+        if (size == 65536) {
+          CHECK(!writing.ready());
+          auto concurrent = co_await chhttp::detail::write_chunk(
+              pair.sender, "must-not-appear", std::chrono::seconds(1));
+          CHECK(concurrent.code == chhttp::Error::write);
+        }
+        std::string wire;
+        while (wire.size() < expected.size()) {
+          auto chunk = co_await pair.receiver->read(std::chrono::seconds(5));
+          CHECK(chunk && !chunk->eof);
+          wire.append(chunk->view());
+        }
+        CHECK(!(co_await std::move(writing)));
+        CHECK(wire == expected);
       }
-      auto writing = chhttp::detail::write_chunk(pair.sender, payload, std::chrono::seconds(5));
-      if (size <= 65536) {
-        // The single-frame path must own its payload before it returns its
-        // transport Task, even when the peer has not started reading yet.
-        std::string{}.swap(payload);
-      }
-      if (size == 65536) {
-        CHECK(!writing.ready());
-        auto concurrent = co_await chhttp::detail::write_chunk(
-            pair.sender, "must-not-appear", std::chrono::seconds(1));
-        CHECK(concurrent.code == chhttp::Error::write);
-      }
-      std::string wire;
-      while (wire.size() < expected.size()) {
-        auto chunk = co_await pair.receiver->read(std::chrono::seconds(5));
-        CHECK(chunk && !chunk->eof);
-        wire.append(chunk->view());
-      }
-      CHECK(!(co_await std::move(writing)));
-      CHECK(wire == expected);
     }
     CHECK(!(co_await chhttp::detail::write_last_chunk(pair.sender, std::chrono::seconds(1))));
     std::string last;
@@ -693,4 +719,53 @@ TEST(multipart_preallocation_preserves_escaping_headers_and_binary_content) {
   CHECK((*parsed)[0].headers.get("X-Valid") == "retained");
   CHECK((*parsed)[1].name == "empty" && (*parsed)[1].content.empty());
   CHECK(chhttp::make_multipart({}, "boundary-test").second == "--boundary-test--\r\n");
+}
+
+TEST(base64_bulk_encoding_matches_independent_quartets_at_every_split) {
+  constexpr std::string_view alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string input(199, '\0');
+  for (std::size_t i = 0; i < input.size(); ++i)
+    input[i] = static_cast<char>(i * 73 + 29);
+  for (std::size_t size : {47u, 48u, 49u, 50u, 51u, 95u, 96u, 97u, 197u, 198u, 199u}) {
+    std::string expected;
+    for (std::size_t i = 0; i < size; i += 3) {
+      unsigned bits = static_cast<unsigned char>(input[i]) << 16;
+      if (i + 1 < size) bits |= static_cast<unsigned char>(input[i + 1]) << 8;
+      if (i + 2 < size) bits |= static_cast<unsigned char>(input[i + 2]);
+      expected.push_back(alphabet[bits >> 18]);
+      expected.push_back(alphabet[(bits >> 12) & 63]);
+      expected.push_back(i + 1 < size ? alphabet[(bits >> 6) & 63] : '=');
+      expected.push_back(i + 2 < size ? alphabet[bits & 63] : '=');
+    }
+    const auto value = std::string_view(input).substr(0, size);
+    CHECK(chhttp::detail::base64_encode(value) == expected);
+    const auto bytes = std::as_bytes(std::span(value));
+    for (std::size_t split = 0; split <= size; ++split) {
+      chhttp::Base64Encoder encoder;
+      auto encoded = encoder.update(bytes.first(split));
+      encoded += encoder.update(bytes.subspan(split));
+      encoded += encoder.finish();
+      CHECK(encoded == expected);
+    }
+  }
+}
+
+TEST(multipart_metadata_retains_quoted_delimiters_and_owned_events) {
+  const std::string type = R"(multipart/form-data; x="a;b"; boundary=xyz)";
+  const std::string disposition = R"(form-data; name="old"; name="a;\"b"; filename="x\\y"; extra=";")";
+  std::string wire = "--xyz\r\nContent-Disposition: " + disposition +
+                     "\r\nContent-Type: text/plain\r\n\r\npayload\r\n--xyz--\r\n";
+  auto buffered = chhttp::parse_multipart(wire, type);
+  CHECK(buffered && buffered->size() == 1);
+  chhttp::MultipartParser parser(type);
+  auto events = parser.feed(wire);
+  CHECK(events && events->size() == 3 && parser.finish());
+  wire.clear();
+  for (const auto *part : {&buffered->front(), &events->front().part, &events->back().part}) {
+    CHECK(part->name == "a;\"b" && part->filename == "x\\y");
+    CHECK(part->content_type == "text/plain");
+    CHECK(part->headers.get("Content-Disposition") == disposition);
+  }
+  CHECK((*events)[1].data == "payload");
 }

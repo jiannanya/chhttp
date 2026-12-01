@@ -30,11 +30,14 @@ Failures and missing measurements stop the comparison.
 |---|---|
 | `parse` | HTTP request headers, including query decoding |
 | `chunked` | Buffered 8-byte HTTP chunks with trailers |
-| `encoding` | 64 KiB binary streaming Base64 encode and Base64 decode |
+| `encoding`, `base64-sizes` | Binary streaming Base64 encode and decode at 64 KiB and across small/medium block boundaries |
 | `sse` | Formatting and parsing 256-byte SSE events |
 | `sse-format` | Formatting only, with type, ID and retry metadata |
 | `url-decode` | Escaped query decoding with percent escapes and plus signs |
 | `multipart` | Automatic boundaries and 16-part small/large buffered forms |
+| `form-read` | Buffered and incremental parsing of 16-part forms with 256-byte or 64 KiB payloads |
+| `query-fields` | Ordered plain, mixed and escaped 16-field query strings |
+| `url-resolve` | Origin-form, relative and absolute request targets |
 | `event-matrix`, `event-batch` | SSE sizes, LF/CR/CRLF endings, fragmentation and batching |
 | `websocket` | Buffered masked 256-byte binary WebSocket frames |
 | `streaming` | 32-byte chunked response writes over loopback TCP |
@@ -47,6 +50,119 @@ client and server CPU in one process; wall time also includes kernel scheduling.
 These are distinct measurements, and parser speedups do not imply equal
 end-to-end HTTP speedups. The new workloads check decoded data, event counts,
 trailers or frame contents as part of each timed run.
+
+## Follow-up from `8040df0` (2026-12-01)
+
+Baseline and candidate use the same benchmark source, Apple Clang 17, C++20
+Release with TLS and compression enabled on macOS 26.1 arm64 (M4 Max).
+The main comparison alternated execution order over six rounds at scale 2.
+Throughput and user CPU per operation below are medians on a shared machine.
+
+| Operation | Baseline ops/s | Candidate ops/s | Throughput | User CPU |
+|---|---:|---:|---:|---:|
+| Request head, nine fields | 1,233,196 | 1,312,515 | +6.4% | -6.1% |
+| Streaming Base64 encode, 64 KiB | 47,970 | 102,630 | +113.9% | -54.1% |
+| Public URL decode, escaped input | 223,500 | 249,652 | +11.7% | -10.5% |
+| Query with 16 plain fields | 1,979,548 | 3,074,480 | +55.3% | -35.6% |
+| Query with 16 mixed fields | 1,740,991 | 1,884,710 | +8.3% | -7.7% |
+| Query with 16 escaped fields | 659,204 | 953,842 | +44.7% | -30.8% |
+| Origin-form URL | 3,587,586 | 4,332,606 | +20.8% | -17.2% |
+| Relative URL | 3,073,840 | 3,718,768 | +21.0% | -17.4% |
+| Absolute URL | 11,988,483 | 16,882,515 | +40.8% | -28.7% |
+| Build 16 × 64 KiB form | 28,458 | 28,698 | +0.8% | -0.9% |
+| Build 16 × 256 B form | 628,111 | 761,556 | +21.2% | -17.6% |
+| Parse 16 × 256 B form | 124,794 | 194,352 | +55.7% | -35.8% |
+| Stream-parse 16 × 256 B form | 66,358 | 126,607 | +90.8% | -47.6% |
+| Parse 16 × 64 KiB form | 15,458 | 16,265 | +5.2% | -5.3% |
+| Stream-parse 16 × 64 KiB form | 10,283 | 11,118 | +8.1% | -7.7% |
+
+Ordinary and escaped query fields now go directly into the result vector.
+URL resolution borrows absolute inputs and copies ordinary paths directly.
+The client retains its normalized base URL. The two multipart readers share
+a quoted-parameter scanner, avoiding intermediate parameter lists and
+duplicate header copies. The writer reuses its size calculation to copy
+ordinary names verbatim. Base64 encoding maps complete groups using portable
+arithmetic and uses the alphabet table for the tail.
+
+When a plain TCP read on the owning event loop has only a socket timeout,
+it waits directly on the transport. Cancellation, phase deadlines and TLS
+keep the checked read path. The request and response stream writers reuse
+the producer’s buffer when it has enough spare capacity for a complete
+HTTP chunk. Larger writes still use at most 64 KiB per frame.
+
+A warm allocation-counting run on 16 × 256 B forms recorded 184 → 101 C++ heap
+allocations for buffered parsing and 381 → 170 for incremental parsing in
+16 KiB feeds. Absolute URL parsing for the measured target dropped from one
+allocation to zero. These are allocation counts for those inputs.
+
+Release, ASan+UBSan and Release+LTO each passed 267 tests. Release with TLS
+and compression disabled passed 250. A seeded, 20,000-case differential
+run matched baseline results for URL resolution, ordered query fields,
+multipart metadata and events, and chunked Base64 output. The size matrix
+also exercises 3–4095 B encoding and decoding, including partial batches.
+Across 0–2048 B plain, plus-encoded and percent-encoded inputs, returned
+string capacities matched the baseline on the tested C++ standard library.
+
+On loopback, throughput at 1, 8 and 64 connections changed by +0.9%, +1.6% and
++2.9%. The 32 B streaming writer changed by +2.7%, 1 MiB static responses by
+-0.3%, 512 KiB echo by +0.3% and 193-route dispatch by +1.2%. A separate
+keep-alive latency run alternated 32 batches after warmup. Each batch
+contained 3,000 small responses for HTTP or HTTPS, or 1,000 compressed
+64 KiB responses. Percentages are medians of per-batch differences.
+
+| Transport | Baseline P99 (µs) | Candidate P99 (µs) | Paired P99 change |
+|---|---:|---:|---:|
+| HTTP | 43.00 | 42.85 | -0.1% |
+| TLS | 47.35 | 47.60 | +0.9% |
+| TLS-GZIP | 208.81 | 207.42 | -1.8% |
+
+Across eight alternating runs per connection count, incremental live heap
+per idle connection was 7.15 → 6.46 KiB at 64 connections and
+6.88 → 6.19 KiB at 256. Corresponding incremental resident memory was
+46.50 → 47.50 and 32.00 → 32.40 KiB per connection. With 16 simultaneous
+4 MiB uploads, median total live heap was 3.56 → 3.58 MiB across four runs.
+
+A separate 12-round memory sweep covered 64, 128, 256 and 512 idle
+connections. Live heap fell by 0.69 KiB per connection at each load. Median
+total process RSS at those loads was 5.25 → 5.28, 6.885 → 6.95,
+10.43 → 10.42 and 17.265 → 17.29 MiB. The allocator savings are reproducible.
+The resident footprint includes code pages and memory retained by the allocator.
+
+For 32 B writes over plain TCP, a 12-round repeat at scale 20 measured
++2.5% throughput, −9.0% user CPU and −1.7% combined user and system CPU.
+A 10-round TLS run measured −1.2% throughput, −1.5% user CPU and +0.4%
+combined CPU. An eight-size TCP sweep from 1 B to 64 KiB ranged from −2.1%
+to +6.9% throughput. The two negative sizes, 1 B and 23 B, were repeated
+for 12 longer rounds. Throughput changed by +1.8% and +0.2%, user CPU by
++5.4% and +5.0%, and combined CPU by −2.4% and −0.3%. For buffered reads
+of 8 B HTTP chunks, the short suite measured −3.9% throughput. Twelve rounds
+at scale 16 measured −0.9% throughput and +2.4% user CPU.
+
+Plain URL decoding was also checked independently after an intermediate
+variant slowed 3–128 B inputs. Direct construction for plain URLs and reuse
+of the first separator in query parsing brought eight-round single-field
+throughput up by 26%, 27%, 29%, 11% and 118% for 3, 16, 32, 128 and
+4,096 B values, respectively. The 16-field results above include both
+mostly plain and fully escaped queries.
+
+A direct raw-write alternative left plain 32 B stream throughput and user
+CPU worse than the baseline in the long three-way comparison. Reusing the
+producer's frame allocation was the more effective change. Further changes
+to buffering, flushing or fairness would affect latency or memory behavior.
+The low-single-digit differences and the results on this one host do not
+establish a universal performance limit.
+
+Bulk-decoder experiments and a different allocation scheme for pending reads were removed
+after neutral or adverse measurements. A separate TLS flush experiment also
+failed to improve latency consistently. The raw comparison, size matrix,
+latency, memory and experiment logs are in `build-bench/perf-next/`.
+To reproduce the main comparison, link both revisions with this benchmark
+source and run the command below.
+
+```sh
+python3 benchmarks/compare.py /path/to/baseline/chhttp_benchmarks \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 2 --output results.json
+```
 
 ## Iteration study (2026-12-01)
 

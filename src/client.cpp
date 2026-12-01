@@ -439,9 +439,10 @@ public:
   }
 
   Impl(std::string url, ClientOptions client_options)
-      : runtime(std::make_shared<detail::Runtime>()), base_url(std::move(url)),
-        options(std::move(client_options)) {
-    base = detail::parse_url(base_url);
+      : runtime(std::make_shared<detail::Runtime>()), options(std::move(client_options)) {
+    auto base = detail::parse_url(url);
+    if (base) base_url = base->origin() + base->target;
+    else base_url = base.error();
   }
 
   ~Impl() {
@@ -737,9 +738,12 @@ public:
             ErrorInfo{Error::cancelled, "Request cancelled"},
             TransferPhase::connect);
       }
-      const std::string wire_target = !options.proxy.url.empty() && !url.secure
-                                          ? url.origin() + url.target
-                                          : url.target;
+      std::string proxy_target;
+      std::string_view wire_target = url.target;
+      if (!options.proxy.url.empty() && !url.secure) {
+        proxy_target = url.origin() + url.target;
+        wire_target = proxy_target;
+      }
       auto write_timeout = limited_timeout(
           request_options.write_timeout.value_or(options.write_timeout),
           request_options.deadline);
@@ -840,7 +844,7 @@ public:
               options.authentication.password, *challenge);
           if (!authorization) co_return authorization.error();
           request.headers.set("Authorization", std::move(*authorization));
-          co_return co_await exchange(url, std::move(request),
+          co_return co_await exchange(std::move(url), std::move(request),
                                       std::move(request_options), control,
                                       redirects, true, allow_automatic_auth);
         }
@@ -877,7 +881,7 @@ public:
         }
         request.target = next_url->target;
         co_return co_await exchange(
-            *next_url, std::move(request), std::move(request_options), control,
+            std::move(*next_url), std::move(request), std::move(request_options), control,
             redirects + 1, false, same_origin && allow_automatic_auth);
       }
       co_return response;
@@ -889,8 +893,8 @@ public:
 
   Task<ResponseResult> request(Request request,
                                RequestOptions request_options) {
-    if (!base)
-      co_return base.error();
+    if (!base_url)
+      co_return base_url.error();
     if (request_options.on_data && request_options.on_data_async)
       co_return ErrorInfo{Error::invalid_argument,
                           "Configure either on_data or on_data_async"};
@@ -932,7 +936,7 @@ public:
         request_options.stop_token, [control] { control->cancel(); });
     if (request_options.cancellation && *request_options.cancellation)
       control->cancel();
-    auto url = detail::parse_url(request.target, base->origin() + base->target);
+    auto url = detail::parse_url(request.target, *base_url);
     if (!url) co_return url.error();
     request.target = url->target;
     if (control->cancelled())
@@ -973,7 +977,7 @@ public:
           co_return with_transfer(std::move(error), TransferPhase::connect);
       }
     }
-    co_return co_await exchange(*url, std::move(request),
+    co_return co_await exchange(std::move(*url), std::move(request),
                                 std::move(request_options), control, 0, false,
                                 true);
   }
@@ -1022,9 +1026,8 @@ public:
   }
 
   std::shared_ptr<detail::Runtime> runtime;
-  std::string base_url;
   ClientOptions options;
-  Result<detail::ParsedUrl> base;
+  Result<std::string> base_url;
   std::mutex mutex;
   std::unordered_map<std::string, std::vector<Lease>> pool;
   std::unordered_map<std::string, std::size_t> connection_counts;

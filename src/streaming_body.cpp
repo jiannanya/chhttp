@@ -180,77 +180,6 @@ StreamHandler make_file_producer(std::filesystem::path path,
     if (exception) std::rethrow_exception(exception);
   };
 }
-std::vector<std::string> split_parameters(std::string_view value) {
-  std::vector<std::string> output;
-  std::size_t start = 0;
-  bool quoted = false;
-  bool escaped = false;
-  for (std::size_t index = 0; index <= value.size(); ++index) {
-    const char ch = index == value.size() ? ';' : value[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (quoted && ch == '\\') {
-      escaped = true;
-      continue;
-    }
-    if (ch == '"') quoted = !quoted;
-    if (ch == ';' && !quoted) {
-      output.push_back(detail::trim(value.substr(start, index - start)));
-      start = index + 1;
-    }
-  }
-  return output;
-}
-
-Result<std::string> decode_parameter(std::string_view value) {
-  auto text = detail::trim(value);
-  if (text.empty() || text.front() != '"') return text;
-  if (text.size() < 2 || text.back() != '"')
-    return ErrorInfo{Error::multipart, "Unterminated quoted parameter"};
-  std::string output;
-  output.reserve(text.size() - 2);
-  for (std::size_t index = 1; index + 1 < text.size(); ++index) {
-    if (text[index] == '\\' && index + 2 < text.size()) ++index;
-    output.push_back(text[index]);
-  }
-  return output;
-}
-
-bool valid_boundary(std::string_view boundary) noexcept {
-  if (boundary.empty() || boundary.size() > 70 || boundary.back() == ' ')
-    return false;
-  constexpr std::string_view punctuation = "'()+_,-./:=? ";
-  return std::ranges::all_of(boundary, [&](unsigned char ch) {
-    return std::isalnum(ch) ||
-           punctuation.find(static_cast<char>(ch)) != std::string_view::npos;
-  });
-}
-
-Result<std::string> multipart_boundary(std::string_view content_type) {
-  auto parameters = split_parameters(content_type);
-  if (parameters.empty() ||
-      !detail::iequals(parameters.front(), "multipart/form-data"))
-    return ErrorInfo{Error::multipart,
-                     "Content-Type is not multipart/form-data"};
-  for (std::size_t index = 1; index < parameters.size(); ++index) {
-    const auto equal = parameters[index].find('=');
-    if (equal == std::string::npos ||
-        !detail::iequals(detail::trim(std::string_view(parameters[index])
-                                         .substr(0, equal)),
-                         "boundary"))
-      continue;
-    auto boundary = decode_parameter(
-        std::string_view(parameters[index]).substr(equal + 1));
-    if (!boundary) return boundary.error();
-    if (!valid_boundary(*boundary))
-      return ErrorInfo{Error::multipart, "Invalid multipart boundary"};
-    return boundary;
-  }
-  return ErrorInfo{Error::multipart, "Missing multipart boundary"};
-}
-
 std::string quote_parameter(std::string_view value) {
   std::string output;
   output.reserve(value.size());
@@ -264,6 +193,8 @@ std::string quote_parameter(std::string_view value) {
 
 Result<MultipartPart> parse_part_head(std::string_view input) {
   MultipartPart part;
+  std::size_t dispositions = 0;
+  std::size_t content_types = 0;
   std::size_t cursor = 0;
   while (cursor < input.size()) {
     const auto end = input.find("\r\n", cursor);
@@ -274,37 +205,26 @@ Result<MultipartPart> parse_part_head(std::string_view input) {
     const auto colon = line.find(':');
     if (colon == std::string_view::npos)
       return ErrorInfo{Error::multipart, "Malformed multipart header"};
-    auto name = detail::trim(line.substr(0, colon));
-    auto value = detail::trim(line.substr(colon + 1));
+    const auto name = detail::trim_whitespace(line.substr(0, colon));
+    const auto value = detail::trim_whitespace(line.substr(colon + 1));
     if (!detail::valid_header_name(name) || !detail::valid_header_value(value))
       return ErrorInfo{Error::multipart, "Invalid multipart header"};
-    part.headers.add(name, value);
-    if (detail::iequals(name, "Content-Type")) part.content_type = value;
-    if (detail::iequals(name, "Content-Disposition")) {
-      auto parameters = split_parameters(value);
-      if (parameters.empty() ||
-          !detail::iequals(parameters.front(), "form-data"))
-        return ErrorInfo{Error::multipart,
-                         "Unsupported multipart content disposition"};
-      for (std::size_t index = 1; index < parameters.size(); ++index) {
-        const auto equal = parameters[index].find('=');
-        if (equal == std::string::npos) continue;
-        auto key = detail::trim(
-            std::string_view(parameters[index]).substr(0, equal));
-        auto decoded = decode_parameter(
-            std::string_view(parameters[index]).substr(equal + 1));
-        if (!decoded) return decoded.error();
-        if (detail::iequals(key, "name")) part.name = *decoded;
-        if (detail::iequals(key, "filename")) part.filename = *decoded;
-      }
+    part.headers.add(std::string(name), std::string(value));
+    if (detail::iequals(name, "Content-Type")) {
+      ++content_types;
+      part.content_type = value;
+    } else if (detail::iequals(name, "Content-Disposition")) {
+      ++dispositions;
+      if (auto error = detail::parse_multipart_disposition(value, part, true))
+        return error;
     }
     if (end == std::string_view::npos) break;
     cursor = end + 2;
   }
-  if (part.headers.get_all("Content-Disposition").size() != 1)
+  if (dispositions != 1)
     return ErrorInfo{Error::multipart,
                      "Multipart part requires one Content-Disposition"};
-  if (part.headers.get_all("Content-Type").size() > 1)
+  if (content_types > 1)
     return ErrorInfo{Error::multipart,
                      "Multipart part has ambiguous Content-Type headers"};
   return part;
@@ -778,13 +698,16 @@ public:
 
   Impl(std::string content_type, MultipartParserOptions parser_options)
       : options(parser_options) {
-    auto parsed = multipart_boundary(content_type);
+    auto parsed = detail::multipart_boundary_parameter(content_type);
     if (!parsed) {
       error = parsed.error();
       return;
     }
-    boundary = std::move(*parsed);
-    first_marker = "--" + boundary;
+    if (!detail::valid_multipart_boundary(*parsed)) {
+      error = {Error::multipart, "Invalid multipart boundary"};
+      return;
+    }
+    first_marker = "--" + *parsed;
     delimiter = "\r\n" + first_marker;
   }
 
@@ -888,7 +811,7 @@ public:
           }
           if (!emit_data(events, position)) return error;
           events.push_back({MultipartEventType::part_end, part_count - 1,
-                            current, {}});
+                            std::move(current), {}});
           buffer.consume(suffix);
           state = State::boundary_suffix;
         } else {
@@ -945,7 +868,6 @@ public:
   MultipartParserOptions options;
   ErrorInfo error;
   State state{State::first_boundary};
-  std::string boundary;
   std::string first_marker;
   std::string delimiter;
   detail::ReadBuffer buffer;
@@ -1036,7 +958,7 @@ public:
 
 MultipartWriter::MultipartWriter(std::string boundary)
     : impl_(std::make_shared<Impl>()) {
-  if (!valid_boundary(boundary))
+  if (!detail::valid_multipart_boundary(boundary))
     boundary = detail::random_boundary();
   impl_->boundary = std::move(boundary);
 }
@@ -1151,12 +1073,12 @@ std::string Base64Encoder::update(std::span<const std::byte> data) {
   output.resize(groups * 4);
   char *destination = output.data();
   std::size_t cursor = 0;
-  while (pending_size_ < 3 && cursor < data.size())
-    pending_[pending_size_++] = data[cursor++];
-  if (pending_size_ == 3) {
+  if (pending_size_ != 0) {
+    while (pending_size_ < 3 && cursor < data.size())
+      pending_[pending_size_++] = data[cursor++];
+    if (pending_size_ < 3) return output;
     detail::base64_encode_blocks(
-        std::string_view(reinterpret_cast<const char *>(pending_.data()), 3),
-        destination);
+        std::string_view(reinterpret_cast<const char *>(pending_.data()), 3), destination);
     destination += 4;
     pending_size_ = 0;
   }
@@ -1181,11 +1103,10 @@ std::string Base64Encoder::finish() {
   const auto second = pending_size_ == 2
                           ? std::to_integer<unsigned>(pending_[1])
                           : 0u;
-  std::string output;
-  output.push_back(alphabet[first >> 2]);
-  output.push_back(alphabet[((first & 3) << 4) | (second >> 4)]);
-  output.push_back(pending_size_ == 2 ? alphabet[(second & 15) << 2] : '=');
-  output.push_back('=');
+  std::string output(4, '=');
+  output[0] = alphabet[first >> 2];
+  output[1] = alphabet[((first & 3) << 4) | (second >> 4)];
+  if (pending_size_ == 2) output[2] = alphabet[(second & 15) << 2];
   pending_size_ = 0;
   return output;
 }

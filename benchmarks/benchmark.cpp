@@ -238,8 +238,9 @@ void benchmark_parse(std::size_t iterations) {
 // ---------------------------------------------------------------------------
 // Encoding and streaming protocol paths, checked against their expected output.
 // ---------------------------------------------------------------------------
-void benchmark_encoding(std::size_t iterations) {
-  std::string payload(64 * 1024, '\0');
+void benchmark_encoding(std::size_t iterations, std::size_t size = 64 * 1024) {
+  const auto label = size == 64 * 1024 ? std::string("64 KiB") : std::to_string(size) + " bytes";
+  std::string payload(size, '\0');
   for (std::size_t i = 0; i < payload.size(); ++i)
     payload[i] = static_cast<char>(i);
   const auto encoded = chhttp::detail::base64_encode(payload);
@@ -252,7 +253,7 @@ void benchmark_encoding(std::size_t iterations) {
       result += encoder.finish();
       require(result == encoded);
     }
-    measurement.report("stream Base64 encode 64 KiB", static_cast<double>(iterations));
+    measurement.report("stream Base64 encode " + label, static_cast<double>(iterations));
     measurement.report_throughput(static_cast<double>(iterations) * payload.size());
   }
   {
@@ -261,7 +262,7 @@ void benchmark_encoding(std::size_t iterations) {
       auto result = chhttp::detail::base64_decode(encoded);
       require(result && *result == payload);
     }
-    measurement.report("Base64 decode 64 KiB", static_cast<double>(iterations));
+    measurement.report("Base64 decode " + label, static_cast<double>(iterations));
     measurement.report_throughput(static_cast<double>(iterations) * payload.size());
   }
 }
@@ -281,6 +282,40 @@ void benchmark_sse(std::size_t iterations) {
   for (std::size_t i = 0; i < iterations; ++i) require(!parser.feed(batch));
   require(count == iterations * 256 && !parser.finish());
   measurement.report("SSE parse 256-byte events", static_cast<double>(count));
+}
+
+void benchmark_query(std::size_t iterations) {
+  for (const std::string_view kind : {"plain", "mixed", "escaped"}) {
+    std::string query;
+    chhttp::Params expected;
+    for (int i = 0; i < 16; ++i) {
+      const bool escape = kind == "escaped" || (kind == "mixed" && i == 15);
+      if (i) query += '&';
+      query += escape ? "field%20name=long+value%2Fsubpath" : "field=long-value-subpath";
+      expected.emplace_back(escape ? "field name" : "field",
+                            escape ? "long value/subpath" : "long-value-subpath");
+    }
+    Measurement measurement;
+    for (std::size_t i = 0; i < iterations; ++i)
+      require(chhttp::parse_query(query) == expected);
+    measurement.report("parse 16 query fields " + std::string(kind), static_cast<double>(iterations));
+  }
+}
+
+void benchmark_url_resolution(std::size_t iterations) {
+  constexpr std::string_view base = "https://api.example.com:8443/v1/items?old";
+  for (const std::string_view reference : {"/v1/items/42?view=full", "../items/42?view=full",
+                                           "https://api.example.com:8443/items/42?view=full"}) {
+    const std::string_view target = reference.front() == '/'
+                                        ? "/v1/items/42?view=full" : "/items/42?view=full";
+    Measurement measurement;
+    for (std::size_t i = 0; i < iterations; ++i) {
+      auto url = chhttp::detail::parse_url(reference, base);
+      require(url && url->secure && url->host == "api.example.com" &&
+              url->port == 8443 && url->target == target);
+    }
+    measurement.report("URL resolve " + std::string(reference), static_cast<double>(iterations));
+  }
 }
 
 void benchmark_url_decode(std::size_t iterations) {
@@ -386,6 +421,60 @@ void benchmark_multipart(std::size_t iterations) {
     const auto label = "multipart build 16 x " + std::to_string(size) + " bytes";
     measurement.report(label.c_str(), static_cast<double>(repeats));
     std::printf("    output size %zu capacity %zu bytes\n", expected.second.size(), expected.second.capacity());
+  }
+}
+
+void benchmark_multipart_read(std::size_t iterations) {
+  for (const std::size_t size : {256u, 65536u}) {
+    const std::string payload(size, 'm');
+    chhttp::MultipartForm form;
+    for (int i = 0; i < 16; ++i)
+      form.push_back({.name = "field" + std::to_string(i), .filename = "upload.bin",
+                      .content_type = "application/octet-stream", .content = payload});
+    const auto [type, wire] = chhttp::make_multipart(form, "benchmark-boundary");
+    const auto repeats = size == 256 ? iterations : iterations / 16;
+    const auto label = "16 x " + std::to_string(size) + " bytes";
+    {
+      Measurement measurement;
+      for (std::size_t i = 0; i < repeats; ++i) {
+        auto result = chhttp::parse_multipart(wire, type);
+        require(result && result->size() == form.size());
+        for (std::size_t j = 0; j < form.size(); ++j)
+          require((*result)[j].name == form[j].name && (*result)[j].content == payload);
+      }
+      measurement.report("multipart buffered parse " + label, static_cast<double>(repeats));
+    }
+    {
+      Measurement measurement;
+      for (std::size_t i = 0; i < repeats; ++i) {
+        chhttp::MultipartParser parser(type);
+        std::size_t completed = 0;
+        std::size_t bytes = 0;
+        std::string_view remaining = wire;
+        while (!remaining.empty()) {
+          const auto chunk = remaining.substr(0, 16 * 1024);
+          auto events = parser.feed(chunk);
+          require(static_cast<bool>(events));
+          for (const auto &event : *events) {
+            require(event.part_index == completed && completed < form.size());
+            if (event.type == chhttp::MultipartEventType::part_data) {
+              require(event.data == std::string_view(payload).substr(bytes, event.data.size()));
+              bytes += event.data.size();
+            } else {
+              require(event.part.name == form[completed].name);
+              if (event.type == chhttp::MultipartEventType::part_end) {
+                require(bytes == size);
+                bytes = 0;
+                ++completed;
+              }
+            }
+          }
+          remaining.remove_prefix(chunk.size());
+        }
+        require(completed == form.size() && parser.finish());
+      }
+      measurement.report("multipart streaming parse " + label, static_cast<double>(repeats));
+    }
   }
 }
 
@@ -841,6 +930,7 @@ int main(int argc, char **argv) {
                 "cases:\n"
                 "  parse        request-head parsing\n"
                 "  chunked      buffered chunked-body parsing\n"
+                "  base64-sizes  Base64 encode/decode for short and medium inputs\n"
                 "  encoding     streaming Base64 encode and decode\n"
                 "  sse          SSE event parsing\n"
                 "  websocket    buffered masked WebSocket frame parsing\n"
@@ -848,7 +938,10 @@ int main(int argc, char **argv) {
                 "  keep-alive   single-connection round trips\n"
                 "  event-matrix  SSE payload/ending/fragmentation matrix\n"
                 "  event-batch   SSE LF/CR/CRLF batched inputs\n"
+                "  form-read    buffered and streaming multipart parsing\n"
                 "  multipart     small/large multipart construction\n"
+                "  query-fields  plain, mixed and escaped parameter lists\n"
+                "  url-resolve  origin-form, relative and absolute targets\n"
                 "  url-decode   percent/plus decoding of escaped query values\n"
                 "  sse-format   format events with data, type, ID and retry\n"
                 "  1-conn       60k requests over 1 connection\n"
@@ -874,12 +967,21 @@ int main(int argc, char **argv) {
   std::printf("chhttp benchmarks (scale %zu), peak resident %.1f MiB\n\n", scale,
               static_cast<double>(peak_resident_bytes()) / 1048576.0);
   if (selected("event-batch")) benchmark_event_batch(1000 * scale);
+  if (selected("form-read")) benchmark_multipart_read(4000 * scale);
   if (selected("multipart")) benchmark_multipart(10000 * scale);
   if (selected("event-matrix")) benchmark_event_matrix(20000 * scale);
+  if (selected("query-fields")) benchmark_query(100000 * scale);
+  if (selected("url-resolve")) benchmark_url_resolution(300000 * scale);
   if (selected("url-decode")) benchmark_url_decode(10000 * scale);
   if (selected("sse-format")) benchmark_sse_format(1000000 * scale);
   if (selected("parse")) benchmark_parse(200000 * scale);
   if (selected("chunked")) benchmark_chunked(256 * scale);
+  if (selected("base64-sizes")) {
+    for (std::size_t size : {3u, 32u, 48u, 51u, 75u, 93u, 96u, 127u, 192u, 1024u, 4095u}) {
+      const auto iterations = std::min<std::size_t>(500000, 16 * 1024 * 1024 / size);
+      benchmark_encoding(iterations * scale, size);
+    }
+  }
   if (selected("encoding")) benchmark_encoding(2048 * scale);
   if (selected("sse")) benchmark_sse(4096 * scale);
   if (selected("websocket")) benchmark_websocket_frames(512 * scale);

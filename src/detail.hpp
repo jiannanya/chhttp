@@ -121,7 +121,12 @@ Result<std::string> resolve_url(std::string_view base,
 bool iequals(std::string_view lhs, std::string_view rhs) noexcept;
 bool istarts_with(std::string_view value, std::string_view prefix) noexcept;
 std::string lower(std::string_view value);
+std::string_view trim_whitespace(std::string_view value) noexcept;
 std::string trim(std::string_view value);
+Result<std::string> multipart_boundary_parameter(std::string_view content_type);
+bool valid_multipart_boundary(std::string_view boundary) noexcept;
+ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &part,
+                                      bool require_form_data);
 // Borrows the stored value so internal callers do not materialize a std::string
 // for every header they merely inspect.
 const std::string *find_header(const Headers &headers,
@@ -479,6 +484,9 @@ write_response_head(const std::shared_ptr<Connection> &connection,
 Task<ErrorInfo> write_chunk(const std::shared_ptr<Connection> &connection,
                             std::string_view data,
                             std::chrono::milliseconds timeout);
+Task<ErrorInfo> write_stream_chunk(const std::shared_ptr<Connection> &connection,
+                                   std::string &data,
+                                   std::chrono::milliseconds timeout);
 Task<ErrorInfo> write_last_chunk(
     const std::shared_ptr<Connection> &connection,
     std::chrono::milliseconds timeout);
