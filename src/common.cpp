@@ -1,4 +1,5 @@
 #include "detail.hpp"
+#include "byte_scan.hpp"
 
 #ifdef CHHTTP_HAS_CRYPTO
 #include <openssl/evp.h>
@@ -10,6 +11,10 @@
 #include <brotli/encode.h>
 #include <zlib.h>
 #include <zstd.h>
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 #include <array>
@@ -135,19 +140,11 @@ Task<bool> StreamWriter::flush() {
 
 bool StreamWriter::open() const noexcept { return sink_ && sink_->open(); }
 
-Task<bool> SseWriter::send(const SseEvent &event) {
-  co_return co_await writer_.write(format_sse(event));
-}
-
-Task<bool> SseWriter::data(std::string_view value) {
-  co_return co_await send(SseEvent{.data = std::string(value)});
-}
-
-Task<bool> SseWriter::comment(std::string_view value) {
-  std::string line = ": ";
-  line.append(value);
-  line.append("\n\n");
-  co_return co_await writer_.write(line);
+// Internal writers have already produced an owning string. Their enclosing
+// task captures exceptions from a synchronous sink.
+Task<bool> StreamWriter::write_owned(std::string data) {
+  if (!sink_) return failed_stream_operation();
+  return sink_->write(std::move(data));
 }
 
 void Response::set_header(std::string name, std::string value) {
@@ -234,19 +231,94 @@ std::string WebSocket::subprotocol() const {
   return channel_ ? channel_->subprotocol() : std::string{};
 }
 
-std::string url_encode(std::string_view value, bool space_as_plus) {
+namespace {
+struct UrlByte {
+  char bytes[3];
+  unsigned char length;
+};
+
+// The unreserved alphabet is shared by both URL-encoding modes. A locale
+// may recognise additional alphanumerics, so check it before emitting an escape.
+constexpr auto url_bytes = [] {
   constexpr char hex[] = "0123456789ABCDEF";
-  std::string output;
-  output.reserve(value.size() * 3 / 2);
+  std::array<std::array<UrlByte, 256>, 2> modes{};
+  for (auto &table : modes) {
+    for (unsigned i = 0; i < table.size(); ++i)
+      table[i] = {{'%', hex[i >> 4], hex[i & 15]}, 3};
+    for (const unsigned char ch : std::string_view(
+             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"))
+      table[ch] = {{static_cast<char>(ch), 0, 0}, 1};
+  }
+  modes[1][' '] = {{'+', 0, 0}, 1};
+  return modes;
+}();
+
+std::size_t url_encoded_size(std::string_view value, bool space_as_plus,
+                             std::size_t available) {
+  const auto &table = url_bytes[space_as_plus];
+  std::size_t escapes = 0;
+  for (const unsigned char ch : value)
+    escapes += table[ch].length == 3 && !std::isalnum(ch);
+  if (value.size() > available || escapes > (available - value.size()) / 2)
+    throw std::length_error("Encoded URL exceeds the string size limit");
+  return value.size() + 2 * escapes;
+}
+
+char *write_url_encoded(char *out, std::string_view value, bool space_as_plus) {
+  const auto &table = url_bytes[space_as_plus];
   for (const unsigned char ch : value) {
-    if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
-      output.push_back(static_cast<char>(ch));
-    } else if (space_as_plus && ch == ' ') {
-      output.push_back('+');
+    const auto &code = table[ch];
+    if (code.length == 1) *out++ = code.bytes[0];
+    else if (std::isalnum(ch)) *out++ = static_cast<char>(ch);
+    else {
+      std::memcpy(out, code.bytes, 3);
+      out += 3;
+    }
+  }
+  return out;
+}
+} // namespace
+
+std::string url_encode(std::string_view value, bool space_as_plus) {
+  if (value.empty()) return {};
+  if (value.size() <= 8) {
+    const auto &table = url_bytes[space_as_plus];
+    if (value.size() == 1) {
+      const auto ch = static_cast<unsigned char>(value.front());
+      const auto &code = table[ch];
+      if (code.length == 1) return std::string(1, code.bytes[0]);
+      if (std::isalnum(ch)) return std::string(1, static_cast<char>(ch));
+      return std::string(code.bytes, 3);
+    }
+    // Each store writes a whole entry. The next byte replaces its length
+    // field, and the last store has one spare byte past the longest encoding.
+    static_assert(sizeof(UrlByte) == 4);
+    std::array<char, 8 * 3 + 1> buffer;
+    char *end = buffer.data();
+    for (const unsigned char ch : value) {
+      const auto &code = table[ch];
+      std::memcpy(end, &code, sizeof(code));
+      if (code.length == 3 && std::isalnum(ch)) *end++ = static_cast<char>(ch);
+      else end += code.length;
+    }
+    return std::string(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
+  }
+  std::string output;
+  const auto size = url_encoded_size(value, space_as_plus, output.max_size());
+  if (size == value.size()) {
+    output.assign(value);
+    if (space_as_plus) std::replace(output.begin(), output.end(), ' ', '+');
+  } else {
+    output.resize(size);
+    if ((size - value.size()) / 2 == value.size()) {
+      // Every input byte expanded to a percent triplet in the size pass.
+      char *out = output.data();
+      for (const unsigned char ch : value) {
+        std::memcpy(out, url_bytes[0][ch].bytes, 3);
+        out += 3;
+      }
     } else {
-      output.push_back('%');
-      output.push_back(hex[ch >> 4]);
-      output.push_back(hex[ch & 0x0f]);
+      write_url_encoded(output.data(), value, space_as_plus);
     }
   }
   return output;
@@ -262,44 +334,70 @@ bool has_url_escapes(std::string_view value, bool plus_as_space) {
 // writing individual bytes needs no capacity check or terminator update.
 const char *decode_url_escapes(std::string_view value, bool plus_as_space,
                                std::string &output) {
-  std::size_t written = 0;
-  static constexpr auto hex_values = [] {
-    std::array<unsigned char, 256> result{};
-    result.fill(0xff);
-    for (unsigned char ch = '0'; ch <= '9'; ++ch) result[ch] = ch - '0';
-    for (unsigned char ch = 'a'; ch <= 'f'; ++ch) result[ch] = ch - 'a' + 10;
-    for (unsigned char ch = 'A'; ch <= 'F'; ++ch) result[ch] = ch - 'A' + 10;
-    return result;
-  }();
-  for (std::size_t index = 0; index < value.size(); ++index) {
-    if (value[index] == '%') {
-      if (index + 2 >= value.size())
-        return "Truncated percent escape";
-      const int high = hex_values[static_cast<unsigned char>(value[index + 1])];
-      const int low = hex_values[static_cast<unsigned char>(value[index + 2])];
-      if ((high | low) > 15) {
-        return "Invalid percent escape";
-      }
-      output[written++] = static_cast<char>((high << 4) | low);
-      index += 2;
-    } else if (plus_as_space && value[index] == '+') {
-      output[written++] = ' ';
+  const char *input = value.data();
+  const char *const end = input + value.size();
+  char *out = output.data();
+  while (input != end) {
+    const char ch = *input++;
+    if (ch == '%') {
+      if (end - input < 2) return "Truncated percent escape";
+      const int high = detail::hex_values[static_cast<unsigned char>(input[0])];
+      const int low = detail::hex_values[static_cast<unsigned char>(input[1])];
+      if ((high | low) > 15) return "Invalid percent escape";
+      *out++ = static_cast<char>((high << 4) | low);
+      input += 2;
     } else {
-      output[written++] = value[index];
+      *out++ = plus_as_space && ch == '+' ? ' ' : ch;
     }
   }
-  output.resize(written);
+  output.resize(static_cast<std::size_t>(out - output.data()));
   return nullptr;
 }
 
-bool decode_query_field(std::string_view value, std::string &output) {
+bool decode_query_field(std::string_view value, std::string &output,
+                        bool escaped) {
+  // Reserve the known bound explicitly to avoid geometric growth when a
+  // field is just larger than the inline string storage.
   if (value.size() > output.capacity()) output.reserve(value.size());
-  if (!has_url_escapes(value, true)) {
+  if (!escaped) {
     output.assign(value);
     return true;
   }
   output.resize(value.size());
   return !decode_url_escapes(value, true, output);
+}
+// Walk short fields once, recording which side of the first equals sign
+// requires decoding. Plain queries omit escape tracking entirely.
+template <bool Decode>
+void append_short_query_fields(Params &result, std::string_view query) {
+  std::size_t start = 0, equal = std::string_view::npos;
+  bool encoded_key = false, encoded_value = false;
+  for (std::size_t i = 0; i <= query.size(); ++i) {
+    const char ch = i == query.size() ? '&' : query[i];
+    if (ch == '&') {
+      if (i != start) {
+        const auto key = query.substr(start, std::min(equal, i) - start);
+        const auto value = equal < i ? query.substr(equal + 1, i - equal - 1)
+                                     : std::string_view{};
+        if (Decode && (encoded_key || encoded_value)) {
+          auto &[decoded_key, decoded_value] = result.emplace_back();
+          if (!decode_query_field(key, decoded_key, encoded_key) ||
+              !decode_query_field(value, decoded_value, encoded_value))
+            result.pop_back();
+        } else {
+          result.emplace_back(key, value);
+        }
+      }
+      start = i + 1;
+      equal = std::string_view::npos;
+      encoded_key = encoded_value = false;
+    } else if (ch == '=' && equal == std::string_view::npos) {
+      equal = i;
+    } else if (Decode && (ch == '%' || ch == '+')) {
+      if (equal == std::string_view::npos) encoded_key = true;
+      else encoded_value = true;
+    }
+  }
 }
 } // namespace
 
@@ -315,7 +413,38 @@ Params parse_query(std::string_view query) {
   Params result;
   if (!query.empty() && query.front() == '?') query.remove_prefix(1);
   if (query.empty()) return result;
-  const bool plain = !has_url_escapes(query, true);
+  if (query.size() <= 32) {
+    unsigned escapes = 0, fields = 1;
+    for (const char ch : query) {
+      fields += ch == '&';
+      escapes |= ch == '%' || ch == '+';
+    }
+    result.reserve(fields);
+    if (fields == 1 && !escapes) {
+      const auto equal = query.find('=');
+      const auto value = equal == std::string_view::npos ? std::string_view{}
+                                                        : query.substr(equal + 1);
+      result.emplace_back(query.substr(0, equal), value);
+    } else if (escapes) {
+      append_short_query_fields<true>(result, query);
+    } else {
+      append_short_query_fields<false>(result, query);
+    }
+    return result;
+  }
+  // Keep one cursor for the next escape, skipping whole runs of plain fields.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  auto next_escape = detail::find_byte_pair<'%', '+'>(query);
+#else
+  // Let libc select its optimized search for the initial, potentially long
+  // plain span. Later scans stop at the next escape of either kind.
+  auto next_escape = std::min(query.find('%'), query.find('+'));
+#endif
+  const auto advance_escape = [&](std::size_t from) {
+    const auto rest = query.substr(from);
+    const auto offset = detail::find_byte_pair<'%', '+'>(rest);
+    next_escape = offset == std::string_view::npos ? offset : from + offset;
+  };
   // Reuse the first separator for both capacity and parsing. A single-field
   // query needs no separator count.
   auto end = query.find('&');
@@ -335,13 +464,18 @@ Params parse_query(std::string_view query) {
       const auto key = part.substr(0, equal);
       const auto value = equal == std::string_view::npos ? std::string_view{}
                                                         : part.substr(equal + 1);
-      if (plain) {
+      if (next_escape >= end) {
         result.emplace_back(key, value);
       } else {
         auto &[decoded_key, decoded_value] = result.emplace_back();
-        if (!decode_query_field(key, decoded_key) ||
-            !decode_query_field(value, decoded_value))
+        const auto key_end = start + key.size();
+        const bool encoded_key = next_escape < key_end;
+        if (encoded_key) advance_escape(key_end);
+        const bool encoded_value = next_escape < end;
+        if (!decode_query_field(key, decoded_key, encoded_key) ||
+            !decode_query_field(value, decoded_value, encoded_value))
           result.pop_back();
+        if (encoded_value && end != std::string_view::npos) advance_escape(end + 1);
       }
     }
     if (end == std::string_view::npos) break;
@@ -353,11 +487,22 @@ Params parse_query(std::string_view query) {
 
 std::string make_query(const Params &params) {
   std::string output;
+  if (params.empty()) return output;
+  // One equals sign per pair and one ampersand between adjacent pairs.
+  if (params.size() > output.max_size() / 2 + output.max_size() % 2)
+    throw std::length_error("Encoded query exceeds the string size limit");
+  std::size_t size = params.size() + (params.size() - 1);
   for (const auto &[key, value] : params) {
-    if (!output.empty()) output.push_back('&');
-    output += url_encode(key, true);
-    output.push_back('=');
-    output += url_encode(value, true);
+    size += url_encoded_size(key, true, output.max_size() - size);
+    size += url_encoded_size(value, true, output.max_size() - size);
+  }
+  output.resize(size);
+  char *out = output.data();
+  for (const auto &[key, value] : params) {
+    if (out != output.data()) *out++ = '&';
+    out = write_url_encoded(out, key, true);
+    *out++ = '=';
+    out = write_url_encoded(out, value, true);
   }
   return output;
 }
@@ -1019,7 +1164,12 @@ Result<std::string> digest_auth(
 #endif
 }
 
-std::string format_sse(const SseEvent &event) {
+namespace {
+std::string format_sse_fields(std::string_view data, std::string_view type,
+                              std::string_view id,
+                              std::optional<std::chrono::milliseconds> retry_delay) {
+  if (data.empty() && type.empty() && id.empty() && !retry_delay)
+    return "data: \n\n";
   std::string output;
   // Reserve the data and its line prefixes up front. Checked additions retain
   // string's length_error behavior instead of wrapping for oversized inputs.
@@ -1029,45 +1179,81 @@ std::string format_sse(const SseEvent &event) {
       throw std::length_error("SSE event is too large");
     capacity += size;
   };
-  const auto newlines = static_cast<std::size_t>(
-      std::count(event.data.begin(), event.data.end(), '\n'));
-  add(event.data.size() - newlines);
+  auto end = data.find('\n');
+  const auto newlines = end == std::string_view::npos ? 0 :
+      static_cast<std::size_t>(std::count(data.begin(), data.end(), '\n'));
+  add(data.size() - newlines);
   const auto lines = newlines + 1;
   if (lines > (output.max_size() - capacity) / 7)
     throw std::length_error("SSE event is too large");
   add(lines * 7);
-  if (!event.event.empty()) { add(8); add(event.event.size()); }
-  if (!event.id.empty()) { add(5); add(event.id.size()); }
-  const auto retry = event.retry ? std::to_string(event.retry->count()) : std::string{};
-  if (event.retry) { add(8); add(retry.size()); }
+  if (!type.empty()) { add(8); add(type.size()); }
+  if (!id.empty()) { add(5); add(id.size()); }
+  using Rep = std::chrono::milliseconds::rep;
+  std::array<char, std::numeric_limits<Rep>::digits10 + 3> digits;
+  std::string_view retry;
+  if (retry_delay) {
+    const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(),
+                                         retry_delay->count());
+    retry = {digits.data(), static_cast<std::size_t>(converted.ptr - digits.data())};
+    add(8);
+    add(retry.size());
+  }
   output.reserve(capacity);
-  if (!event.event.empty()) {
+  if (!type.empty()) {
     output.append("event: ");
-    output.append(event.event);
+    output.append(type);
     output.push_back('\n');
   }
-  if (!event.id.empty()) {
+  if (!id.empty()) {
     output.append("id: ");
-    output.append(event.id);
+    output.append(id);
     output.push_back('\n');
   }
-  if (event.retry) {
+  if (retry_delay) {
     output.append("retry: ");
     output.append(retry);
     output.push_back('\n');
   }
   std::size_t start = 0;
-  do {
-    const auto end = event.data.find('\n', start);
-    output += "data: ";
-    output.append(event.data, start,
-                  end == std::string::npos ? std::string::npos : end - start);
-    output.push_back('\n');
-    if (end == std::string::npos) break;
+  output.append("data: ");
+  while (end != std::string_view::npos) {
+    output.append(data.substr(start, end - start));
+    output.append("\ndata: ");
     start = end + 1;
-  } while (start <= event.data.size());
-  output.push_back('\n');
+    end = data.find('\n', start);
+  }
+  output.append(data.substr(start));
+  output.append("\n\n");
   return output;
+}
+} // namespace
+
+std::string format_sse(const SseEvent &event) {
+  return format_sse_fields(event.data, event.event, event.id, event.retry);
+}
+
+Task<bool> SseWriter::send(const SseEvent &event) {
+  try {
+    return writer_.write_owned(format_sse(event));
+  } catch (...) {
+    return failed_stream_operation(std::current_exception());
+  }
+}
+
+Task<bool> SseWriter::data(std::string_view value) {
+  try {
+    return writer_.write_owned(format_sse_fields(value, {}, {}, {}));
+  } catch (...) {
+    return failed_stream_operation(std::current_exception());
+  }
+}
+
+Task<bool> SseWriter::comment(std::string_view value) {
+  std::string line = ": ";
+  line.append(value);
+  line.append("\n\n");
+  co_return co_await writer_.write_owned(std::move(line));
 }
 
 } // namespace chhttp
@@ -1412,8 +1598,28 @@ bool has_token(const Headers &headers, std::string_view name,
 }
 
 void base64_encode_blocks(std::string_view value, char *output) noexcept {
-  static constexpr std::string_view alphabet =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  constexpr auto lanes = base64_batch_triples;
+  const auto blocks = value.size() / (3 * lanes) * lanes;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (blocks) {
+    const auto table = vld1q_u8_x4(
+        reinterpret_cast<const std::uint8_t *>(base64_alphabet.data()));
+    const auto sextet_mask = vdupq_n_u8(63);
+    for (std::size_t block = 0; block < blocks; block += lanes) {
+      const auto input = vld3q_u8(
+          reinterpret_cast<const std::uint8_t *>(value.data() + block * 3));
+      const auto a = input.val[0], b = input.val[1], c = input.val[2];
+      uint8x16x4_t encoded;
+      encoded.val[0] = vqtbl4q_u8(table, vshrq_n_u8(a, 2));
+      encoded.val[1] = vqtbl4q_u8(table, vandq_u8(sextet_mask,
+          vorrq_u8(vshlq_n_u8(a, 4), vshrq_n_u8(b, 4))));
+      encoded.val[2] = vqtbl4q_u8(table, vandq_u8(sextet_mask,
+          vorrq_u8(vshlq_n_u8(b, 2), vshrq_n_u8(c, 6))));
+      encoded.val[3] = vqtbl4q_u8(table, vandq_u8(sextet_mask, c));
+      vst4q_u8(reinterpret_cast<std::uint8_t *>(output + block * 4), encoded);
+    }
+  }
+#else
   // Arithmetic translation lets the compiler vectorize independent triples
   // without indexed loads from the alphabet.
   const auto encode = [](unsigned char sextet) -> char {
@@ -1424,8 +1630,6 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
     if (sextet == 63) ch = '/';
     return static_cast<char>(ch);
   };
-  constexpr std::size_t lanes = 16;
-  const auto blocks = value.size() / (3 * lanes) * lanes;
   for (std::size_t block = 0; block < blocks; ++block) {
     const auto a = static_cast<unsigned char>(value[block * 3]);
     const auto b = static_cast<unsigned char>(value[block * 3 + 1]);
@@ -1435,18 +1639,12 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
     output[block * 4 + 2] = encode(((b & 15) << 2) | (c >> 6));
     output[block * 4 + 3] = encode(c & 63);
   }
+#endif
   output += blocks * 4;
   value.remove_prefix(blocks * 3);
   for (std::size_t offset = 0; offset < value.size(); offset += 3) {
-    const auto first = static_cast<unsigned char>(value[offset]);
-    const auto second = static_cast<unsigned char>(value[offset + 1]);
-    const auto third = static_cast<unsigned char>(value[offset + 2]);
-    const std::uint32_t bits = (static_cast<std::uint32_t>(first) << 16) |
-                               (static_cast<std::uint32_t>(second) << 8) | third;
-    *output++ = alphabet[(bits >> 18) & 0x3f];
-    *output++ = alphabet[(bits >> 12) & 0x3f];
-    *output++ = alphabet[(bits >> 6) & 0x3f];
-    *output++ = alphabet[bits & 0x3f];
+    base64_encode_triple(value.data() + offset, output);
+    output += 4;
   }
 }
 
@@ -1469,29 +1667,108 @@ std::string base64_encode(std::string_view value) {
   return output;
 }
 
-Result<std::string> base64_decode(std::string_view value) {
-  static constexpr auto decode = [] {
-    std::array<unsigned char, 256> table{};
-    table.fill(0xff);
-    constexpr std::string_view alphabet =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (std::size_t i = 0; i < alphabet.size(); ++i)
-      table[static_cast<unsigned char>(alphabet[i])] = static_cast<unsigned char>(i);
-    return table;
-  }();
-  if (value.size() % 4 != 0)
-    return ErrorInfo{Error::protocol, "Invalid Base64 length"};
+namespace {
+constexpr auto base64_decode_table = [] {
+  std::array<unsigned char, 256> table{};
+  table.fill(0xff);
+  for (std::size_t i = 0; i < base64_alphabet.size(); ++i)
+    table[static_cast<unsigned char>(base64_alphabet[i])] = static_cast<unsigned char>(i);
+  return table;
+}();
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// Write one unpadded triple and return the OR of its sextets. Bit 7 marks
+// a non-alphabet byte. A short input can check several quartets together.
+unsigned decode_base64_triple(const char *bytes, char *out) noexcept {
+  const auto *input = reinterpret_cast<const unsigned char *>(bytes);
+  const auto a = base64_decode_table[input[0]], b = base64_decode_table[input[1]];
+  const auto c = base64_decode_table[input[2]], d = base64_decode_table[input[3]];
+  out[0] = static_cast<char>((a << 2) | (b >> 4));
+  out[1] = static_cast<char>((b << 4) | (c >> 2));
+  out[2] = static_cast<char>((c << 6) | d);
+  return a | b | c | d;
+}
+
+Result<std::string> decode_base64_blocks(std::string_view value);
+
+// A nonempty short input ends in exactly one complete or padded quartet.
+// Invalid inputs fall through to the scalar validator for the original error.
+template <std::size_t Size = 0>
+Result<std::string> decode_short_base64(std::string_view value) {
+  const auto size = Size ? Size : value.size();
+  char bytes[(Size ? Size : 64) / 4 * 3];
+  const auto last = size - 4;
+  unsigned flags = 0;
+  for (std::size_t i = 0; i < last; i += 4)
+    flags |= decode_base64_triple(value.data() + i, bytes + i / 4 * 3);
+  const auto *tail = value.data() + last;
+  char *out = bytes + last / 4 * 3;
+  const auto count = size / 4 * 3;
+  if (tail[3] != '=') {
+    flags |= decode_base64_triple(tail, out);
+    if (flags < 64) return std::string(bytes, count);
+  } else {
+    const auto a = base64_decode_table[static_cast<unsigned char>(tail[0])];
+    const auto b = base64_decode_table[static_cast<unsigned char>(tail[1])];
+    flags |= a | b;
+    out[0] = static_cast<char>((a << 2) | (b >> 4));
+    if (tail[2] == '=') {
+      if (flags < 64) return std::string(bytes, count - 2);
+    } else {
+      const auto c = base64_decode_table[static_cast<unsigned char>(tail[2])];
+      out[1] = static_cast<char>((b << 4) | (c >> 2));
+      if ((flags | c) < 64) return std::string(bytes, count - 1);
+    }
+  }
+  return decode_base64_blocks(value);
+}
+
+#endif
+
+Result<std::string> decode_base64_blocks(std::string_view value) {
+  const auto &decode = base64_decode_table;
   std::string output(value.size() / 4 * 3, '\0');
-  std::size_t written = 0;
-  for (std::size_t offset = 0; offset < value.size(); offset += 4) {
+  char *out = output.data();
+  std::size_t offset = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (value.size() >= 64) {
+    const auto bulk_size = value.size() - (value.back() == '=' ? 4 : 0);
+    // Two table lookups cover the ASCII interval from '+' through 'z'.
+    // Out-of-range bytes keep the invalid sentinel. The scalar path locates
+    // the first bad character and decodes the final padded quartet.
+    constexpr unsigned first = '+';
+    constexpr unsigned second = first + 64;
+    const auto low = vld1q_u8_x4(decode.data() + first);
+    const auto high = vld1q_u8(decode.data() + second);
+    const auto lookup = [&](uint8x16_t bytes) {
+      const auto low_result = vqtbx4q_u8(vdupq_n_u8(0xff), low,
+                                         vsubq_u8(bytes, vdupq_n_u8(first)));
+      return vqtbx1q_u8(low_result, high, vsubq_u8(bytes, vdupq_n_u8(second)));
+    };
+    for (; bulk_size - offset >= 64; offset += 64) {
+      const auto chars = vld4q_u8(
+          reinterpret_cast<const std::uint8_t *>(value.data() + offset));
+      const auto a = lookup(chars.val[0]), b = lookup(chars.val[1]);
+      const auto c = lookup(chars.val[2]), d = lookup(chars.val[3]);
+      if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) >= 64) break;
+      uint8x16x3_t result;
+      result.val[0] = vorrq_u8(vshlq_n_u8(a, 2), vshrq_n_u8(b, 4));
+      result.val[1] = vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2));
+      result.val[2] = vorrq_u8(vshlq_n_u8(c, 6), d);
+      vst3q_u8(reinterpret_cast<std::uint8_t *>(out), result);
+      out += 48;
+    }
+  }
+#endif
+  for (; offset < value.size(); offset += 4) {
     const auto a = decode[static_cast<unsigned char>(value[offset])];
     const auto b = decode[static_cast<unsigned char>(value[offset + 1])];
     const auto c = decode[static_cast<unsigned char>(value[offset + 2])];
     const auto d = decode[static_cast<unsigned char>(value[offset + 3])];
     if ((a | b | c | d) < 64) {
-      output[written++] = static_cast<char>((a << 2) | (b >> 4));
-      output[written++] = static_cast<char>((b << 4) | (c >> 2));
-      output[written++] = static_cast<char>((c << 6) | d);
+      *out++ = static_cast<char>((a << 2) | (b >> 4));
+      *out++ = static_cast<char>((b << 4) | (c >> 2));
+      *out++ = static_cast<char>((c << 6) | d);
       continue;
     }
     // Padding is only legal in the final quartet. Preserve the decoder's
@@ -1512,12 +1789,36 @@ Result<std::string> base64_decode(std::string_view value) {
         bits = (bits << 6) | static_cast<std::uint32_t>(position);
       }
     }
-    output[written++] = static_cast<char>((bits >> 16) & 0xff);
-    if (padding < 2) output[written++] = static_cast<char>((bits >> 8) & 0xff);
-    if (padding == 0) output[written++] = static_cast<char>(bits & 0xff);
+    *out++ = static_cast<char>((bits >> 16) & 0xff);
+    if (padding < 2) *out++ = static_cast<char>((bits >> 8) & 0xff);
+    if (padding == 0) *out++ = static_cast<char>(bits & 0xff);
+    // A quartet outside the alphabet can only succeed at the padded tail.
+    output.resize(static_cast<std::size_t>(out - output.data()));
+    return output;
   }
-  output.resize(written);
   return output;
+}
+
+} // namespace
+
+Result<std::string> base64_decode(std::string_view value) {
+  if (value.size() % 4 != 0)
+    return ErrorInfo{Error::protocol, "Invalid Base64 length"};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (value.size() < 64 || (value.size() == 64 && value.back() == '=')) {
+    if (value.empty()) return std::string{};
+    switch (value.size()) {
+    case 4: return decode_short_base64<4>(value);
+    case 8: return decode_short_base64<8>(value);
+    case 12: return decode_short_base64<12>(value);
+    case 16: return decode_short_base64<16>(value);
+    case 32: return decode_short_base64<32>(value);
+    case 64: return decode_short_base64<64>(value);
+    default: return decode_short_base64(value);
+    }
+  }
+#endif
+  return decode_base64_blocks(value);
 }
 
 std::string sha1_base64(std::string_view value) {

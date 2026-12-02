@@ -29,17 +29,25 @@ Failures and missing measurements stop the comparison.
 | Selector | Workload |
 |---|---|
 | `parse` | HTTP request headers, including query decoding |
-| `chunked` | Buffered 8-byte HTTP chunks with trailers |
+| `chunked` | Buffered 8-byte HTTP chunks with trailers, with and without size-line extensions |
 | `encoding`, `base64-sizes` | Binary streaming Base64 encode and decode at 64 KiB and across small/medium block boundaries |
+| `base64-feeds` | Encoding one 32,017-byte payload in consecutive 1–16,384 B feeds |
 | `sse` | Formatting and parsing 256-byte SSE events |
 | `sse-format` | Formatting only, with type, ID and retry metadata |
+| `url-encode` | Short and long plain, mixed and binary URL components, plus a 16-field outgoing query |
+| `body-writers` | SSE data and JSON string writes to a synchronous byte-checking sink at 0–16 KiB |
+| `parameter-routes` | Loopback requests through 64 routes with a shared parameter and distinct literal suffixes |
 | `url-decode` | Escaped query decoding with percent escapes and plus signs |
 | `multipart` | Automatic boundaries and 16-part small/large buffered forms |
 | `form-read` | Buffered and incremental parsing of 16-part forms with 256-byte or 64 KiB payloads |
 | `query-fields` | Ordered plain, mixed and escaped 16-field query strings |
 | `url-resolve` | Origin-form, relative and absolute request targets |
+| `event-wire`, `query-wire` | Delivery of 256-byte SSE events and GET requests with 16 mixed query fields over persistent TCP connections |
 | `event-matrix`, `event-batch` | SSE sizes, LF/CR/CRLF endings, fragmentation and batching |
 | `websocket` | Buffered masked 256-byte binary WebSocket frames |
+| `ws-messages`, `ws-matrix` | Checked ASCII, multibyte and mixed UTF-8 text, 16-fragment messages, and binary frame sizes from 0 to 16 KiB |
+| `ws-rtt` | 32-byte and 4 KiB text message round trips over a persistent WebSocket |
+| `small-file` | 1 KiB mounted file over loopback TCP |
 | `streaming` | 32-byte chunked response writes over loopback TCP |
 | `keep-alive`, `1-conn`, `8-conn`, `64-conn` | TCP request round trips |
 | `static`, `echo`, `routing` | Files, buffered bodies, route-table lookup |
@@ -50,6 +58,364 @@ client and server CPU in one process; wall time also includes kernel scheduling.
 These are distinct measurements, and parser speedups do not imply equal
 end-to-end HTTP speedups. The new workloads check decoded data, event counts,
 trailers or frame contents as part of each timed run.
+
+## HTTP, WebSocket and encoding performance
+
+The baseline is the optimized working tree at the end of the preceding run (Release
+archive SHA-256 prefix `9fc588017b94`). The main suite links the same benchmark object
+to each library on an Apple M4 Max with Apple Clang 17, TLS and compression enabled, and
+LTO disabled. Each case was warmed up before six alternating rounds at scale 2. The
+Base64 and SSE size and fragmentation sweeps used eight rounds at scale 3. Throughput
+and user CPU below are ratios of the two medians. The main suite and the size, shape and
+TLS sweeps covered 212 named throughput measurements before the focused repeats. One 7 B
+feed benchmark operation encodes a complete 32,017-byte payload. The network
+measurements include both endpoints.
+
+| Workload | Baseline ops/s | Final ops/s | Throughput | User CPU/op |
+|---|---:|---:|---:|---:|
+| URL encode mixed, 6 B | 98,402,674 | 126,840,205 | +28.9% | -20.0% |
+| URL encode binary, 256 B | 1,246,344 | 2,293,771 | +84.0% | -45.8% |
+| URL encode plain, 1,408 B | 879,751 | 1,193,298 | +35.6% | -26.3% |
+| Build a 16-field query | 1,523,707 | 2,275,058 | +49.3% | -33.0% |
+| Parse 16 mixed query fields | 2,018,714 | 2,906,056 | +44.0% | -30.6% |
+| Parse 16 escaped query fields | 1,471,299 | 1,524,086 | +3.6% | -3.5% |
+| Batched 256 B SSE events, CRLF | 22,902,757 | 31,729,615 | +38.5% | -28.4% |
+| Receive 256 B SSE events over TCP | 3,911,317 | 4,100,240 | +4.8% | -13.4% |
+| TCP GET with 16 mixed fields | 23,410 | 24,022 | +2.6% | -2.3% |
+| Streaming Base64 encode, 64 KiB | 116,372 | 145,113 | +24.7% | -20.5% |
+| Read WebSocket text, two-byte UTF-8 | 5,563,920 | 11,755,274 | +111.3% | -52.6% |
+| Read WebSocket text, three-byte UTF-8 | 3,822,946 | 10,750,264 | +181.2% | -64.4% |
+| Read WebSocket text, 4 KiB four-byte UTF-8 | 524,865 | 2,405,958 | +358.4% | -78.2% |
+| Read mixed UTF-8 text, 5-byte pattern | 2,969,012 | 5,147,043 | +73.4% | -42.3% |
+| Read mixed UTF-8 text, 13-byte pattern | 1,519,034 | 1,704,234 | +12.2% | -10.9% |
+| Read buffered 8 B chunks | 81,104,896 | 93,384,913 | +15.1% | -8.3% |
+| Read chunks with extensions | 55,863,357 | 56,734,640 | +1.6% | -2.8% |
+| Stream JSON, escaped 16 KiB | 63,204 | 83,437 | +32.0% | -24.1% |
+| Streaming Base64 encode, 3 B | 106,493,438 | 145,819,274 | +36.9% | -22.2% |
+| Base64 decode, 3 B | 142,927,486 | 197,212,182 | +38.0% | -28.6% |
+| Streaming Base64, 1 B feeds | 6,763 | 10,506 | +55.4% | -35.7% |
+| Streaming Base64, 7 B feeds | 20,549 | 26,330 | +28.1% | -22.0% |
+| Base64 decode, 64 KiB | 53,493 | 148,991 | +178.5% | -64.5% |
+
+URL encoding uses a 2 KiB read-only table for the two space-encoding modes. It preserves
+the active locale's additional alphanumerics. The size pass and writer use the same
+entries. If every byte expands, the writer emits percent triplets directly. Mixed query
+parsing carries the position of the next percent or plus across fields and reserves
+decoded field storage before writing. Short queries count their fields up front and
+track the first equals sign as they parse. For input lengths near inline string
+capacity, an intermediate version grew a 23-byte field to 47 bytes of capacity. The
+final version matched baseline capacities in a 12-size check from 20 to 256 bytes.
+
+On AArch64 with NEON, the SSE and query parsers locate either of their two delimiters
+sixteen bytes at a time. Base64 handles sixteen independent triples or quartets per
+iteration. Short inputs use at most 48 bytes of stack storage for decoded bytes.
+Selected fixed input sizes allow the compiler to unroll the loop and construct the
+decoded string directly, including a padded last quartet. Invalid input is checked in
+order to preserve the previous error messages. Short streaming feeds encode completed
+triples inline, including the one formed with bytes carried over from the preceding
+feed. A one-byte feed appends directly to the pending triple. An update that produces
+only one triple from contiguous input constructs its four output bytes directly and
+saves its remaining input. Other architectures use the scalar Base64 decoder and libc
+searches for the first query escape. Empty final WebSocket data frames now advance the
+read buffer directly, avoiding a zero-length string resize and mask. The JSON writer
+uses a byte table to sum the expansion of escaped input, checking output-size overflow
+once per bounded block. Chunked HTTP reads use the URL decoder's hexadecimal table for
+the size prefix and preserve the existing handling of overflows, extensions and
+fragmented lines. On AArch64, WebSocket text validation checks homogeneous multibyte
+prefixes together. For mixed text, it compares the continuation positions required by
+the leading bytes against the bytes present in each 16-byte block, checks Unicode range
+restrictions, and carries incomplete code points into the next block. The validator
+checks 8–15 byte inputs in a zero-padded vector. All loads stay within the input. It
+skips a leading run of ASCII in 64-byte groups. The scalar tail handles other short
+remainders.
+
+The preceding run had three unresolved microbenchmark declines. Against the reference
+from *before* that run, ten alternating rounds now measured +36.8% for a 6-byte mixed
+URL component, +39.2% for parsing a mixed 16-field query and +40.2% for 256-byte batched
+CRLF SSE events.
+
+A larger 64-byte delimiter scan helped whole 4 KiB events, but dropped 256-byte batched
+CRLF throughput by 6.3% against the retained scanner. Always writing an escape before
+deciding how many bytes to keep also reduced short mixed URL throughput by 34.7% in an
+early trial. The retained code uses a sixteen-byte scan and bypasses classification when
+the size pass shows that every byte in a longer URL component needs escaping.
+
+In 36 batches with two baseline runs per candidate, paired median P99 round-trip latency
+changed by +3.30% for HTTP, +2.34% for TLS and +0.07% for TLS with gzip. The
+corresponding median differences between baseline runs were 3.41%, 2.84% and 3.15%.
+Eight alternating memory runs measured 6.46 / 6.46 KiB of live heap per idle connection
+at 64 connections, and 6.19 / 6.19 KiB at 256 (baseline / final, including both
+endpoints). For 16 simultaneous 4 MiB uploads the paired median live-heap change was
++1.00%. The static Release archive grew by 17,440 bytes.
+
+A separate six-round Release LTO build comparison measured +21.3% and +147.9% for
+encoding and decoding 64 KiB, respectively, and +35.5% for the 7 B feed workload.
+
+For in-flight uploads, 24 additional batches measured -1.26% in live heap, compared with
+2.63% between repeated baseline runs.
+
+In a separate 12-round comparison, each candidate was paired with two baseline runs. TCP
+mixed-query GET throughput changed by +0.86% against 1.06% between baseline runs. TCP
+SSE throughput changed by +6.08% against 1.30%, and its user CPU per event changed by
+-12.39%.
+
+For a 768-byte Chinese WebSocket text echo over loopback TCP, throughput changed by
++4.51% against 1.22% between baseline runs. User CPU per round trip changed by -18.51%.
+
+For a 4,095-byte Chinese WebSocket text echo over loopback TCP, throughput changed by
++24.44% against 2.57% between baseline runs. User CPU per round trip changed by -45.64%.
+
+HTTP throughput over one persistent connection changed by +0.02%, with 1.35% between
+baseline runs.
+
+HTTP throughput over 64 connections changed by +1.34%, with 5.26% between baseline runs.
+
+Two earlier paired runs measured an approximately 3% slowdown on 8 B WebSocket UTF-8
+frames. With the half-vector validation path, the final 12-round repeat measured +5.14%
+against 2.44% baseline spread. The 8 B and 256 B ASCII cases measured -0.65% and +4.96%
+against 1.36% and 1.75%.
+
+The last variants tested an extra ASCII check on the end of each mixed-text block,
+splitting scalar and vector loops, and allocating all single-triple Base64 results
+through the generic output path. The extra check changed mixed-text throughput by -0.1%
+to +1.6% in twelve rounds. Splitting the loops reduced mixed-text throughput. The
+generic Base64 output path slowed the 7 B streaming feed by roughly 18% relative to the
+single-triple fast path. Overlapping loads cover the 9–15 B UTF-8 inputs that otherwise
+switched back to scalar validation.
+
+A one-byte-at-a-time feed had lost throughput when it passed through the generic carry
+logic. The final 12-round repeat measured +50.98% against 1.76% between baseline runs. A
+further variant that routed all feeds fitting one triple through the same carry loop
+gave up most of the single-byte gain.
+
+The main run measured declines of 4.0% for building 16 small multipart parts, 8.7% for a
+256 B SSE write and 10.2% for a 16 KiB plain JSON write. The subsequent paired runs
+measured +6.35%, +3.75% and +0.97% for those three cases. A 255 B TLS stream write
+measured -2.49% in one run and +3.90% in an independent repeat. These workloads showed
+no repeatable loss. The two paired runs for a 24 B binary WebSocket frame measured
++1.52% and -3.19%, with baseline spreads of 3.59% and 3.72%, respectively.
+
+A separate differential executable with randomized streaming feed sizes produced the
+same results in macOS arm64 and translated x86-64 builds. The translated 4 KiB
+single-query benchmark measured approximately the same throughput as its baseline after
+restoring the libc search on that path.
+
+Release, Release with LTO, and ASan+UBSan each passed 273 tests. Disabling TLS and
+compression passed all 256 applicable tests. The portable paths also passed the test
+suite on the same machine. The installed-package consumer ran successfully. A seeded
+differential run compared 50,000 cases each for Base64, query parsing and SSE, including
+malformed bytes, fragmentation and limits. Another 50,000 randomized WebSocket inputs
+compared valid, malformed and fragmented text against the baseline decoder. An
+exhaustive byte sweep compared both URL-encoding modes across the host's 288 installed
+locales. One WebSocket handshake churn test failed while four build configurations ran
+their tests concurrently. With the same seed, the baseline and final builds each passed
+24 isolated replays and 24 concurrent replays of the 48-connection test.
+
+The full measurements, executable snapshots, checks and starting patch are in
+`build-bench/perf-followup/` locally. The final data are in `releasecheck.json`,
+`releasecheck-extra.json`, `releasecheck-focus.json`, `releasecheck-rtt.json`,
+`releasecheck-cjk.json`, `releasecheck-connections.json` and `releasecheck-mem-aa.json`.
+The final library SHA-256 prefix is `9a97b30c3136`. Intermediate binaries and logs are
+preserved in `archives.tar.gz`. The following command repeats the main comparison.
+
+```sh
+python3 benchmarks/compare.py build-bench/perf-followup/base \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 2 --output results.json
+```
+
+## Incremental comparison with the optimized working tree (2026-12-01)
+
+The baseline includes the uncommitted optimizations in the following report.
+Its Release library has SHA-256 prefix `e880312027d4`. Both executables use the
+same benchmark source, Apple Clang 17 on an M4 Max, TLS and compression
+enabled, and LTO disabled. The main suite alternated six rounds at scale 2 across 70 workloads.
+Shared-host scheduling was especially variable in the network tests. Targeted
+repeats rotated two baseline samples and one candidate sample per round.
+The A/A figures below are the median absolute difference between the two
+baseline runs, divided by their mean.
+
+| Workload | Baseline ops/s | Candidate ops/s | Throughput | User CPU/op |
+|---|---:|---:|---:|---:|
+| Buffered HTTP chunks, 8 B | 61,822,064 | 74,656,285 | +20.8% | -18.8% |
+| Buffered HTTP chunks with extensions | 45,588,426 | 50,238,976 | +10.2% | -9.1% |
+| WebSocket ASCII, 256 B | 5,945,302 | 10,521,568 | +77.0% | -43.6% |
+| WebSocket ASCII, 4 KiB | 722,290 | 2,814,367 | +289.6% | -74.6% |
+| WebSocket text, three-byte code points | 3,395,571 | 3,762,198 | +10.8% | -9.9% |
+| WebSocket binary, 16 fragments | 941,682 | 1,672,926 | +77.7% | -43.7% |
+| WebSocket TCP text round trip, 4 KiB | 29,231 | 33,785 | +15.6% | -31.0% |
+| 64 parameter routes, loopback TCP | 25,126 | 25,500 | +1.5% | -8.4% |
+
+The WebSocket reader writes continuation payloads into the assembled message
+and validates long ASCII runs in groups. The client uses all four bytes of a
+uniform random word for a frame mask. HTTP reads consume a complete buffered
+chunk and its delimiter together. On an immediate socket write the transport
+borrows the coroutine's owned string. A queued or partial write moves the
+buffer into the pending operation and retains the connection through completion.
+
+Parameterized routes reject a mismatched fixed suffix before allocating
+captures. Linear route registration also skips building a regular expression
+and its duplicate capture-name table. Registration of 128-route tables was
+60% faster for parameter routes and 78% faster for terminal wildcards. The
+regex-fallback case changed by −0.4% (eight paired rounds). Mounted regular
+files require one fewer filesystem status lookup.
+
+TLS now drains the OpenSSL output BIO into the owned socket-write buffer and
+skips an empty flush coroutine after a read or write. This removes one copy
+and one persistent 16 KiB allocation per TLS endpoint. With 64 idle TLS
+connections, the measured median live heap for a client/server pair fell
+from 231.66 to 199.54 KiB. In twelve paired rounds, throughput for 32-byte
+TLS chunks increased 11.28% and user CPU per chunk fell 18.60%. System CPU
+changed by +2.32%, within a 4.71% A/A difference. Across ten write sizes from
+1 B to 256 KiB, throughput increased 2.6–13.3% and user CPU fell 3.0–19.9%.
+
+An intermediate build increased user CPU for 32-byte plain TCP chunks by
+11.5%. Borrowing the producer's owned string on immediate writes addressed
+the extra work. In the final eight-size TCP sweep, throughput increased
+1.7–13.9% and user CPU fell 1.3–17.2%. For the separate, longer workload
+with 4,096 chunks per response, the eight-round throughput change was −0.7%
+and user CPU changed by +2.7%.
+A twelve-round repeat with two baseline runs per round measured +0.21%
+throughput, +1.68% user CPU and −0.22% combined user and system CPU.
+A percentile bootstrap of the paired rounds (10,000 resamples, fixed seed)
+put the 95% interval for user CPU at −0.64% to +2.41%.
+
+In 36 paired batches using two baseline runs per candidate, P99 round-trip
+latency changed by −0.75% for HTTP, −1.43% for TLS, and −0.40% for TLS with
+a compressed 64 KiB response. Baseline runs differed by 2.45%, 1.74% and
+3.05% respectively. Eight alternating memory runs measured the same live heap
+per idle plain-TCP connection in both builds, 6.46 KiB with 64 connections
+and 6.19 KiB with 256. Both endpoints ran in one process. With 16 concurrent
+4 MiB uploads, median live heap was 3.55 MiB at baseline and 3.63 MiB in the
+candidate. The paired median change was +0.56%.
+
+Raising the TLS ciphertext write limit from 16 KiB to 32 KiB reduced
+throughput by 3.8–5.9% at application writes from 16 KiB to 256 KiB.
+The delivered code retains the 16 KiB limit. A separate four-round sweep
+covered 65 additional Base64 and SSE configurations.
+
+In the full benchmark executable, twelve-round repeats still showed lower
+throughput on three hot loops. Encoding a mixed 6-byte URL component changed
+by −8.6%, parsing 16 mixed query fields by −2.2%, and processing 256-byte
+batched CRLF SSE events by −2.9%. Median wall times were approximately
+10.5 → 11 ns, 477 → 488 ns and 42 → 43 ns respectively. The baseline and
+candidate have byte-identical common, SSE and streaming-body object files.
+Separately linking each of the three benchmark consumers with dead stripping
+produced identical executable instruction sections with either library.
+These full-executable differences remain in the results. An experiment
+encoding short URL components directly in the result string reduced
+throughput on 2-byte binary input by 16.5% and was discarded.
+
+A separate experiment replaced deterministic matcher recursion with iteration.
+In a twelve-round isolated comparison, that changed prefix dispatch by −3.5%
+and suffix dispatch by +2.9% against the retained matcher. Closing static
+files during the last read also reduced throughput in the trial. Both changes
+were discarded.
+
+The Release, Release+LTO and ASan+UBSan builds each passed 271 cases. The
+TLS/compression-disabled build passed 254. An independently built installed
+package consumer completed its request. A seeded differential check matched
+the baseline's message type, bytes and errors for 50,000 WebSocket inputs.
+The measurements cover this macOS arm64 host.
+
+Raw results, the starting patch, library hashes and executable snapshots are
+in `build-bench/perf-ws-routing/` locally. The following command reproduces the main suite.
+
+```sh
+python3 benchmarks/compare.py build-bench/perf-ws-routing/baseline-final \
+  build-bench/chhttp_benchmarks --rounds 6 --scale 2 --output results.json
+```
+
+
+## Follow-up from `7cad994` (2026-12-01)
+
+Apple M4 Max, macOS 26.1, Apple Clang 17, C++20 Release, TLS and compression
+enabled, LTO disabled. The baseline was rebuilt from the starting commit with
+the same benchmark source as the candidate. Each workload had a warmup and six
+alternating rounds at scale 2. The CPU column gives user time per operation.
+
+| Workload | Baseline ops/s | Candidate ops/s | Throughput change | User CPU change |
+|---|---:|---:|---:|---:|
+| HTTP parse 8-byte chunks | 48,925,058 | 67,874,006 | +38.7% | -25.0% |
+| HTTP parse chunks with extensions | 42,334,642 | 49,500,451 | +16.9% | -14.9% |
+| Base64 decode 64 KiB | 34,695 | 54,266 | +56.4% | -36.3% |
+| URL decode escaped query | 257,479 | 289,148 | +12.3% | -10.8% |
+| build 16 query fields | 575,756 | 1,495,355 | +159.7% | -61.5% |
+| WebSocket parse masked 256-byte frames | 11,655,370 | 12,413,163 | +6.5% | -7.0% |
+| SSE format 256-byte events | 9,206,549 | 13,683,942 | +48.6% | -32.4% |
+| SSE parse 256-byte events | 15,627,482 | 16,865,452 | +7.9% | -7.8% |
+| SSE write 256 B | 4,984,477 | 13,253,008 | +165.9% | -62.3% |
+| JSON write 16384 B | 26,180 | 489,802 | +1770.9% | -94.6% |
+| JSON escaped write 16384 B | 22,140 | 63,482 | +186.7% | -65.0% |
+| 64 routes sharing a parameter | 20,408 | 25,956 | +27.2% | -48.5% |
+| stream 32-byte chunks over TCP | 630,817 | 635,784 | +0.8% | -7.5% |
+| keep-alive requests (1 connection) | 27,476 | 27,726 | +0.9% | -2.7% |
+| requests over 8 connections | 86,456 | 85,635 | -0.9% | +2.3% |
+| requests over 64 connections | 102,756 | 100,926 | -1.8% | -1.0% |
+| static file 1024 KiB | 3,018 | 3,018 | +0.0% | -1.5% |
+| buffered echo 512 KiB | 5,694 | 5,698 | +0.1% | -2.0% |
+| routing across 193 routes | 27,844 | 27,903 | +0.2% | -2.4% |
+
+HTTP chunk parsing reuses the end of the hexadecimal number to locate the
+size-line terminator. The client takes an owning header snapshot only for a
+user-supplied observer. Both HTTP writers assemble the start line directly in
+the output allocation. A route parameter followed by a slash has only one
+possible capture length. Embedded parameters retain greedy backtracking.
+The WebSocket reader checks read errors where it actually awaits input. The SSE parser recognizes the data field
+directly and skips the named-handler lookup when that table is empty.
+
+Query construction sizes its output once. The 16-field workload used one C++
+heap allocation, down from 21. Short URL components can be encoded in one
+pass. The SSE and JSON writers transfer ownership of formatted blocks to the
+sink. At 16 KiB per write, allocations fell from 6 to 2 for SSE data, from
+6 to 5 for plain JSON strings and from 7 to 5 for escaped JSON strings.
+The writer timings use an in-memory sink that checks the emitted bytes. The TCP streaming row includes
+the producer, transport and consumer.
+
+The size sweeps caught slowdowns on short URL components, multiline SSE and
+repeated one-byte Base64 feeds during development. The final Base64 encoder
+handles partial triples directly, and the decoder handles a padded tail once.
+Release, ASan+UBSan and Release+LTO each passed 269 cases. With TLS and
+compression disabled, all 252 applicable cases passed. A separately built
+consumer ran against the installed package. Across 30,000 seeded inputs the
+baseline and candidate produced matching digests for URL encoding/decoding,
+query fields and the output of JSON, Base64 and SSE writers.
+
+The main comparison measured 49 workloads. Another 66 covered Base64 block and
+feed sizes, SSE batches and fragments, and single-connection scaling. A separate
+57-case sweep covered URL component sizes and SSE newline density. The lowest
+throughput change among the 172 cases was −1.8% for 64 concurrent connections.
+The per-round measurements are available alongside the medians.
+
+In 24 alternating batches per transport, the paired median change in P99
+latency was +0.4% for HTTP, −1.4% for TLS and −0.1% for TLS with gzip. Across
+eight memory runs per load, incremental live heap per idle connection measured
+6.46 KiB on both builds at 64 connections and 6.19 KiB on both at 256.
+Median process RSS at those loads was 5.31 → 5.22 MiB and 10.44 → 10.34 MiB.
+For 16 concurrent 4 MiB uploads, median total live heap was 3.64 → 3.59 MiB.
+
+A read-buffer view experiment traded throughput between chunk parsing and
+large incremental multipart parsing. A loop-thread lookup experiment improved
+some request rates and slowed small TCP streaming. Both experiments were
+discarded. A final nine-round comparison rotated the baseline, candidate and
+an experimental connection-pool change. Relative to the candidate, combining
+the release locks and removing active leases by swap-and-pop changed paired
+throughput by −0.21%, +0.51% and +0.13% at 1, 8 and 64 connections. The
+candidate itself measured +0.85%, −0.65% and +1.09% against the baseline in
+that repeat. The pool experiment was left out for its marginal return. These
+measurements apply to one arm64 macOS host.
+
+The raw main, extended, latency and memory runs are stored locally under
+`build-bench/perf-7cad994/`. To reproduce the throughput comparisons, build
+both revisions with the current benchmark source and run the following commands.
+
+```sh
+python3 benchmarks/compare.py /path/to/baseline/chhttp_benchmarks \
+  /path/to/candidate/chhttp_benchmarks --rounds 6 --scale 2 --output final.json
+python3 benchmarks/compare.py /path/to/baseline/chhttp_benchmarks \
+  /path/to/candidate/chhttp_benchmarks --rounds 6 --scale 2 \
+  --cases base64-sizes base64-feeds event-batch event-matrix 1-conn \
+  --output extended-final.json
+```
 
 ## Follow-up from `8040df0` (2026-12-01)
 

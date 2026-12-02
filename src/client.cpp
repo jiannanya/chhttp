@@ -787,12 +787,16 @@ public:
           .auto_decompress = auto_decompress,
           .cancelled = cancelled,
           .on_response_head =
-              [&](const ResponseHead &head) {
-                response_started = true;
-                const bool accepted = !request_options.on_response_head ||
-                                      request_options.on_response_head(head);
-                response_head_accepted = accepted;
-                return accepted;
+              [&](int status, unsigned version, const Headers &headers, bool keep_alive) {
+                if (request_options.on_response_head) {
+                  ResponseHead head{.status = status, .version = version,
+                                    .headers = headers, .keep_alive = keep_alive};
+                  response_started = true;
+                  response_head_accepted = request_options.on_response_head(head);
+                } else {
+                  response_started = response_head_accepted = true;
+                }
+                return response_head_accepted;
               },
           .on_data = request_options.on_data,
           .on_data_async = request_options.on_data_async,

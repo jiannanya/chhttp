@@ -30,7 +30,7 @@ struct PatternSegment {
 struct CompiledPattern {
   std::optional<std::regex> expression;
   std::vector<std::string> names;
-  std::string literal;
+  std::string literal; // Full literal path, or the fixed suffix of a linear pattern.
   std::vector<PatternSegment> segments;
   bool literal_only{false};
   bool linear{false};
@@ -58,8 +58,6 @@ CompiledPattern compile_pattern(std::string_view pattern) {
     compiled.literal = std::string(pattern);
     return compiled;
   }
-  std::string expression = "^";
-  std::vector<std::string> names;
   std::vector<PatternSegment> segments;
   std::string pending_literal;
   std::size_t wildcards = 0;
@@ -73,7 +71,6 @@ CompiledPattern compile_pattern(std::string_view pattern) {
   const auto add_parameter = [&](std::string_view name) {
     if (name.empty())
       throw std::invalid_argument("Route parameter name cannot be empty");
-    names.emplace_back(name);
     flush_literal();
     PatternSegment segment;
     segment.parameter = true;
@@ -86,41 +83,52 @@ CompiledPattern compile_pattern(std::string_view pattern) {
       if (end == std::string_view::npos)
         throw std::invalid_argument("Unclosed route parameter");
       add_parameter(pattern.substr(index + 1, end - index - 1));
-      expression += "([^/]+)";
       index = end + 1;
     } else if (pattern[index] == ':' &&
                (index == 0 || pattern[index - 1] == '/')) {
       auto end = index + 1;
       while (end < pattern.size() && pattern[end] != '/') ++end;
       add_parameter(pattern.substr(index + 1, end - index - 1));
-      expression += "([^/]+)";
       index = end;
     } else if (pattern[index] == '*') {
-      names.emplace_back("wildcard");
       flush_literal();
       PatternSegment segment;
       segment.wildcard = true;
       segment.name = "wildcard";
       segments.push_back(std::move(segment));
-      expression += "(.*)";
       ++wildcards;
       ++index;
     } else {
-      if (regex_special(pattern[index])) expression.push_back('\\');
-      expression.push_back(pattern[index]);
       pending_literal.push_back(pattern[index++]);
     }
   }
   flush_literal();
-  expression += '$';
-  compiled.names = std::move(names);
   // A trailing wildcard is the only form the linear matcher can resolve without
   // backtracking across the whole remaining path.
   if (wildcards == 0 || (wildcards == 1 && !segments.empty() &&
                          segments.back().wildcard)) {
     compiled.linear = true;
+    // A final literal is anchored at the end. Strip it before matching the
+    // variable prefix so a suffix mismatch never visits the capture matcher.
+    if (!segments.empty() && !segments.back().literal.empty()) {
+      compiled.literal = std::move(segments.back().literal);
+      segments.pop_back();
+    }
     compiled.segments = std::move(segments);
   } else {
+    std::string expression = "^";
+    for (auto &segment : segments) {
+      if (segment.parameter || segment.wildcard) {
+        compiled.names.push_back(std::move(segment.name));
+        expression += segment.wildcard ? "(.*)" : "([^/]+)";
+      } else {
+        for (const auto ch : segment.literal) {
+          if (regex_special(ch)) expression.push_back('\\');
+          expression.push_back(ch);
+        }
+      }
+    }
+    expression += '$';
     compiled.expression.emplace(std::move(expression));
   }
   return compiled;
@@ -159,7 +167,16 @@ bool match_segments(const std::vector<PatternSegment> &segments,
   // bounded by the next slash.
   const auto slash = path.find('/');
   const std::size_t limit = slash == std::string_view::npos ? path.size() : slash;
-  for (std::size_t length = limit; length >= 1; --length) {
+  if (limit == 0) return false;
+  if (index + 1 == segments.size()) {
+    if (limit != path.size()) return false;
+    captures.emplace_back(segment.name, path);
+    return true;
+  }
+  // A following slash can only match at the end of this component. Embedded
+  // parameters and literal suffixes still try each shorter greedy capture.
+  const auto shortest = segments[index + 1].literal.starts_with('/') ? limit : 1;
+  for (std::size_t length = limit; length >= shortest; --length) {
     captures.emplace_back(segment.name, path.substr(0, length));
     if (match_segments(segments, index + 1, path.substr(length), captures))
       return true;
@@ -173,6 +190,10 @@ bool match_pattern(const CompiledPattern &pattern, std::string_view path,
                    PathParams &parameters, PatternCaptures &captures) {
   if (pattern.literal_only) return path == pattern.literal;
   if (pattern.linear) {
+    if (!pattern.literal.empty()) {
+      if (!path.ends_with(pattern.literal)) return false;
+      path.remove_suffix(pattern.literal.size());
+    }
     captures.clear();
     if (!match_segments(pattern.segments, 0, path, captures)) return false;
     for (const auto &[name, value] : captures) {
@@ -363,9 +384,9 @@ public:
   Task<bool> write(std::string data) override {
     if (!open_) co_return false;
     if (data.empty()) co_return true;
-    auto error = chunked_
-                     ? co_await detail::write_stream_chunk(connection_, data, timeout_)
-                     : co_await connection_->write(std::move(data), timeout_);
+    auto error = co_await (chunked_
+        ? detail::write_stream_chunk(connection_, data, timeout_)
+        : connection_->write(std::move(data), timeout_));
     if (error) open_ = false;
     co_return !error;
   }
@@ -933,25 +954,21 @@ public:
       if (found != bucket->literal_first.end() && found->second < literal_index)
         literal_index = found->second;
     }
-    std::size_t positions[2]{0, 0};
-    for (;;) {
-      std::size_t next = none;
-      for (std::size_t slot = 0; slot < 2; ++slot) {
-        const auto *bucket = buckets[slot];
-        if (bucket == nullptr || positions[slot] >= bucket->patterned.size())
-          continue;
-        next = std::min(next, bucket->patterned[positions[slot]]);
-      }
-      if (next == none || next >= literal_index) break;
-      if (match_pattern(table[next].pattern, path, parameters, captures))
-        return next;
-      for (std::size_t slot = 0; slot < 2; ++slot) {
-        const auto *bucket = buckets[slot];
-        if (bucket == nullptr) continue;
-        while (positions[slot] < bucket->patterned.size() &&
-               bucket->patterned[positions[slot]] == next)
-          ++positions[slot];
-      }
+    // The two lists are disjoint and sorted by registration order. Once
+    // either list is exhausted, scan the other without a per-route merge.
+    std::span<const std::size_t> first, second;
+    if (primary) first = primary->patterned;
+    if (secondary) second = secondary->patterned;
+    while (!first.empty() && !second.empty()) {
+      auto &earlier = first.front() < second.front() ? first : second;
+      const auto next = earlier.front();
+      if (next >= literal_index) break;
+      if (match_pattern(table[next].pattern, path, parameters, captures)) return next;
+      earlier = earlier.subspan(1);
+    }
+    for (const auto next : first.empty() ? second : first) {
+      if (next >= literal_index) break;
+      if (match_pattern(table[next].pattern, path, parameters, captures)) return next;
     }
     if (literal_index != none) return literal_index;
     return std::nullopt;
@@ -1021,10 +1038,14 @@ public:
       auto path = mount.root /
                   std::filesystem::path(std::string_view(request.path).substr(begin));
       std::error_code ignored;
-      if (std::filesystem::is_directory(path, ignored)) path /= "index.html";
+      auto status = std::filesystem::status(path, ignored);
+      if (std::filesystem::is_directory(status)) {
+        path /= "index.html";
+        status = std::filesystem::status(path, ignored);
+      }
       // The mount root was canonicalised at registration time, so only the
       // candidate needs resolving here.
-      if (!std::filesystem::is_regular_file(path, ignored) ||
+      if (!std::filesystem::is_regular_file(status) ||
           !detail::path_is_within_canonical(mount.root, path))
         return false;
       response.set_file(path);

@@ -19,7 +19,9 @@ def main():
     parser.add_argument("--cases", nargs="+", default=[
         "parse", "chunked", "encoding", "url-decode", "sse", "websocket", "streaming",
         "keep-alive", "8-conn", "64-conn", "static", "echo", "routing", "multipart",
-        "form-read", "query-fields", "url-resolve"])
+        "form-read", "query-fields", "url-resolve", "url-encode", "body-writers",
+        "parameter-routes", "ws-messages", "ws-matrix", "ws-rtt", "small-file",
+        "event-wire", "query-wire"])
     parser.add_argument("--output", type=Path, help="Save all measurements and raw output as JSON")
     args = parser.parse_args()
     if args.rounds < 1 or args.scale < 1:
@@ -29,6 +31,7 @@ def main():
         r"user\s+([\d.]+) us\s+sys\s+([\d.]+) us$", re.MULTILINE)
     records = []
     for case in args.cases:
+        expected_names = None
         # Warm both executables before collecting results for this workload.
         for executable in (args.baseline, args.candidate):
             subprocess.run([str(executable.resolve()), "1", case],
@@ -44,6 +47,11 @@ def main():
                 matches = pattern.findall(result.stdout)
                 if not matches:
                     raise RuntimeError(f"No measurements for {case}: {result.stdout}")
+                names = [row[0].strip() for row in matches]
+                if expected_names is None:
+                    expected_names = names
+                elif names != expected_names:
+                    raise RuntimeError(f"Measurements changed for {case}: expected {expected_names}, got {names}")
                 for name, ops, wall, user, system in matches:
                     records.append(dict(case=case, round=index, build=label, name=name.strip(),
                                         ops=float(ops), wall=float(wall), user=float(user),

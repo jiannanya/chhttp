@@ -1,30 +1,20 @@
 #include "detail.hpp"
+#include "byte_scan.hpp"
 
 #include <charconv>
-#include <cstring>
 #include <mutex>
 
 namespace chhttp {
 
 namespace {
-// Linear scan of nonempty input. memcpy allows unaligned reads; testing
-// whether either XOR contains a zero byte works on either byte order.
 std::size_t line_end(std::string_view bytes) noexcept {
   if (bytes.front() == '\r' || bytes.front() == '\n') return 0;
-  constexpr std::uint64_t ones = 0x0101010101010101ull;
-  constexpr std::uint64_t highs = 0x8080808080808080ull;
-  std::size_t offset = 0;
-  for (; bytes.size() - offset >= 8; offset += 8) {
-    std::uint64_t word;
-    std::memcpy(&word, bytes.data() + offset, sizeof(word));
-    const auto lf = word ^ (ones * '\n');
-    const auto cr = word ^ (ones * '\r');
-    if (((lf - ones) & ~lf & highs) || ((cr - ones) & ~cr & highs)) break;
+  // Empty and one-byte data fields often end within the first word.
+  if (bytes.starts_with("data:")) {
+    if (bytes.size() > 5 && (bytes[5] == '\r' || bytes[5] == '\n')) return 5;
+    if (bytes.size() > 6 && (bytes[6] == '\r' || bytes[6] == '\n')) return 6;
   }
-  // Locate the first delimiter in the matching word, or inspect the short tail.
-  for (; offset < bytes.size(); ++offset)
-    if (bytes[offset] == '\r' || bytes[offset] == '\n') return offset;
-  return std::string_view::npos;
+  return detail::find_byte_pair<'\r', '\n'>(bytes);
 }
 } // namespace
 
@@ -67,8 +57,10 @@ public:
     event_retry.reset();
     try {
       if (message_handler) message_handler(event);
-      const auto found = event_handlers.find(event.event);
-      if (found != event_handlers.end()) found->second(event);
+      if (!event_handlers.empty()) {
+        const auto found = event_handlers.find(event.event);
+        if (found != event_handlers.end()) found->second(event);
+      }
     } catch (const std::exception &exception) {
       return {Error::internal,
               "SSE callback failed: " + std::string(exception.what())};
@@ -91,7 +83,7 @@ public:
     }
     if (value.empty()) return dispatch();
     if (value.front() == ':') return {};
-    const auto colon = value.find(':');
+    const auto colon = value.starts_with("data:") ? 4 : value.find(':');
     const auto field = value.substr(0, colon);
     auto field_value = colon == std::string_view::npos
                            ? std::string_view{}
@@ -163,11 +155,15 @@ public:
       }
       const auto segment = bytes.substr(0, count);
       // Complete lines can be parsed directly from the caller's chunk.
-      if (line.empty()) failed = process_line(segment);
-      else {
+      auto value = segment;
+      if (!line.empty()) {
         line.append(segment);
-        failed = process_line(line);
+        value = line;
       }
+      auto error = process_line(value);
+      // A callback may re-enter feed(). As before, the outer line result
+      // supersedes a nested error when the callback returns.
+      if (error || failed) failed = std::move(error);
       if (failed) return failed;
       if (line.capacity() > 64 * 1024) std::string{}.swap(line);
       else line.clear();

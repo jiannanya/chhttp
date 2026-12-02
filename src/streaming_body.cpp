@@ -264,26 +264,57 @@ std::string serialize_part_head(const MultipartPart &part) {
 }
 
 std::string json_escape(std::string_view value) {
+  unsigned needs_escape = 0;
+  for (const unsigned char ch : value)
+    needs_escape |= ch < 0x20 || ch == '"' || ch == '\\';
+  if (!needs_escape) return std::string(value);
   constexpr char hex[] = "0123456789abcdef";
+  static constexpr auto short_escape = [] {
+    std::array<char, 256> table{};
+    table['"'] = '"';
+    table['\\'] = '\\';
+    table['\b'] = 'b';
+    table['\f'] = 'f';
+    table['\n'] = 'n';
+    table['\r'] = 'r';
+    table['\t'] = 't';
+    return table;
+  }();
   std::string output;
-  output.reserve(value.size());
-  for (unsigned char ch : value) {
-    switch (ch) {
-    case '"': output += "\\\""; break;
-    case '\\': output += "\\\\"; break;
-    case '\b': output += "\\b"; break;
-    case '\f': output += "\\f"; break;
-    case '\n': output += "\\n"; break;
-    case '\r': output += "\\r"; break;
-    case '\t': output += "\\t"; break;
-    default:
-      if (ch < 0x20) {
-        output += "\\u00";
-        output.push_back(hex[ch >> 4]);
-        output.push_back(hex[ch & 0x0f]);
-      } else {
-        output.push_back(static_cast<char>(ch));
-      }
+  static constexpr auto escape_extra = [] {
+    std::array<unsigned char, 256> table{};
+    for (std::size_t ch = 0; ch < table.size(); ++ch)
+      table[ch] = short_escape[ch] ? 1 : ch < 0x20 ? 5 : 0;
+    return table;
+  }();
+  auto size = value.size();
+  if (size > output.max_size())
+    throw std::length_error("Escaped JSON string exceeds the string size limit");
+  // Each byte adds at most five bytes. Accumulate a bounded block before
+  // checking its total, including for an arbitrarily long Base64 prefix.
+  for (auto rest = value; !rest.empty();) {
+    const auto block = rest.substr(0, output.max_size() / 6);
+    std::size_t extra = 0;
+    for (const unsigned char ch : block)
+      extra += escape_extra[ch];
+    if (extra > output.max_size() - size)
+      throw std::length_error("Escaped JSON string exceeds the string size limit");
+    size += extra;
+    rest.remove_prefix(block.size());
+  }
+  output.resize(size);
+  auto *out = output.data();
+  for (const unsigned char ch : value) {
+    if (const auto escaped = short_escape[ch]) {
+      *out++ = '\\';
+      *out++ = escaped;
+    } else if (ch < 0x20) {
+      std::memcpy(out, "\\u00", 4);
+      out += 4;
+      *out++ = hex[ch >> 4];
+      *out++ = hex[ch & 15];
+    } else {
+      *out++ = static_cast<char>(ch);
     }
   }
   return output;
@@ -1066,47 +1097,70 @@ void MultipartWriter::apply(Request &request) const {
 
 std::string Base64Encoder::update(std::span<const std::byte> data) {
   if (finished_) throw std::logic_error("Base64 encoder is already finished");
-  std::string output;
-  const auto groups = data.size() / 3 + (data.size() % 3 + pending_size_) / 3;
-  if (groups > output.max_size() / 4)
-    throw std::length_error("Base64 output exceeds the string size limit");
-  output.resize(groups * 4);
-  char *destination = output.data();
-  std::size_t cursor = 0;
-  if (pending_size_ != 0) {
-    while (pending_size_ < 3 && cursor < data.size())
-      pending_[pending_size_++] = data[cursor++];
-    if (pending_size_ < 3) return output;
-    detail::base64_encode_blocks(
-        std::string_view(reinterpret_cast<const char *>(pending_.data()), 3), destination);
-    destination += 4;
+  const auto encode_one = [](const std::byte *bytes) {
+    char encoded[4];
+    detail::base64_encode_triple(reinterpret_cast<const char *>(bytes), encoded);
+    return std::string(encoded, sizeof(encoded));
+  };
+  if (data.size() == 1) {
+    pending_[pending_size_++] = data.front();
+    if (pending_size_ < 3) return {};
     pending_size_ = 0;
+    return encode_one(pending_.data());
   }
-  const auto complete = (data.size() - cursor) / 3 * 3;
-  if (complete != 0) {
+  const auto groups = data.size() / 3 + (data.size() % 3 + pending_size_) / 3;
+  if (groups == 0) {
+    for (auto byte : data) pending_[pending_size_++] = byte;
+    return {};
+  }
+  if (groups == 1 && pending_size_ == 0) {
+    pending_size_ = data.size() - 3;
+    if (pending_size_ != 0) pending_[0] = data[3];
+    if (pending_size_ == 2) pending_[1] = data[4];
+    return encode_one(data.data());
+  }
+  if (groups > std::string{}.max_size() / 4)
+    throw std::length_error("Base64 output exceeds the string size limit");
+  std::string output(groups * 4, '\0');
+  char *destination = output.data();
+  if (pending_size_ != 0) {
+    // At least one triple is available. Fill only its missing one or two
+    // bytes before encoding the remaining contiguous input.
+    const auto needed = 3 - pending_size_;
+    if (needed == 2) pending_[1] = data.front();
+    pending_[2] = data[needed - 1];
+    detail::base64_encode_triple(reinterpret_cast<const char *>(pending_.data()),
+                                 destination);
+    destination += 4;
+    data = data.subspan(needed);
+  }
+  pending_size_ = data.size() % 3;
+  const auto complete = data.size() - pending_size_;
+  if (complete < 3 * detail::base64_batch_triples) {
+    const auto *bytes = reinterpret_cast<const char *>(data.data());
+    for (std::size_t i = 0; i < complete; i += 3, destination += 4)
+      detail::base64_encode_triple(bytes + i, destination);
+  } else {
     detail::base64_encode_blocks(
-        std::string_view(reinterpret_cast<const char *>(data.data() + cursor), complete),
-        destination);
-    cursor += complete;
+        std::string_view(reinterpret_cast<const char *>(data.data()), complete), destination);
   }
-  while (cursor < data.size()) pending_[pending_size_++] = data[cursor++];
+  if (pending_size_ != 0) pending_[0] = data[complete];
+  if (pending_size_ == 2) pending_[1] = data[complete + 1];
   return output;
 }
 
 std::string Base64Encoder::finish() {
   if (finished_) return {};
   finished_ = true;
-  constexpr char alphabet[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   if (pending_size_ == 0) return {};
   const auto first = std::to_integer<unsigned>(pending_[0]);
   const auto second = pending_size_ == 2
                           ? std::to_integer<unsigned>(pending_[1])
                           : 0u;
   std::string output(4, '=');
-  output[0] = alphabet[first >> 2];
-  output[1] = alphabet[((first & 3) << 4) | (second >> 4)];
-  if (pending_size_ == 2) output[2] = alphabet[(second & 15) << 2];
+  output[0] = detail::base64_alphabet[first >> 2];
+  output[1] = detail::base64_alphabet[((first & 3) << 4) | (second >> 4)];
+  if (pending_size_ == 2) output[2] = detail::base64_alphabet[(second & 15) << 2];
   pending_size_ = 0;
   return output;
 }
@@ -1136,7 +1190,7 @@ Task<bool> JsonStreamWriter::string(std::string_view value) {
   constexpr std::size_t chunk_size = 16 * 1024;
   for (std::size_t offset = 0; offset < value.size(); offset += chunk_size) {
     auto escaped = json_escape(value.substr(offset, chunk_size));
-    if (!escaped.empty() && !co_await writer_.write(escaped)) co_return false;
+    if (!escaped.empty() && !co_await writer_.write_owned(std::move(escaped))) co_return false;
   }
   co_return co_await writer_.write("\"");
 }
@@ -1144,7 +1198,7 @@ Task<bool> JsonStreamWriter::string(std::string_view value) {
 Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
   if (base64_string_open_) co_return false;
   base64_.reset();
-  if (!co_await writer_.write("\"" + json_escape(prefix))) co_return false;
+  if (!co_await writer_.write_owned("\"" + json_escape(prefix))) co_return false;
   base64_string_open_ = true;
   co_return true;
 }
@@ -1152,7 +1206,7 @@ Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
 Task<bool> JsonStreamWriter::base64(std::span<const std::byte> data) {
   if (!base64_string_open_) co_return false;
   auto encoded = base64_.update(data);
-  co_return encoded.empty() || co_await writer_.write(encoded);
+  co_return encoded.empty() || co_await writer_.write_owned(std::move(encoded));
 }
 
 Task<bool> JsonStreamWriter::end_base64_string() {

@@ -697,6 +697,9 @@ public:
   [[nodiscard]] bool open() const noexcept;
 
 private:
+  friend class SseWriter;
+  friend class JsonStreamWriter;
+  Task<bool> write_owned(std::string data);
   std::shared_ptr<Sink> sink_;
 };
 

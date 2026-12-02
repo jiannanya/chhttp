@@ -152,6 +152,29 @@ std::string select_encoding(std::string_view accept_encoding);
 // append the reason phrase without materialising a temporary string.
 std::string_view status_reason_view(int status) noexcept;
 
+inline constexpr auto hex_values = [] {
+  std::array<unsigned char, 256> result{};
+  result.fill(0xff);
+  for (unsigned char ch = '0'; ch <= '9'; ++ch) result[ch] = ch - '0';
+  for (unsigned char ch = 'a'; ch <= 'f'; ++ch) result[ch] = ch - 'a' + 10;
+  for (unsigned char ch = 'A'; ch <= 'F'; ++ch) result[ch] = ch - 'A' + 10;
+  return result;
+}();
+
+inline constexpr std::string_view base64_alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+inline constexpr std::size_t base64_batch_triples = 16;
+
+inline void base64_encode_triple(const char *bytes, char *output) noexcept {
+  const auto a = static_cast<unsigned char>(bytes[0]);
+  const auto b = static_cast<unsigned char>(bytes[1]);
+  const auto c = static_cast<unsigned char>(bytes[2]);
+  output[0] = base64_alphabet[a >> 2];
+  output[1] = base64_alphabet[((a & 3) << 4) | (b >> 4)];
+  output[2] = base64_alphabet[((b & 15) << 2) | (c >> 6)];
+  output[3] = base64_alphabet[c & 63];
+}
+
 std::string base64_encode(std::string_view value);
 // Input contains complete triples; output has room for input.size() / 3 * 4.
 void base64_encode_blocks(std::string_view input, char *output) noexcept;
@@ -340,8 +363,6 @@ public: // Internal transport implementation; not exposed by the public API.
   struct PendingConnect;
 
   Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout);
-  Task<ErrorInfo> raw_write(std::string data,
-                            std::chrono::milliseconds timeout);
   void close_on_loop();
   void finish_connect(Result<std::shared_ptr<Connection>> result);
   void finish_read(Result<ReadChunk> result);
@@ -376,21 +397,14 @@ public: // Internal transport implementation; not exposed by the public API.
   std::uint16_t remote_port_{0};
 
 #ifdef CHHTTP_HAS_TLS
-  // Scratch blocks for the TLS paths. Keeping them on the connection instead of
-  // in a coroutine frame matters a lot: a frame that holds a local live across a
-  // suspension reserves that space for the whole suspension, and the read path is
-  // suspended whenever the peer is quiet. They are allocated only for connections
-  // that actually enable TLS.
+  // A TLS reader may suspend while the peer is idle. Keep its scratch block
+  // outside the coroutine frame and allocate it only when TLS is enabled.
   static constexpr std::size_t tls_scratch_size = 16 * 1024;
   SSL *ssl_{nullptr};
   bool tls_server_{false};
   std::unique_ptr<char[]> tls_read_scratch_;
-  std::unique_ptr<char[]> tls_flush_scratch_;
   [[nodiscard]] char *tls_read_scratch() noexcept {
     return tls_read_scratch_.get();
-  }
-  [[nodiscard]] char *tls_flush_scratch() noexcept {
-    return tls_flush_scratch_.get();
   }
   Task<ErrorInfo> flush_tls(std::chrono::milliseconds timeout);
 #endif
@@ -431,7 +445,9 @@ struct HttpReadOptions {
   std::optional<std::chrono::steady_clock::time_point> deadline;
   bool auto_decompress{false};
   std::function<bool()> cancelled;
-  std::function<bool(const ResponseHead &)> on_response_head;
+  // The exchange always tracks receipt of the head. A user callback is the
+  // only observer that needs an owning snapshot of these fields.
+  std::function<bool(int, unsigned, const Headers &, bool)> on_response_head;
   std::function<bool(std::string_view)> on_data;
   std::function<Task<bool>(std::string_view)> on_data_async;
   ProgressHandler on_progress;

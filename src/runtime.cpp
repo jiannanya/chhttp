@@ -485,20 +485,23 @@ struct ReadAwaiter {
 };
 
 struct WriteAwaiter {
-  WriteAwaiter(std::shared_ptr<Connection> value_connection,
-               std::string value_data, std::chrono::milliseconds value_timeout)
-      : connection(std::move(value_connection)), data(std::move(value_data)),
-        timeout(value_timeout) {}
+  WriteAwaiter(Connection *value_connection, std::string &value_data,
+               std::chrono::milliseconds value_timeout)
+      : connection(value_connection), data(value_data), timeout(value_timeout) {}
 
-  std::shared_ptr<Connection> connection;
-  std::string data;
+  // write() and flush_tls() own data in their coroutine frames. Immediate
+  // writes borrow it. Only a suspending write transfers it to PendingWrite
+  // and pins the connection until the awaiting coroutine resumes.
+  Connection *connection;
+  std::string &data;
+  std::shared_ptr<Connection> owner;
   std::chrono::milliseconds timeout;
   std::shared_ptr<Connection::PendingWrite> pending;
   ErrorInfo result;
   std::size_t offset{0};
 
   bool await_ready() {
-    if (!connection->runtime()->on_loop_thread()) return false;
+    if (!connection->runtime_->on_loop_thread()) return false;
     if (!connection->open()) {
       result = {Error::write, "Connection is closed"};
       return true;
@@ -530,7 +533,8 @@ struct WriteAwaiter {
     pending->data = std::move(data);
     pending->offset = offset;
     pending->continuation = continuation;
-    auto connection_copy = connection;
+    owner = connection->shared_from_this();
+    auto connection_copy = owner;
     auto pending_copy = pending;
     connection->runtime()->post([connection_copy, pending_copy,
                                  timeout = timeout] {
@@ -582,12 +586,6 @@ Task<Result<Connection::ReadChunk>>
 Connection::raw_read(std::chrono::milliseconds timeout) {
   auto pending = std::make_shared<PendingRead>();
   co_return co_await ReadAwaiter{shared_from_this(), pending, timeout};
-}
-
-Task<ErrorInfo> Connection::raw_write(std::string data,
-                                      std::chrono::milliseconds timeout) {
-  if (data.empty()) co_return ErrorInfo{};
-  co_return co_await WriteAwaiter{shared_from_this(), std::move(data), timeout};
 }
 
 void Connection::allocate(uv_handle_t *handle, std::size_t suggested, uv_buf_t *buf) {
@@ -701,8 +699,9 @@ Connection::read(std::chrono::milliseconds timeout) {
                   ssl_error != SSL_ERROR_ZERO_RETURN
               ? ERR_get_error()
               : 0;
-      auto flushed = co_await flush_tls(timeout);
-      if (flushed) co_return flushed;
+      if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0) {
+        if (auto error = co_await flush_tls(timeout)) co_return error;
+      }
       if (status == 1 && count > 0)
         co_return ReadChunk::copy_of(std::string_view(output, count));
       if (ssl_error == SSL_ERROR_ZERO_RETURN) co_return ReadChunk::closed();
@@ -765,11 +764,13 @@ Task<ErrorInfo> Connection::write(std::string data,
       co_return ErrorInfo{Error::write, "TLS write failed", ssl_error,
                           static_cast<long>(tls_code)};
     }
-    co_return co_await flush_tls(timeout);
+    if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0)
+      co_return co_await flush_tls(timeout);
+    co_return ErrorInfo{};
   }
 #endif
   if (data.empty()) co_return ErrorInfo{};
-  co_return co_await WriteAwaiter{shared_from_this(), std::move(data), timeout};
+  co_return co_await WriteAwaiter{this, data, timeout};
 }
 
 ErrorInfo Connection::set_no_delay(bool enabled) {
@@ -792,10 +793,8 @@ ErrorInfo Connection::enable_tls(SSL_CTX *context, bool server,
                      "TLS must be initialized on the owning libuv loop"};
   try {
     tls_read_scratch_.reset(new char[tls_scratch_size]);
-    tls_flush_scratch_.reset(new char[tls_scratch_size]);
   } catch (const std::bad_alloc &) {
     tls_read_scratch_.reset();
-    tls_flush_scratch_.reset();
     return ErrorInfo{Error::tls_configuration,
                      "Unable to allocate TLS scratch buffers"};
   }
@@ -844,17 +843,13 @@ ErrorInfo Connection::enable_tls(SSL_CTX *context, bool server,
 
 Task<ErrorInfo> Connection::flush_tls(std::chrono::milliseconds timeout) {
   BIO *output = SSL_get_wbio(ssl_);
-  while (BIO_ctrl_pending(output) > 0) {
-    // A connection-wide ciphertext scratch keeps this buffer out of the coroutine
-    // frame. Sharing it between the read and write paths is safe because each use
-    // copies what it needs into a std::string before reaching a suspension point,
-    // so two flushes can never be interleaved inside the BIO_read.
-    char *const buffer = tls_flush_scratch();
-    const int count =
-        BIO_read(output, buffer, static_cast<int>(tls_scratch_size));
+  while (const auto pending = BIO_ctrl_pending(output)) {
+    const auto size = std::min<std::size_t>(pending, tls_scratch_size);
+    std::string ciphertext(size, '\0');
+    const int count = BIO_read(output, ciphertext.data(), static_cast<int>(size));
     if (count <= 0) break;
-    auto error = co_await raw_write(std::string(buffer, static_cast<std::size_t>(count)),
-                                    timeout);
+    ciphertext.resize(static_cast<std::size_t>(count));
+    auto error = co_await WriteAwaiter{this, ciphertext, timeout};
     if (error) co_return error;
   }
   co_return ErrorInfo{};

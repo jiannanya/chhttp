@@ -293,8 +293,18 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
   pair.connect();
   auto run = [&]() -> chhttp::Task<void> {
     co_await chhttp::detail::resume_on(pair.runtime);
+    for (const std::string_view digits : {"f", "F", "0000000000000000000F"}) {
+      chhttp::detail::ReadBuffer input;
+      const std::string payload(15, 'a');
+      input.append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                   std::string(digits) + ";x=1\r\n" + payload + "\r\n0\r\n\r\nnext");
+      auto response = co_await chhttp::detail::read_response(pair.receiver, input, "GET", {});
+      CHECK(response && response->body == payload && input.view() == "next");
+    }
     for (const auto &size_line : {std::string("1;v=" + std::string(16380, 'x')),
                                 std::string("1;v=" + std::string(16381, 'x')),
+                                std::string(16383, '0') + "1",
+                                std::string(16384, '0') + "1",
                                 std::string("fffffffffffffffff"),
                                 std::string("fffffffffffffffff;x=y"),
                                 std::string(""), std::string(";x=y"),
@@ -630,17 +640,26 @@ TEST(stream_writer_forwarding_owns_data_and_preserves_task_errors) {
     CHECK(task.get());
     CHECK(sink->received == std::string(1024, 'x'));
   }
+  chhttp::SseWriter sse(writer);
+  chhttp::SseEvent event{.data = std::string(256, 'x') + "\na", .id = "42"};
+  const auto expected = chhttp::format_sse(event);
+  auto sending = sse.send(event);
+  event = {};
+  CHECK(sending.get() && sink->received == expected);
   CHECK(writer.flush().get());
   for (int failure : {1, 2}) {
     sink->failure = failure;
-    for (bool flush : {false, true}) {
-      // Calling the API must return a task even for a synchronous sink error.
-      auto task = flush ? writer.flush() : writer.write("x");
+    // Calling the API must return a task even for a synchronous sink error.
+    const auto check_failure = [](chhttp::Task<bool> task) {
       bool caught = false;
       try { (void)task.get(); }
       catch (const std::runtime_error &error) { caught = std::string_view(error.what()) == "sink failure"; }
       CHECK(caught);
-    }
+    };
+    check_failure(writer.flush());
+    check_failure(writer.write("x"));
+    check_failure(sse.send(event));
+    check_failure(sse.data("x"));
   }
 }
 
@@ -694,6 +713,14 @@ TEST(sse_word_scanner_preserves_delimiters_limits_and_fragments) {
       CHECK(!binary.finish() && received == 1);
     }
   }
+  chhttp::SseParser reentrant({.max_line_size = 8});
+  unsigned callbacks = 0;
+  reentrant.on_message([&](const auto &) {
+    ++callbacks;
+    CHECK(reentrant.feed("123456789").code == chhttp::Error::body_too_large);
+  });
+  CHECK(!reentrant.feed("data: x\n\n") && callbacks == 1);
+  CHECK(!reentrant.feed(":ok\n"));
 }
 
 TEST(multipart_preallocation_preserves_escaping_headers_and_binary_content) {
@@ -751,6 +778,54 @@ TEST(base64_bulk_encoding_matches_independent_quartets_at_every_split) {
   }
 }
 
+TEST(base64_bulk_decode_preserves_invalid_and_padded_quartets) {
+  const std::string binary(150, static_cast<char>(0xfe));
+  const auto encoded = chhttp::detail::base64_encode(binary);
+  for (std::size_t i = 0; i < encoded.size(); ++i) {
+    for (const char invalid : {char{0}, '#', static_cast<char>(0xff), '='}) {
+      auto input = encoded;
+      input[i] = invalid;
+      const auto decoded = chhttp::detail::base64_decode(input);
+      if (invalid == '=' && i + 1 == encoded.size()) {
+        CHECK(decoded && *decoded == binary.substr(0, binary.size() - 1));
+      } else {
+        CHECK(!decoded && decoded.error().code == chhttp::Error::protocol);
+      }
+    }
+  }
+  // The first invalid character or misplaced pad determines the diagnostic,
+  // including when the bad quartet follows a successful vector block.
+  for (const auto prefix_size : {0u, 64u}) {
+    const std::string prefix(prefix_size, 'A');
+    for (const auto &[suffix, reason] : {
+             std::pair{"A?=A", "Invalid Base64 character"},
+             std::pair{"A=??", "Invalid Base64 padding"},
+             std::pair{"AA=A", "Invalid Base64 character"},
+             std::pair{"AA==AAAA", "Invalid Base64 padding"}}) {
+      const auto decoded = chhttp::detail::base64_decode(prefix + suffix);
+      CHECK(!decoded && decoded.error().message == reason);
+    }
+  }
+  for (std::size_t size = 88; size <= binary.size(); ++size) {
+    const auto input = std::string_view(binary).substr(0, size);
+    auto decoded = chhttp::detail::base64_decode(chhttp::detail::base64_encode(input));
+    CHECK(decoded && *decoded == input);
+  }
+}
+
+TEST(query_escape_positions_survive_invalid_and_empty_fields) {
+  const chhttp::Params expected{{"a", "x"}, {"b y", "z"}, {"c", " k/+"},
+                                {"j+", ""}, {" k/", " /"}, {"", "+"}, {"a", "2"}};
+  CHECK(chhttp::parse_query("?a=x&&b+y=z&bad%xx=+&c=+k%2F%2B&j%2B&+k%2F=+%2F"
+                            "&drop=bad%&=%2B&&a=2") == expected);
+  for (const auto &sample : {std::string("x=1&&x=2&a=b=c&="),
+                             std::string("x=1&bad%&x=%32&a=b%3Dc&=")}) {
+    const chhttp::Params fields{{"x", "1"}, {"x", "2"}, {"a", "b=c"}, {"", ""}};
+    for (const std::size_t length : {31u, 32u, 33u})
+      CHECK(chhttp::parse_query(sample + std::string(length - sample.size(), '&')) == fields);
+  }
+}
+
 TEST(multipart_metadata_retains_quoted_delimiters_and_owned_events) {
   const std::string type = R"(multipart/form-data; x="a;b"; boundary=xyz)";
   const std::string disposition = R"(form-data; name="old"; name="a;\"b"; filename="x\\y"; extra=";")";
@@ -768,4 +843,165 @@ TEST(multipart_metadata_retains_quoted_delimiters_and_owned_events) {
     CHECK(part->headers.get("Content-Disposition") == disposition);
   }
   CHECK((*events)[1].data == "payload");
+}
+
+TEST(json_string_escapes_all_bytes_across_writer_blocks) {
+  auto sink = std::make_shared<MultipartCaptureSink>();
+  chhttp::StreamWriter writer(sink);
+  chhttp::JsonStreamWriter json(writer);
+  const std::string prefix(16383, 'a');
+  std::string input = prefix;
+  std::string expected = "\"" + prefix;
+  constexpr char hex[] = "0123456789abcdef";
+  for (unsigned ch = 0; ch < 256; ++ch) {
+    input.push_back(static_cast<char>(ch));
+    switch (ch) {
+    case '"': expected += "\\\""; break;
+    case '\\': expected += "\\\\"; break;
+    case '\b': expected += "\\b"; break;
+    case '\f': expected += "\\f"; break;
+    case '\n': expected += "\\n"; break;
+    case '\r': expected += "\\r"; break;
+    case '\t': expected += "\\t"; break;
+    default:
+      if (ch < 32) {
+        expected += "\\u00";
+        expected += hex[ch >> 4];
+        expected += hex[ch & 15];
+      } else {
+        expected += static_cast<char>(ch);
+      }
+    }
+  }
+  CHECK(json.string(input).get());
+  CHECK(sink->bytes == expected + '"');
+}
+
+TEST(greedy_route_captures_preserve_component_and_embedded_suffixes) {
+  chhttp::Server server;
+  server.get("/files/{dir}/{stem}.{ext}", [](const auto &req, auto &res) {
+    res.body = req.path_params.at("dir") + ":" + req.path_params.at("stem") +
+               ":" + req.path_params.at("ext");
+  });
+  server.get("/pair/{a}{b}", [](const auto &req, auto &res) {
+    res.body = req.path_params.at("a") + ":" + req.path_params.at("b");
+  });
+  server.get("/reports/{name}.csv", [](const auto &req, auto &res) {
+    res.body = req.path_params.at("name");
+  });
+  server.get("/archive/{dir}/v1.0/*/report+{ext}", [](const auto &req, auto &res) {
+    res.body = req.path_params.at("dir") + ":" + req.path_params.at("wildcard") +
+               ":" + req.path_params.at("ext");
+  });
+  const auto mark = [](std::string tag) {
+    return [tag = std::move(tag)](const auto &, auto &res) { res.headers.set("X-Route", tag); };
+  };
+  server.head("/choose/{name}.one", mark("head"));
+  server.get("/choose/{name}.two", mark("get"));
+  server.head("/choose/literal", mark("literal"));
+  server.get("/choose/*", mark("wildcard"));
+  server.head("/choose/{name}", mark("late"));
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::Client client("http://127.0.0.1:" + std::to_string(server.port()));
+  CHECK(client.get("/files/d/name.part.txt")->body == "d:name.part:txt");
+  CHECK(client.get("/files/d/name.")->status == 404);
+  CHECK(client.get("/files/d/a/b.txt")->status == 404);
+  CHECK(client.get("/pair/abc")->body == "ab:c");
+  CHECK(client.get("/pair/a")->status == 404);
+  CHECK(client.get("/reports/a.csv.csv")->body == "a.csv");
+  CHECK(client.get("/reports/.csv")->status == 404);
+  CHECK(client.get("/reports/a/b.csv")->status == 404);
+  CHECK(client.get("/archive/d/v1.0/a/b/report+csv")->body == "d:a/b:csv");
+  CHECK(client.get("/archive/d/v1x0/a/b/report+csv")->status == 404);
+  CHECK(client.head("/choose/a.one")->headers.get("X-Route") == "head");
+  CHECK(client.head("/choose/a.two")->headers.get("X-Route") == "get");
+  CHECK(client.head("/choose/literal")->headers.get("X-Route") == "literal");
+  CHECK(client.head("/choose/a")->headers.get("X-Route") == "wildcard");
+}
+
+TEST(websocket_utf8_boundaries_in_fragmented_messages) {
+  const auto read = [](const std::string &wire) {
+    chhttp::detail::ReadBuffer buffer;
+    buffer.append_view(wire);
+    auto channel = chhttp::detail::make_websocket_channel(
+        {}, std::move(buffer), false, {}, std::chrono::seconds(5));
+    return channel->read().get();
+  };
+  const std::string_view valid[] = {"\x7f", "\xc2\x80", "\xdf\xbf", "\xe0\xa0\x80",
+      "\xed\x9f\xbf", "\xee\x80\x80", "\xf0\x90\x80\x80", "\xf4\x8f\xbf\xbf"};
+  const std::string_view invalid[] = {"\x80", "\xc0\xbf", "\xc1\xbf", "\xe0\x9f\xbf",
+      "\xed\xa0\x80", "\xf0\x8f\xbf\xbf", "\xf4\x90\x80\x80", "\xf5\x80\x80\x80",
+      "\xe2", "\xe2\x82", "\xf0\x90\x80", "\xf0\x90x\x80"};
+  for (const auto codepoint : valid) {
+    if (codepoint.size() == 1) continue;
+    std::string text;
+    for (unsigned lane = 0; lane < 24; ++lane) text += codepoint;
+    auto decoded = read(masked_websocket_frame(0x81, text));
+    CHECK(decoded && decoded->data == text);
+    for (std::size_t offset = 0; offset < text.size(); offset += codepoint.size()) {
+      auto damaged = text;
+      damaged[offset + 1] = 'x';
+      CHECK(!read(masked_websocket_frame(0x81, damaged)));
+      for (const auto bad : invalid) {
+        if (bad.size() != codepoint.size()) continue;
+        damaged.replace(offset, bad.size(), bad);
+        CHECK(!read(masked_websocket_frame(0x81, damaged)));
+      }
+    }
+  }
+  // Shift each sequence across the vector boundary inside non-uniform text.
+  for (std::size_t offset = 0; offset < 16; ++offset) {
+    const auto prefix = std::string("x\xc2\xa2") + std::string(offset, 'q');
+    const std::string suffix = "z\xe4\xb8\xad" + std::string(16, 'r');
+    for (const auto codepoint : valid) {
+      const auto text = prefix + std::string(codepoint) + suffix;
+      auto message = read(masked_websocket_frame(0x81, text));
+      CHECK(message && message->data == text);
+    }
+    for (const auto bad : invalid) {
+      const auto text = prefix + std::string(bad) + suffix;
+      auto message = read(masked_websocket_frame(0x81, text));
+      CHECK(!message && message.error().code == chhttp::Error::protocol);
+    }
+  }
+  for (bool expect_valid : {false, true}) {
+    const std::span<const std::string_view> sequences = expect_valid
+        ? std::span<const std::string_view>(valid) : std::span<const std::string_view>(invalid);
+    for (const auto sequence : sequences) {
+      for (std::size_t prefix = 0; prefix <= 64; ++prefix) {
+        const auto input = std::string(prefix, 'a') + std::string(sequence);
+        for (std::size_t split = prefix; split <= input.size(); ++split) {
+          const auto wire = masked_websocket_frame(0x01, input.substr(0, split)) +
+                            masked_websocket_frame(0x00, "") +
+                            masked_websocket_frame(0x80, input.substr(split));
+          auto message = read(wire);
+          if (expect_valid) {
+            CHECK(message && message->data == input &&
+                  message->type == chhttp::WebSocket::MessageType::text);
+          } else {
+            CHECK(!message && message.error().code == chhttp::Error::protocol);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(websocket_client_appends_unmasked_fragments_across_control_messages) {
+  // Split a UTF-8 code point across frames and deliver a pong between them.
+  constexpr std::string_view wire =
+      "\x01\x02" "a\xe2"
+      "\x8a\x01" "p"
+      "\x80\x03" "\x82\xac" "b";
+  chhttp::detail::ReadBuffer buffer;
+  buffer.append_view(wire);
+  auto runtime = std::make_shared<chhttp::detail::Runtime>();
+  auto connection = std::make_shared<chhttp::detail::Connection>(runtime);
+  auto channel = chhttp::detail::make_websocket_channel(
+      connection, std::move(buffer), true, {}, std::chrono::seconds(5));
+  auto pong = channel->read().get();
+  CHECK(pong && pong->type == chhttp::WebSocket::MessageType::pong && pong->data == "p");
+  auto text = channel->read().get();
+  CHECK(text && text->type == chhttp::WebSocket::MessageType::text &&
+        text->data == "a\xe2\x82\xac" "b");
 }

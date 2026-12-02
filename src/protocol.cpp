@@ -10,6 +10,10 @@
 #include <zstd.h>
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #include <charconv>
 #include <cstring>
 #include <iomanip>
@@ -29,6 +33,13 @@ void apply_websocket_mask(char *output, const char *input, std::size_t size,
   std::memcpy(repeated.data() + 4, mask.data(), 4);
   std::memcpy(&key, repeated.data(), sizeof(key));
   std::size_t offset = 0;
+  // Load before storing so the same loop also works for in-place masks.
+  for (; size - offset >= 32; offset += 32) {
+    std::array<std::uint64_t, 4> words;
+    std::memcpy(words.data(), input + offset, sizeof(words));
+    for (auto &word : words) word ^= key;
+    std::memcpy(output + offset, words.data(), sizeof(words));
+  }
   for (; size - offset >= sizeof(key); offset += sizeof(key)) {
     std::uint64_t word;
     std::memcpy(&word, input + offset, sizeof(word));
@@ -503,9 +514,8 @@ Task<Result<std::string>> read_body(
     return received == 0 ? first_body_deadline : idle_deadline;
   };
   const auto read_more = [&]() -> Task<Result<Connection::ReadChunk>> {
-    co_return co_await timed_read(connection, options, body_deadline(),
-                                  received == 0 ? "First response body byte"
-                                                : "Response body idle");
+    return timed_read(connection, options, body_deadline(),
+                      received == 0 ? "First response body byte" : "Response body idle");
   };
   // Buffered downloads, synchronous callbacks and progress-only consumers never
   // suspend, so they share one plain function instead of a coroutine frame per
@@ -608,42 +618,63 @@ Task<Result<std::string>> read_body(
 
   if (head.chunked) {
     for (;;) {
-      // Most size lines arrive alongside their payload. Parse them in place
-      // without allocating a Task and copying a line for every small chunk.
-      const auto buffered_end = buffer.find("\r\n");
-      std::string fragmented_line;
-      std::string_view size_text;
-      if (buffered_end != std::string_view::npos) {
-        if (buffered_end > 16 * 1024)
-          co_return ErrorInfo{Error::protocol, "HTTP line exceeds configured limit"};
-        size_text = buffer.view().substr(0, buffered_end);
-      } else {
-        auto line = co_await read_line(
-            connection, buffer, 16 * 1024, options, body_deadline(),
-            received == 0 ? "First response body byte" : "Response body idle");
-        if (!line) co_return line.error();
-        fragmented_line = std::move(*line);
-        size_text = fragmented_line;
-      }
+      // Stop at the first non-hex byte. Share the URL decoder's digit table,
+      // and leave overlong numeric prefixes to from_chars for its error position.
+      constexpr std::size_t max_size_line = 16 * 1024;
+      auto bytes = buffer.view();
       std::uint64_t size = 0;
-      const auto *size_end = size_text.data() + size_text.size();
-      const auto conversion = std::from_chars(
-          size_text.data(), size_end, size, 16);
-      if (size_text.empty() || conversion.ec != std::errc{})
-        co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
-      // from_chars already locates the first non-hex byte. Inspect its suffix
-      // directly instead of scanning the size line a second time for ';'.
-      if (conversion.ptr != size_end) {
-        if (*conversion.ptr != ';')
-          co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
-        const std::string_view extension_text(
-            conversion.ptr + 1, static_cast<std::size_t>(size_end - conversion.ptr - 1));
-        if (extension_text.empty() || !valid_header_value(extension_text))
-          co_return ErrorInfo{Error::protocol, "Invalid chunk extension"};
+      const auto parse_digits = [&](std::string_view text) {
+        const auto *begin = text.data();
+        const auto *end = begin + std::min(text.size(), max_size_line);
+        auto *cursor = begin;
+        std::uint64_t parsed = 0;
+        while (cursor != end) {
+          const auto digit = hex_values[static_cast<unsigned char>(*cursor)];
+          if (digit >= 16) break;
+          if (parsed > (std::numeric_limits<std::uint64_t>::max() >> 4))
+            return std::from_chars(begin, end, size, 16);
+          parsed = (parsed << 4) | digit;
+          ++cursor;
+        }
+        if (cursor == begin)
+          return std::from_chars_result{begin, std::errc::invalid_argument};
+        size = parsed;
+        return std::from_chars_result{cursor, {}};
+      };
+      auto digits = parse_digits(bytes);
+      auto digit_count = static_cast<std::size_t>(digits.ptr - bytes.data());
+      auto line_end = digit_count;
+      if (!bytes.substr(digit_count).starts_with("\r\n")) {
+        // The digits cannot contain CRLF. Only search their suffix for an
+        // extension or an incomplete line, retaining the incremental reader's
+        // existing length and bare-LF checks.
+        line_end = bytes.find("\r\n", digit_count);
+        std::string fragmented_line;
+        if (line_end == std::string_view::npos) {
+          auto line = co_await read_line(
+              connection, buffer, max_size_line, options, body_deadline(),
+              received == 0 ? "First response body byte" : "Response body idle");
+          if (!line) co_return line.error();
+          fragmented_line = std::move(*line);
+          bytes = fragmented_line;
+          digits = parse_digits(bytes);
+          digit_count = static_cast<std::size_t>(digits.ptr - bytes.data());
+        } else {
+          if (line_end > max_size_line)
+            co_return ErrorInfo{Error::protocol, "HTTP line exceeds configured limit"};
+          bytes = bytes.substr(0, line_end);
+        }
+        const auto suffix = bytes.substr(digit_count);
+        if (digits.ec == std::errc{} && !suffix.empty()) {
+          if (suffix.front() != ';')
+            co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
+          if (suffix.size() == 1 || !valid_header_value(suffix.substr(1)))
+            co_return ErrorInfo{Error::protocol, "Invalid chunk extension"};
+        }
       }
-      // All borrowed bytes have been inspected before consume can release a
-      // large buffer. Fragmented lines were already consumed by read_line.
-      if (buffered_end != std::string_view::npos) buffer.consume(buffered_end + 2);
+      if (digits.ec != std::errc{})
+        co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
+      if (line_end != std::string_view::npos) buffer.consume(line_end + 2);
       if (size == 0) {
         std::size_t trailer_bytes = 0;
         for (;;) {
@@ -688,6 +719,19 @@ Task<Result<std::string>> read_body(
       if (size > std::numeric_limits<std::size_t>::max())
         co_return ErrorInfo{Error::body_too_large,
                             "Chunked HTTP body is too large"};
+      // A whole chunk and its delimiter frequently arrive in the same read.
+      // Publish the payload before consuming it, just like the incremental path.
+      if (!awaited_delivery && buffer.size() >= 2 && size <= buffer.size() - 2) {
+        const auto count = static_cast<std::size_t>(size);
+        const auto payload = buffer.view().substr(0, count);
+        if (auto error = deliver_now(payload, std::nullopt)) co_return error;
+        if (buffer[count] != '\r' || buffer[count + 1] != '\n') {
+          buffer.consume(count);
+          co_return ErrorInfo{Error::protocol, "Chunk payload lacks CRLF"};
+        }
+        buffer.consume(count + 2);
+        continue;
+      }
       std::uint64_t remaining = size;
       while (remaining > 0) {
         if (buffer.empty()) {
@@ -825,18 +869,19 @@ struct HeadOverride {
 // materialising a mutable copy of the caller's headers. `reserve_extra` lets a
 // caller that will append a body size the buffer once for both.
 Result<std::string>
-serialize_head(std::string start_line, const Headers &headers,
+serialize_head(std::initializer_list<std::string_view> start_line, const Headers &headers,
                std::span<const HeadOverride> overrides = {},
                std::span<const std::string_view> omitted = {},
                std::size_t reserve_extra = 0) {
-  if (start_line.find_first_of("\r\n") != std::string::npos)
-    return ErrorInfo{Error::protocol, "Invalid HTTP start line"};
   constexpr std::size_t max_overrides = 8;
   if (overrides.size() > max_overrides)
     return ErrorInfo{Error::internal, "Too many HTTP header overrides"};
   // Size the output once so a response with many headers performs a single
   // allocation instead of growing the buffer while appending.
-  std::size_t total = start_line.size() + 4 + reserve_extra;
+  // The callers have already checked the request method/target or numeric
+  // response status. Assemble their pieces directly in the final allocation.
+  std::size_t total = 4 + reserve_extra;
+  for (const auto piece : start_line) total += piece.size();
   for (const auto &[name, value] : headers) {
     if (!valid_header_name(name) || !valid_header_value(value))
       return ErrorInfo{Error::protocol, "Invalid outbound HTTP header"};
@@ -849,7 +894,7 @@ serialize_head(std::string start_line, const Headers &headers,
   }
   std::string output;
   output.reserve(total);
-  output.append(start_line);
+  for (const auto piece : start_line) output.append(piece);
   output.append("\r\n");
   std::array<bool, max_overrides> emitted{};
   for (const auto &[name, value] : headers) {
@@ -912,35 +957,177 @@ Task<ErrorInfo> write_body_bytes(const std::shared_ptr<Connection> &connection,
   co_return ErrorInfo{};
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// Validate a homogeneous prefix in groups of sixteen code points, with an
+// optional eight-code-point tail. The caller checks the remainder in order.
+template <std::size_t Width, class Load16, class Load8, class Valid>
+std::size_t utf8_run(const std::uint8_t *bytes, std::size_t size,
+                     Load16 load16, Load8 load8, Valid valid) noexcept {
+  std::size_t offset = 0;
+  while (size - offset >= 16 * Width) {
+    if (!valid(load16(bytes + offset))) return offset;
+    offset += 16 * Width;
+  }
+  if (size - offset >= 8 * Width) {
+    const auto half = load8(bytes + offset);
+    decltype(load16(bytes)) group;
+    // Duplicate the eight lanes so the same validity rules check the tail.
+    for (std::size_t byte = 0; byte < Width; ++byte)
+      group.val[byte] = vcombine_u8(half.val[byte], half.val[byte]);
+    if (valid(group)) offset += 8 * Width;
+  }
+  return offset;
+}
+
+std::size_t validated_utf8_prefix(std::string_view value) noexcept {
+  if (value.size() < 16) return 0;
+  const auto *bytes = reinterpret_cast<const std::uint8_t *>(value.data());
+  const auto tails = [](uint8x16_t v) {
+    return vceqq_u8(vandq_u8(v, vdupq_n_u8(0xc0)), vdupq_n_u8(0x80));
+  };
+  const auto between = [](uint8x16_t v, std::uint8_t low, std::uint8_t high) {
+    return vcleq_u8(vsubq_u8(v, vdupq_n_u8(low)), vdupq_n_u8(high - low));
+  };
+  if ((bytes[0] & 0xe0) == 0xc0 && (bytes[2] & 0xe0) == 0xc0) {
+    return utf8_run<2>(bytes, value.size(), [](auto p) { return vld2q_u8(p); },
+        [](auto p) { return vld2_u8(p); }, [&](const auto &v) {
+          return vminvq_u8(vandq_u8(between(v.val[0], 0xc2, 0xdf), tails(v.val[1]))) != 0;
+        });
+  }
+  if ((bytes[0] & 0xf0) == 0xe0 && (bytes[3] & 0xf0) == 0xe0) {
+    return utf8_run<3>(bytes, value.size(), [](auto p) { return vld3q_u8(p); },
+        [](auto p) { return vld3_u8(p); }, [&](const auto &v) {
+          const auto a = v.val[0], b = v.val[1];
+          const auto legal = vandq_u8(between(a, 0xe0, 0xef), vandq_u8(tails(b), tails(v.val[2])));
+          const auto overlong = vandq_u8(vceqq_u8(a, vdupq_n_u8(0xe0)),
+                                         vcltq_u8(b, vdupq_n_u8(0xa0)));
+          const auto surrogate = vandq_u8(vceqq_u8(a, vdupq_n_u8(0xed)),
+                                          vcgeq_u8(b, vdupq_n_u8(0xa0)));
+          return vminvq_u8(vbicq_u8(legal, vorrq_u8(overlong, surrogate))) != 0;
+        });
+  }
+  if ((bytes[0] & 0xf8) == 0xf0 && (bytes[4] & 0xf8) == 0xf0) {
+    return utf8_run<4>(bytes, value.size(), [](auto p) { return vld4q_u8(p); },
+        [](auto p) { return vld4_u8(p); }, [&](const auto &v) {
+          const auto a = v.val[0], b = v.val[1];
+          const auto last = vandq_u8(tails(v.val[2]), tails(v.val[3]));
+          const auto legal = vandq_u8(between(a, 0xf0, 0xf4), vandq_u8(tails(b), last));
+          const auto overlong = vandq_u8(vceqq_u8(a, vdupq_n_u8(0xf0)),
+                                         vcltq_u8(b, vdupq_n_u8(0x90)));
+          const auto outside = vandq_u8(vceqq_u8(a, vdupq_n_u8(0xf4)),
+                                        vcgeq_u8(b, vdupq_n_u8(0x90)));
+          return vminvq_u8(vbicq_u8(legal, vorrq_u8(overlong, outside))) != 0;
+        });
+  }
+  return 0;
+}
+
+// The caller starts at a code-point boundary. Compare actual continuation
+// bytes with the one, two or three continuations required by preceding leads.
+bool valid_utf8_block(uint8x16_t bytes) noexcept {
+  const auto zero = vdupq_n_u8(0);
+  const auto lead = vcgeq_u8(bytes, vdupq_n_u8(0xc0));
+  const auto triple = vcgeq_u8(bytes, vdupq_n_u8(0xe0));
+  const auto quad = vcgeq_u8(bytes, vdupq_n_u8(0xf0));
+  const auto required = vorrq_u8(vextq_u8(zero, lead, 15),
+      vorrq_u8(vextq_u8(zero, triple, 14), vextq_u8(zero, quad, 13)));
+  const auto actual = vceqq_u8(vandq_u8(bytes, vdupq_n_u8(0xc0)), vdupq_n_u8(0x80));
+  auto bad = veorq_u8(required, actual);
+  bad = vorrq_u8(bad, vorrq_u8(vcgtq_u8(bytes, vdupq_n_u8(0xf4)),
+      vceqq_u8(vandq_u8(bytes, vdupq_n_u8(0xfe)), vdupq_n_u8(0xc0))));
+  const auto prev = vextq_u8(zero, bytes, 15);
+  const auto below_a0 = vcltq_u8(bytes, vdupq_n_u8(0xa0));
+  const auto below_90 = vcltq_u8(bytes, vdupq_n_u8(0x90));
+  bad = vorrq_u8(bad, vandq_u8(vceqq_u8(prev, vdupq_n_u8(0xe0)), below_a0));
+  bad = vorrq_u8(bad, vbicq_u8(vceqq_u8(prev, vdupq_n_u8(0xed)), below_a0));
+  bad = vorrq_u8(bad, vandq_u8(vceqq_u8(prev, vdupq_n_u8(0xf0)), below_90));
+  bad = vorrq_u8(bad, vbicq_u8(vceqq_u8(prev, vdupq_n_u8(0xf4)), below_90));
+  return vmaxvq_u8(bad) == 0;
+}
+#endif
+
 bool valid_utf8(std::string_view value) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const auto *bytes = reinterpret_cast<const std::uint8_t *>(value.data());
+  if (value.size() == 8) {
+    const auto chars = vld1_u8(bytes);
+    if (vmaxv_u8(chars) < 0x80) return true;
+    // ASCII padding exposes a truncated final sequence to the block validator.
+    return valid_utf8_block(vcombine_u8(chars, vdup_n_u8(0)));
+  }
+  if (value.size() > 8 && value.size() < 16) {
+    std::array<std::uint8_t, 16> chars{};
+    // The overlapping loads cover every input byte and stay within the view.
+    std::memcpy(chars.data(), bytes, 8);
+    std::memcpy(chars.data() + value.size() - 8, bytes + value.size() - 8, 8);
+    return valid_utf8_block(vld1q_u8(chars.data()));
+  }
   std::size_t index = 0;
+  if (value.size() >= 64 && bytes[0] < 0x80) {
+    while (value.size() - index >= 64) {
+      const auto lanes = vld1q_u8_x4(bytes + index);
+      const auto high = vorrq_u8(vorrq_u8(lanes.val[0], lanes.val[1]),
+                                 vorrq_u8(lanes.val[2], lanes.val[3]));
+      if (vmaxvq_u8(high) >= 0x80) break;
+      index += 64;
+    }
+  } else {
+    index = validated_utf8_prefix(value);
+  }
+#else
+  std::size_t index = 0;
+#endif
   while (index < value.size()) {
-    const auto first = static_cast<unsigned char>(value[index++]);
-    if (first <= 0x7f) continue;
-    unsigned continuation_count = 0;
-    std::uint32_t codepoint = 0;
-    if (first >= 0xc2 && first <= 0xdf) {
-      continuation_count = 1;
-      codepoint = first & 0x1f;
-    } else if (first >= 0xe0 && first <= 0xef) {
-      continuation_count = 2;
-      codepoint = first & 0x0f;
-    } else if (first >= 0xf0 && first <= 0xf4) {
-      continuation_count = 3;
-      codepoint = first & 0x07;
-    } else {
-      return false;
+    const auto remaining = value.size() - index;
+    if (remaining >= sizeof(std::uint64_t)) {
+      std::uint64_t word;
+      std::memcpy(&word, value.data() + index, sizeof(word));
+      if ((word & 0x8080808080808080ULL) == 0) {
+        index += sizeof(word);
+        while (value.size() - index >= 32) {
+          std::array<std::uint64_t, 4> words;
+          std::memcpy(words.data(), value.data() + index, sizeof(words));
+          if ((words[0] | words[1] | words[2] | words[3]) & 0x8080808080808080ULL) break;
+          index += sizeof(words);
+        }
+        continue;
+      }
     }
-    if (index + continuation_count > value.size()) return false;
-    for (unsigned count = 0; count < continuation_count; ++count) {
-      const auto next = static_cast<unsigned char>(value[index++]);
-      if ((next & 0xc0) != 0x80) return false;
-      codepoint = (codepoint << 6) | (next & 0x3f);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (remaining >= 16) {
+      const auto *p = reinterpret_cast<const std::uint8_t *>(value.data() + index);
+      if (!valid_utf8_block(vld1q_u8(p))) return false;
+      // Recheck an incomplete last code point in the next group or scalar tail.
+      std::size_t consumed = 16;
+      if (p[15] >= 0xc0) consumed = 15;
+      else if (p[14] >= 0xe0) consumed = 14;
+      else if (p[13] >= 0xf0) consumed = 13;
+      index += consumed;
+      continue;
     }
-    if ((continuation_count == 2 && codepoint < 0x800) ||
-        (continuation_count == 3 && codepoint < 0x10000) ||
-        codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff))
-      return false;
+#endif
+    // Inspect this group once. A multibyte character may extend past the
+    // group boundary, so its continuation bytes are checked against value.
+    const auto group_end = index + std::min(remaining, sizeof(std::uint64_t));
+    do {
+      const auto first = static_cast<unsigned char>(value[index++]);
+      if (first <= 0x7f) continue;
+      // The leading byte determines both the sequence length and the legal
+      // range of the second byte (overlongs, surrogates and U+10FFFF).
+      if (first < 0xc2 || first > 0xf4 || index == value.size()) return false;
+      const auto second = static_cast<unsigned char>(value[index++]);
+      if ((second & 0xc0) != 0x80) return false;
+      if (first < 0xe0) continue;
+      if (first < 0xf0) {
+        if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second >= 0xa0))
+          return false;
+      } else {
+        if ((first == 0xf0 && second < 0x90) || (first == 0xf4 && second >= 0x90))
+          return false;
+        if (index == value.size() || (value[index++] & 0xc0) != 0x80) return false;
+      }
+      if (index == value.size() || (value[index++] & 0xc0) != 0x80) return false;
+    } while (index < group_end);
   }
   return true;
 }
@@ -952,10 +1139,21 @@ bool valid_close_code(std::uint16_t code) noexcept {
   return code <= 1014 || code >= 3000;
 }
 
-std::string random_websocket_key() {
-  std::array<unsigned char, 16> bytes{};
+template <std::size_t Size>
+std::array<unsigned char, Size> random_websocket_bytes() {
+  static_assert(Size % sizeof(std::uint32_t) == 0);
+  std::array<unsigned char, Size> bytes;
   std::random_device random;
-  for (auto &byte : bytes) byte = static_cast<unsigned char>(random());
+  std::uniform_int_distribution<std::uint32_t> distribution;
+  for (std::size_t i = 0; i < Size; i += sizeof(std::uint32_t)) {
+    const auto word = distribution(random);
+    std::memcpy(bytes.data() + i, &word, sizeof(word));
+  }
+  return bytes;
+}
+
+std::string random_websocket_key() {
+  const auto bytes = random_websocket_bytes<16>();
   return base64_encode(std::string_view(reinterpret_cast<const char *>(bytes.data()),
                                         bytes.size()));
 }
@@ -979,9 +1177,9 @@ public:
 
   Task<Result<WebSocket::Message>> read() override {
     for (;;) {
-      ErrorInfo ready;
-      if (buffer_.size() < 2) ready = co_await need(2);
-      if (ready) co_return ready;
+      if (buffer_.size() < 2) {
+        if (auto error = co_await need(2); error) co_return error;
+      }
       const auto first = static_cast<unsigned char>(buffer_[0]);
       const auto second = static_cast<unsigned char>(buffer_[1]);
       const bool final = (first & 0x80) != 0;
@@ -998,8 +1196,9 @@ public:
       std::uint64_t length = second & 0x7f;
       std::size_t cursor = 2;
       if (length == 126) {
-        if (buffer_.size() < 4) ready = co_await need(4);
-        if (ready) co_return ready;
+        if (buffer_.size() < 4) {
+          if (auto error = co_await need(4); error) co_return error;
+        }
         length = (static_cast<unsigned char>(buffer_[2]) << 8) |
                  static_cast<unsigned char>(buffer_[3]);
         if (length < 126)
@@ -1007,8 +1206,9 @@ public:
                               "Non-minimal WebSocket frame length"};
         cursor = 4;
       } else if (length == 127) {
-        if (buffer_.size() < 10) ready = co_await need(10);
-        if (ready) co_return ready;
+        if (buffer_.size() < 10) {
+          if (auto error = co_await need(10); error) co_return error;
+        }
         if ((static_cast<unsigned char>(buffer_[2]) & 0x80) != 0)
           co_return ErrorInfo{Error::protocol, "Invalid WebSocket length"};
         length = 0;
@@ -1024,87 +1224,71 @@ public:
         co_return ErrorInfo{Error::protocol, "Invalid WebSocket frame length"};
       std::array<unsigned char, 4> mask{};
       if (masked) {
-        if (buffer_.size() < cursor + 4) ready = co_await need(cursor + 4);
-        if (ready) co_return ready;
+        if (buffer_.size() < cursor + 4) {
+          if (auto error = co_await need(cursor + 4); error) co_return error;
+        }
         std::memcpy(mask.data(), buffer_.data() + cursor, 4);
         cursor += 4;
       }
       if (length > std::numeric_limits<std::size_t>::max() - cursor)
         co_return ErrorInfo{Error::body_too_large, "WebSocket frame is too large"};
-      if (buffer_.size() < cursor + static_cast<std::size_t>(length))
-        ready = co_await need(cursor + static_cast<std::size_t>(length));
-      if (ready) co_return ready;
-      std::string payload;
-      if (masked) {
-        payload.resize(static_cast<std::size_t>(length));
-        apply_websocket_mask(payload.data(), buffer_.data() + cursor, payload.size(), mask);
-      } else {
-        payload = buffer_.substr(cursor, static_cast<std::size_t>(length));
+      const auto frame_size = cursor + static_cast<std::size_t>(length);
+      if (buffer_.size() < frame_size) {
+        if (auto error = co_await need(frame_size); error) co_return error;
       }
-      // Finish decoding borrowed input before consume can release its storage.
-      buffer_.consume(cursor + static_cast<std::size_t>(length));
-
-      if (opcode == 8) {
-        std::uint16_t code = 1000;
-        std::string reason;
-        if (payload.size() == 1)
-          co_return ErrorInfo{Error::protocol, "Invalid WebSocket close frame"};
-        if (payload.size() >= 2) {
-          code = static_cast<std::uint16_t>(
-              (static_cast<unsigned char>(payload[0]) << 8) |
-              static_cast<unsigned char>(payload[1]));
-          reason = payload.substr(2);
-          if (!valid_close_code(code) || !valid_utf8(reason))
-            co_return ErrorInfo{Error::protocol,
-                                "Invalid WebSocket close payload"};
-        }
-        if (open_.exchange(false)) co_await send_frame(8, payload);
-        connection_->close();
-        co_return ErrorInfo{Error::websocket_closed,
-                            "WebSocket closed with code " + std::to_string(code) +
-                                (reason.empty() ? "" : ": " + reason)};
-      }
-      if (opcode == 9) {
-        co_await send_frame(10, payload);
-        co_return WebSocket::Message{WebSocket::MessageType::ping,
-                                     std::move(payload)};
-      }
-      if (opcode == 10)
-        co_return WebSocket::Message{WebSocket::MessageType::pong,
-                                     std::move(payload)};
-      if (opcode == 0) {
-        if (!fragmented_active_)
-          co_return ErrorInfo{Error::protocol, "Unexpected WebSocket continuation"};
-        if (payload.size() > 64 * 1024 * 1024 - fragmented_.size())
-          co_return ErrorInfo{Error::body_too_large, "WebSocket message is too large"};
-        fragmented_ += payload;
+      if ((opcode == 1 || opcode == 2) && !fragmented_active_) {
+        const auto type = opcode == 1 ? WebSocket::MessageType::text
+                                      : WebSocket::MessageType::binary;
         if (final) {
-          fragmented_active_ = false;
-          if (fragmented_type_ == WebSocket::MessageType::text &&
-              !valid_utf8(fragmented_))
+          WebSocket::Message message{type, {}};
+          if (length == 0) buffer_.consume(frame_size);
+          else take_payload(message.data, cursor, frame_size, masked, mask);
+          if (opcode == 1 && !valid_utf8(message.data))
             co_return ErrorInfo{Error::protocol, "Invalid WebSocket UTF-8"};
-          auto message = WebSocket::Message{fragmented_type_,
-                                             std::move(fragmented_)};
-          fragmented_.clear();
           co_return message;
         }
+        take_payload(fragmented_, cursor, frame_size, masked, mask);
+        fragmented_active_ = true;
+        fragmented_type_ = type;
         continue;
       }
-      if (opcode != 1 && opcode != 2)
-        co_return ErrorInfo{Error::protocol, "Unsupported WebSocket opcode"};
-      if (fragmented_active_)
+      if (opcode == 0) {
+        if (!fragmented_active_ || length > 64 * 1024 * 1024 - fragmented_.size()) {
+          buffer_.consume(frame_size);
+          if (!fragmented_active_)
+            co_return ErrorInfo{Error::protocol, "Unexpected WebSocket continuation"};
+          co_return ErrorInfo{Error::body_too_large, "WebSocket message is too large"};
+        }
+        take_payload(fragmented_, cursor, frame_size, masked, mask);
+        if (!final) continue;
+        fragmented_active_ = false;
+        auto message = WebSocket::Message{fragmented_type_, std::move(fragmented_)};
+        fragmented_.clear();
+        if (message.type == WebSocket::MessageType::text && !valid_utf8(message.data))
+          co_return ErrorInfo{Error::protocol, "Invalid WebSocket UTF-8"};
+        co_return message;
+      }
+      if (opcode == 8 || opcode == 9 || opcode == 10) {
+        std::string payload;
+        take_payload(payload, cursor, frame_size, masked, mask);
+        if (opcode == 8) {
+          auto status = close_status(payload);
+          if (status.code == Error::websocket_closed) {
+            if (open_.exchange(false)) co_await send_frame(8, std::move(payload));
+            connection_->close();
+          }
+          co_return status;
+        }
+        if (opcode == 9) co_await send_frame(10, payload);
+        co_return WebSocket::Message{opcode == 9 ? WebSocket::MessageType::ping
+                                                 : WebSocket::MessageType::pong,
+                                     std::move(payload)};
+      }
+      buffer_.consume(frame_size);
+      if (opcode == 1 || opcode == 2)
         co_return ErrorInfo{Error::protocol,
                             "New WebSocket data frame during fragmentation"};
-      const auto type = opcode == 1 ? WebSocket::MessageType::text
-                                    : WebSocket::MessageType::binary;
-      if (final) {
-        if (type == WebSocket::MessageType::text && !valid_utf8(payload))
-          co_return ErrorInfo{Error::protocol, "Invalid WebSocket UTF-8"};
-        co_return WebSocket::Message{type, std::move(payload)};
-      }
-      fragmented_active_ = true;
-      fragmented_type_ = type;
-      fragmented_ = std::move(payload);
+      co_return ErrorInfo{Error::protocol, "Unsupported WebSocket opcode"};
     }
   }
 
@@ -1141,6 +1325,38 @@ public:
   std::string subprotocol() const override { return protocol_; }
 
 private:
+  static ErrorInfo close_status(std::string_view payload) {
+    if (payload.size() == 1) return {Error::protocol, "Invalid WebSocket close frame"};
+    std::uint16_t code = 1000;
+    std::string_view reason;
+    if (!payload.empty()) {
+      code = static_cast<std::uint16_t>((static_cast<unsigned char>(payload[0]) << 8) |
+                                        static_cast<unsigned char>(payload[1]));
+      reason = payload.substr(2);
+      if (!valid_close_code(code) || !valid_utf8(reason))
+        return {Error::protocol, "Invalid WebSocket close payload"};
+    }
+    auto message = "WebSocket closed with code " + std::to_string(code);
+    if (!reason.empty()) message.append(": ").append(reason);
+    return {Error::websocket_closed, std::move(message)};
+  }
+
+  // Append directly to the owning message. Each continuation starts its mask
+  // at byte zero, even when the previous fragment had an odd length.
+  void take_payload(std::string &destination, std::size_t cursor,
+                    std::size_t frame_size, bool masked,
+                    const std::array<unsigned char, 4> &mask) {
+    const auto count = frame_size - cursor;
+    if (masked) {
+      const auto start = destination.size();
+      destination.resize(start + count);
+      apply_websocket_mask(destination.data() + start, buffer_.data() + cursor, count, mask);
+    } else {
+      destination.append(buffer_.data() + cursor, count);
+    }
+    buffer_.consume(frame_size);
+  }
+
   Task<ErrorInfo> need(std::size_t count) {
     while (buffer_.size() < count) {
       auto chunk = co_await connection_->read(timeout_);
@@ -1182,9 +1398,7 @@ private:
         frame.push_back(static_cast<char>((length >> shift) & 0xff));
     }
     if (client_side_) {
-      std::array<unsigned char, 4> mask{};
-      std::random_device random;
-      for (auto &byte : mask) byte = static_cast<unsigned char>(random());
+      const auto mask = random_websocket_bytes<4>();
       frame.append(reinterpret_cast<const char *>(mask.data()), mask.size());
       apply_websocket_mask(payload.data(), payload.data(), payload.size(), mask);
     }
@@ -1453,11 +1667,8 @@ Task<ResponseResult> read_response(
                                response.status != 101;
     if (!informational && options.on_response_head) {
       try {
-        if (!options.on_response_head(ResponseHead{
-                .status = response.status,
-                .version = response.version,
-                .headers = head->headers,
-                .keep_alive = response.keep_alive}))
+        if (!options.on_response_head(response.status, response.version,
+                                      head->headers, response.keep_alive))
           co_return ErrorInfo{Error::cancelled,
                               "HTTP response head callback rejected the response"};
         if (options.deadline &&
@@ -1742,12 +1953,6 @@ Task<ErrorInfo> write_request(const std::shared_ptr<Connection> &connection,
                                    request.keep_alive ? "keep-alive" : "close"};
   if (find_header(request.headers, "User-Agent") == nullptr)
     overrides[override_count++] = {"User-Agent", "chhttp/0.4"};
-  std::string start_line;
-  start_line.reserve(request.method.size() + wire_target.size() + 16);
-  start_line.append(request.method);
-  start_line.push_back(' ');
-  start_line.append(wire_target);
-  start_line.append(request.version == 10 ? " HTTP/1.0" : " HTTP/1.1");
   // A body that will be coalesced with the head is accounted for here so the
   // serialized message is allocated once.
   constexpr std::size_t coalesce_limit = 64 * 1024;
@@ -1755,7 +1960,8 @@ Task<ErrorInfo> write_request(const std::shared_ptr<Connection> &connection,
       !streaming && request.body.size() <= coalesce_limit ? request.body.size()
                                                           : 0;
   auto output =
-      serialize_head(std::move(start_line), request.headers,
+      serialize_head({request.method, " ", wire_target,
+                      request.version == 10 ? " HTTP/1.0" : " HTTP/1.1"}, request.headers,
                      std::span(overrides.data(), override_count),
                      std::span(omitted.data(), omitted_count), body_reserve);
   if (!output)
@@ -1878,14 +2084,9 @@ Result<std::string> build_response_head(const Request &request,
     omitted[omitted_count++] = "Transfer-Encoding";
     omitted[omitted_count++] = "Content-Length";
   }
-  const auto reason = status_reason_view(response.status);
-  std::string start_line;
-  start_line.reserve(16 + reason.size());
-  start_line.append(response.version == 10 ? "HTTP/1.0 " : "HTTP/1.1 ");
-  start_line.append(std::to_string(response.status));
-  start_line.push_back(' ');
-  start_line.append(reason);
-  return serialize_head(std::move(start_line), response.headers,
+  const auto status = std::to_string(response.status);
+  return serialize_head({response.version == 10 ? "HTTP/1.0 " : "HTTP/1.1 ",
+                         status, " ", status_reason_view(response.status)}, response.headers,
                         std::span(overrides.data(), override_count),
                         std::span(omitted.data(), omitted_count), body_reserve);
 }
@@ -2041,7 +2242,7 @@ Task<ErrorInfo> websocket_server_handshake(
                   {"Sec-WebSocket-Accept", websocket_accept(key)}};
   if (!subprotocol.empty())
     headers.add("Sec-WebSocket-Protocol", std::string(subprotocol));
-  auto response = serialize_head("HTTP/1.1 101 Switching Protocols", headers);
+  auto response = serialize_head({"HTTP/1.1 101 Switching Protocols"}, headers);
   if (!response) co_return response.error();
   co_return co_await connection->write(std::move(*response), timeout);
 }
