@@ -9,10 +9,22 @@ TEST(relative_url_resolution_preserves_path_query_and_fragment_boundaries) {
       {"?next=https://other.test/a", "/b/c/d;p?next=https://other.test/a"},
       {"g?next=https://other.test/a", "/b/c/g?next=https://other.test/a"},
       {"g%2Fh", "/b/c/g%2Fh"}, {"%2e%2e/g", "/b/c/%2e%2e/g"}};
+  const auto base = chhttp::detail::parse_url("http://a/b/c/d;p?q");
+  CHECK(base);
   for (const auto &[reference, expected] : cases) {
     auto result = chhttp::detail::parse_url(reference, "http://a/b/c/d;p?q");
+    auto cached = chhttp::detail::parse_url_from_base(reference, *base);
+    CHECK(cached && cached->target == expected && cached->host == base->host);
     CHECK(result && result->host == "a" && result->target == expected);
   }
+  auto other = chhttp::detail::parse_url_from_base("//b:81/p?q#discard", *base);
+  CHECK(other && other->host == "b" && other->port == 81 && other->target == "/p?q");
+  CHECK(!chhttp::detail::parse_url_from_base("bad path", *base));
+  auto removed = chhttp::detail::parse_url_from_base("/bad path/../ok#ignored space", *base);
+  CHECK(removed && removed->target == "/ok");
+  auto unusual = chhttp::detail::parse_url("http://[[a]/base");
+  CHECK(unusual && !chhttp::detail::parse_url_from_base("/p", *unusual));
+  CHECK(chhttp::detail::parse_url_from_base("http://b/p", *unusual));
 }
 
 TEST(relative_redirects_keep_double_slashes_and_url_valued_queries) {

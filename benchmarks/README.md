@@ -29,6 +29,8 @@ Failures and missing measurements stop the comparison.
 | Selector | Workload |
 |---|---|
 | `parse` | HTTP request headers, including query decoding |
+| `head-fields` | Buffered HTTP requests with 0–128 extra fields, including individual values up to 60,000 bytes |
+| `compression` | Buffered gzip, deflate, Brotli and Zstd encoding and decoding at 0–65,536 bytes, with compression enabled |
 | `chunked` | Buffered 8-byte HTTP chunks with trailers, with and without size-line extensions |
 | `encoding`, `base64-sizes` | Binary streaming Base64 encode and decode at 64 KiB and across small/medium block boundaries |
 | `base64-feeds` | Encoding one 32,017-byte payload in consecutive 1–16,384 B feeds |
@@ -58,6 +60,115 @@ client and server CPU in one process; wall time also includes kernel scheduling.
 These are distinct measurements, and parser speedups do not imply equal
 end-to-end HTTP speedups. The new workloads check decoded data, event counts,
 trailers or frame contents as part of each timed run.
+
+## URL resolution, HTTP headers and buffered compression
+
+The reference is commit `02babb5`. Both Release executables link the same benchmark
+object on an Apple M4 Max with Apple Clang 17, TLS and compression enabled, and LTO
+disabled. The main suite used six alternating rounds at scale 2. Header, encoding and
+compression size sweeps used seven rounds at scale 3. Each row compares the two medians.
+Header counts in the size sweep exclude the required Host field. Buffered codec timings
+include checking the produced bytes.
+
+| Workload | Baseline ops/s | Final ops/s | Throughput | User CPU/op |
+|---|---:|---:|---:|---:|
+| Resolve an origin-form reference | 4,375,090 | 14,100,970 | +222.3% | -68.9% |
+| Resolve a relative path with a dot segment | 3,677,512 | 9,591,634 | +160.8% | -61.7% |
+| Parse an absolute HTTPS URL | 16,802,965 | 20,230,728 | +20.4% | -16.8% |
+| Percent-encode 256 B of binary input | 2,129,782 | 2,720,393 | +27.7% | -21.7% |
+| Parse a complete nine-field request | 1,293,598 | 1,354,794 | +4.7% | -4.5% |
+| Parse a Host header plus 32 fields of 16 B | 888,399 | 1,081,098 | +21.7% | -17.9% |
+| Parse a Host header plus 128 fields of 16 B | 255,366 | 306,963 | +20.2% | -16.8% |
+| Parse a Host header plus one 60,000 B field | 57,708 | 57,572 | -0.2% | +0.4% |
+| Buffered gzip encode, 1 KiB | 170,127 | 174,886 | +2.8% | -3.1% |
+| Buffered gzip decode, 32 B | 2,668,545 | 4,416,004 | +65.5% | -39.6% |
+| Buffered Brotli decode, 32 B | 2,550,313 | 4,368,491 | +71.3% | -41.7% |
+| Buffered Zstd encode, empty input | 6,172,840 | 7,336,675 | +18.9% | -16.0% |
+
+The client keeps its parsed base authority across requests and resolves the path and
+query directly. Redirects reuse the parsed source URL, read the first Location field in
+place, and compare the scheme, host and port before forwarding credentials. A per-client
+connection pool uses a short key for its configured origin and the full origin for other
+destinations. Proxy settings are fixed for the life of each pool.
+
+On AArch64, the HTTP parser screens 16 candidate positions for the four-byte header
+terminator. It checks both outer bytes on a candidate block and uses the existing string
+search for the exact offset and the tail. The vector scan covers at most 4 KiB before
+handing larger buffers to the string search. URL validation checks control characters in
+blocks and stops on the first invalid block. Fully escaped input can emit sixteen
+percent triplets together after the locale-aware size pass. zlib and Brotli write into a
+32 KiB buffer and report how many bytes they initialized, so the buffered wrappers omit
+the preliminary zero fill. Zstd encodes inputs up to 64 B into a bounded stack buffer
+and constructs the returned string from the initialized prefix.
+
+| TCP workload | Paired throughput change | Baseline-to-baseline spread |
+|---|---:|---:|
+| Persistent GET, one connection | -0.15% | 2.29% |
+| 8 connections | +0.71% | 1.58% |
+| 64 connections | +0.09% | 1.79% |
+| GET with 16 mixed query fields | +1.08% | 0.78% |
+| GET with one same-origin redirect | +3.42% | 4.01% |
+| GET with one cross-origin redirect | +1.01% | 3.82% |
+
+The TCP comparisons used 12 batches with two baseline runs per candidate and rotated the
+execution order. Baseline spread is the median absolute difference between those two
+baseline runs. A separate allocation probe counted C++ allocation calls across both
+endpoints after warm-up. Direct GETs went from 39.0 to 35.0 calls per request,
+same-origin redirects from 76.1 to 67.1, and cross-origin redirects from 76.1 to 67.1.
+The probe checked that only same-origin redirects forwarded the test cookie.
+
+Across 36 batches, P99 round-trip changes were -1.18% for HTTP, -1.41% for TLS and
+-0.83% for TLS with gzip. The corresponding baseline spreads were 3.48%, 6.68% and
+4.92%. Live heap per idle connection at 64 connections was 6.46 / 6.42 KiB, and at 256
+connections it was 6.19 / 6.16 KiB (baseline / final). For sixteen simultaneous 4 MiB
+uploads, a separate 24-batch check measured 0.56% live heap and -0.59% RSS against
+baseline spreads of 2.81% and 1.16%.
+
+Direct emplacement of parsed header fields gave less than 1% on the nine-field request
+and lost 2.1% on small buffered multipart parts. Additional 64-byte skipping and falling
+back to libc after a delimiter-free block both gave up some of the many-field gain. A
+scalar rewrite of the URL authority scan varied across host and path lengths.
+Case-insensitive codec-name dispatch produced small changes in both directions. These
+trials used separate candidate archives.
+
+Release, LTO and ASan+UBSan each passed 274 tests. The build without TLS and compression
+passed its 257 applicable tests. The installed CMake package consumer ran successfully.
+Seeded differential runs checked 100,000 URL input pairs, cached and text-base
+resolution, and 50,000 buffered HTTP heads, including malformed input and pipelined
+bytes. A codec sweep checked the output bytes and limits on both sides of the 32 KiB
+output boundary. URL results matched in native arm64 and translated x86-64 executables,
+and the forced scalar build matched the baseline for both URL and header data. Both
+percent-encoding modes were checked against the baseline across 288 installed locales.
+
+The main suite included 72 measurements and the size sweeps included 104. A second
+comparison with two baseline runs per batch measured +15.1% (baseline spread 2.3%) for
+empty Zstd encoding in Release and +19.4% (baseline spread 3.8%) with LTO. The 60,000 B
+single header measured -0.2% (baseline spread 1.1%) in Release and -0.1% (baseline
+spread 0.6%) with LTO. Before limiting the vector scan to 4 KiB, the twelve-round
+three-way comparison measured a 1.5% loss on that long field in both builds.
+
+A second 36-batch P99 run measured -0.9%, -0.8%, -0.1% for HTTP, TLS and TLS with gzip.
+The corresponding baseline spreads were 1.9%, 2.1%, 1.1%. All network measurements used
+loopback on the same Mac. The x86-64 URL checks ran under Rosetta.
+
+The parsed-base result occupies 184 bytes inside the client on this ABI, up from 120
+bytes for the stored URL result. A separate probe counted live C++ heap bytes with
+sixteen unused clients. The 9 B base URL and invalid base both stayed at 2,688 bytes per
+client. The 43 B and 189 B base URLs fell from 2,752 to 2,688 and from 2,912 to 2,880
+bytes, respectively. A 96 B variant representation fell in the same allocator size class
+and saved no further live bytes in those cases.
+
+Six small-input measurements that initially ran 2.8% to 4.5% slower were repeated in
+24 batches with two baseline executions per batch. The four SSE cases ranged from
+-0.64% to +0.50%, empty WebSocket frames measured +0.62%, and 51 B streaming Base64
+encoding measured +1.17%. All six changes were within their respective baseline
+spreads. See `flagged-recheck.json` and `ws-flagged-recheck.json`.
+
+Raw comparisons, hashes and scripts are under `build-bench/perf-02babb5/`. The main and
+size-sweep measurements are in `main.json` and `matrix.json`. The TCP, latency and
+upload comparisons are in `network.json`, `final-rtt.json`, `quiet-rtt.json` and
+`final-mem-aa.json`. The independent codec and header controls are in
+`final-codec-release.json` and `final-codec-lto.json`.
 
 ## HTTP, WebSocket and encoding performance
 

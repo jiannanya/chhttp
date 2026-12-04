@@ -111,13 +111,15 @@ struct ParsedUrl {
   std::string target{"/"};
   bool secure{false};
 
+  [[nodiscard]] bool same_origin(const ParsedUrl &other) const noexcept {
+    return port == other.port && scheme == other.scheme && host == other.host;
+  }
   [[nodiscard]] std::string authority() const;
   [[nodiscard]] std::string origin() const;
 };
 
 Result<ParsedUrl> parse_url(std::string_view input, std::string_view base = {});
-Result<std::string> resolve_url(std::string_view base,
-                                std::string_view reference);
+Result<ParsedUrl> parse_url_from_base(std::string_view input, const ParsedUrl &base);
 bool iequals(std::string_view lhs, std::string_view rhs) noexcept;
 bool istarts_with(std::string_view value, std::string_view prefix) noexcept;
 std::string lower(std::string_view value);

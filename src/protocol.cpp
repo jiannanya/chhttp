@@ -307,6 +307,30 @@ ErrorInfo visit_framing_values(std::string_view input, std::string_view field,
   return {};
 }
 
+std::size_t find_head_end(std::string_view input, std::size_t start = 0) noexcept {
+  if (start > input.size()) return std::string_view::npos;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  // LF followed by CR identifies the middle of the terminator. Verify both
+  // outer bytes before handing the matching block to the scalar search.
+  const auto *bytes = reinterpret_cast<const std::uint8_t *>(input.data());
+  // The prefix usually contains many short fields. Beyond it, libc's search
+  // can skip long spans without a CR more efficiently.
+  const auto end = start + (std::min)(input.size() - start, std::size_t{4096});
+  while (end - start >= 19) {
+    const auto pair = vandq_u8(vceqq_u8(vld1q_u8(bytes + start + 1), vdupq_n_u8('\n')),
+                                vceqq_u8(vld1q_u8(bytes + start + 2), vdupq_n_u8('\r')));
+    if (vmaxvq_u8(pair)) {
+      const auto valid = vandq_u8(pair, vandq_u8(
+          vceqq_u8(vld1q_u8(bytes + start), vdupq_n_u8('\r')),
+          vceqq_u8(vld1q_u8(bytes + start + 3), vdupq_n_u8('\n'))));
+      if (vmaxvq_u8(valid)) break;
+    }
+    start += 16;
+  }
+#endif
+  return input.find("\r\n\r\n", start);
+}
+
 // Returns a borrowed view of the complete head, up to and including the CRLF of
 // its last field. The caller parses the view and then advances the buffer by
 // `view.size() + 2`; parsing copies every field out, so no allocation or copy of
@@ -327,7 +351,7 @@ Task<Result<std::string_view>> read_head_bytes(
       : std::nullopt;
   std::size_t search_from = 0;
   for (;;) {
-    const auto end = buffer.find("\r\n\r\n", search_from);
+    const auto end = find_head_end(buffer.view(), search_from);
     if (end != std::string_view::npos)
       co_return buffered_head_bytes(buffer, end, options);
     if (buffer.size() >= options.max_header_size)
@@ -1502,7 +1526,7 @@ Task<Result<RequestHeadResult>>
 read_request_head(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, const HttpReadOptions &options,
                   bool duplicate_headers) {
-  const auto buffered_end = buffer.find("\r\n\r\n");
+  const auto buffered_end = find_head_end(buffer.view());
   auto bytes = buffered_end != std::string_view::npos
                    ? buffered_head_bytes(buffer, buffered_end, options)
                    : co_await read_head_bytes(connection, buffer, options);
@@ -1625,7 +1649,7 @@ Task<ResponseResult> read_response(
     const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
     std::string_view request_method, const HttpReadOptions &options) {
   for (;;) {
-    const auto buffered_end = buffer.find("\r\n\r\n");
+    const auto buffered_end = find_head_end(buffer.view());
     auto bytes = buffered_end != std::string_view::npos
                      ? buffered_head_bytes(buffer, buffered_end, options)
                      : co_await read_head_bytes(connection, buffer, options);

@@ -37,6 +37,31 @@ struct TransportPair {
   }
 };
 
+TEST(http_head_terminator_preserves_pipelined_bytes_at_scan_boundaries) {
+  const std::string next = "GET /next HTTP/1.1\r\nHost: local\r\n\r\n";
+  for (const auto prefix : {0u, 4032u}) {
+    for (std::size_t padding = prefix; padding < prefix + 65; ++padding) {
+      const std::string value(padding, 'x');
+      const std::string wire = "GET / HTTP/1.1\r\nHost: local\r\nX-Pad: " + value + "\r\n\r\n" + next;
+      chhttp::detail::ReadBuffer buffer;
+      buffer.append_view(wire);
+      auto parsed = chhttp::detail::read_request_head({}, buffer, {}).get();
+      CHECK(parsed && parsed->request.headers.get("X-Pad") == value);
+      CHECK(buffer.view() == next);
+
+      // An LF/CR pair alone does not terminate the head. No connection is
+      // needed because the size limit is reached before another read.
+      const std::string incomplete = "GET / HTTP/1.1\r\nX-Pad: " + value + "\n\rxx";
+      chhttp::detail::ReadBuffer partial;
+      partial.append_view(incomplete);
+      chhttp::detail::HttpReadOptions options;
+      options.max_header_size = incomplete.size();
+      auto error = chhttp::detail::read_request_head({}, partial, options).get();
+      CHECK(!error && error.error().message == "HTTP headers exceed configured limit");
+    }
+  }
+}
+
 TEST(idle_request_head_preserves_socket_and_phase_timeout_errors) {
   for (bool phase_timeout : {false, true}) {
     TransportPair pair;

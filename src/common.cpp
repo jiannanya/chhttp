@@ -277,6 +277,24 @@ char *write_url_encoded(char *out, std::string_view value, bool space_as_plus) {
   }
   return out;
 }
+
+void write_percent_triplets(char *out, std::string_view value) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const auto hex = vld1q_u8(reinterpret_cast<const std::uint8_t *>("0123456789ABCDEF"));
+  while (value.size() >= 16) {
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const uint8x16x3_t triplets{{vdupq_n_u8('%'), vqtbl1q_u8(hex, vshrq_n_u8(bytes, 4)),
+                                 vqtbl1q_u8(hex, vandq_u8(bytes, vdupq_n_u8(15)))}};
+    vst3q_u8(reinterpret_cast<std::uint8_t *>(out), triplets);
+    value.remove_prefix(16);
+    out += 48;
+  }
+#endif
+  for (const unsigned char ch : value) {
+    std::memcpy(out, url_bytes[0][ch].bytes, 3);
+    out += 3;
+  }
+}
 } // namespace
 
 std::string url_encode(std::string_view value, bool space_as_plus) {
@@ -312,11 +330,7 @@ std::string url_encode(std::string_view value, bool space_as_plus) {
     output.resize(size);
     if ((size - value.size()) / 2 == value.size()) {
       // Every input byte expanded to a percent triplet in the size pass.
-      char *out = output.data();
-      for (const unsigned char ch : value) {
-        std::memcpy(out, url_bytes[0][ch].bytes, 3);
-        out += 3;
-      }
+      write_percent_triplets(output.data(), value);
     } else {
       write_url_encoded(output.data(), value, space_as_plus);
     }
@@ -1350,10 +1364,10 @@ std::string random_boundary() {
 
 namespace {
 bool has_url_scheme(std::string_view value) noexcept {
-  const auto colon = value.find(':');
-  if (colon == std::string_view::npos || colon == 0) return false;
   const auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
-  if (!alpha(value.front())) return false;
+  if (value.empty() || !alpha(value.front())) return false;
+  const auto colon = value.find(':');
+  if (colon == std::string_view::npos) return false;
   for (char ch : value.substr(1, colon - 1))
     if (!alpha(ch) && !(ch >= '0' && ch <= '9') && ch != '+' && ch != '-' && ch != '.')
       return false;
@@ -1386,22 +1400,69 @@ std::string remove_dot_segments(std::string_view path) {
   }
   return output;
 }
+
+std::string resolve_target(std::string_view base_target, std::string_view reference) {
+  if (reference.empty()) return std::string(base_target);
+  if (reference.front() == '?') {
+    std::string target(base_target.substr(0, base_target.find('?')));
+    target.append(reference);
+    return target;
+  }
+
+  const auto query = reference.find('?');
+  const auto path = reference.substr(0, query);
+  if (path.front() == '/' && path.find("/.") == std::string_view::npos)
+    return std::string(reference);
+
+  std::string target;
+  if (path.front() != '/') {
+    const auto base_path = base_target.substr(0, base_target.find('?'));
+    target.assign(base_path.substr(0, base_path.rfind('/') + 1));
+  }
+  target.append(path);
+  if (target.find("/.") != std::string::npos) target = remove_dot_segments(target);
+  if (query != std::string_view::npos) target.append(reference.substr(query));
+  return target;
+}
+
+bool invalid_url_bytes(std::string_view value) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  while (value.size() >= 16) {
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const auto bad = vorrq_u8(vcleq_u8(bytes, vdupq_n_u8(0x20)),
+                              vceqq_u8(bytes, vdupq_n_u8(0x7f)));
+    if (vmaxvq_u8(bad)) return true;
+    value.remove_prefix(16);
+  }
+#endif
+  return std::ranges::any_of(value, [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; });
+}
+
+Result<ParsedUrl> relative_url(const ParsedUrl &base, std::string_view reference) {
+  reference = reference.substr(0, reference.find('#'));
+  if (reference.starts_with("//"))
+    return parse_url(base.scheme + ":" + std::string(reference));
+  auto target = resolve_target(base.target, reference);
+  if (invalid_url_bytes(target))
+    return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
+  // A bracket inside a bracketed host can change meaning when serialized.
+  // Reparse its wire form to preserve the canonical authority checks.
+  if (base.host.starts_with('[')) return parse_url(base.origin() + target);
+  return ParsedUrl{base.scheme, base.host, base.port, std::move(target), base.secure};
+}
+
 } // namespace
 
 Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
-  std::string resolved_url;
-  std::string_view complete = input;
   if (!has_url_scheme(input)) {
     if (base.empty()) return ErrorInfo{Error::invalid_url, "URL has no scheme"};
-    auto resolved = resolve_url(base, input);
-    if (!resolved) return resolved.error();
-    resolved_url = std::move(*resolved);
-    complete = resolved_url;
+    auto parsed = parse_url(base);
+    if (!parsed) return parsed.error();
+    return relative_url(*parsed, input);
   }
-  for (unsigned char ch : complete) {
-    if (ch <= 0x20 || ch == 0x7f)
-      return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
-  }
+  const auto complete = input;
+  if (invalid_url_bytes(complete))
+    return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
   const auto scheme_end = complete.find("://");
   if (scheme_end == std::string::npos || scheme_end == 0)
     return ErrorInfo{Error::invalid_url, "Malformed URL scheme"};
@@ -1469,6 +1530,12 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
   return result;
 }
 
+Result<ParsedUrl> parse_url_from_base(std::string_view input, const ParsedUrl &base) {
+  if (has_url_scheme(input)) return parse_url(input);
+  if (base.host.starts_with('[')) return parse_url(input, base.origin() + base.target);
+  return relative_url(base, input);
+}
+
 std::string ParsedUrl::authority() const {
   const bool bracketed = host.find(':') != std::string::npos;
   const bool default_port = (secure && port == 443) || (!secure && port == 80);
@@ -1500,40 +1567,6 @@ std::string ParsedUrl::origin() const {
     value += std::to_string(port);
   }
   return value;
-}
-
-Result<std::string> resolve_url(std::string_view base,
-                                std::string_view reference) {
-  reference = reference.substr(0, reference.find('#'));
-  if (has_url_scheme(reference))
-    return std::string(reference);
-  auto parsed_base = parse_url(base);
-  if (!parsed_base) return parsed_base.error();
-  if (reference.starts_with("//"))
-    return parsed_base->scheme + ":" + std::string(reference);
-  auto resolved = parsed_base->origin();
-  const std::string_view base_target = parsed_base->target;
-  if (reference.empty()) {
-    resolved.append(base_target);
-  } else if (reference.front() == '?') {
-    resolved.append(base_target.substr(0, base_target.find('?')));
-    resolved.append(reference);
-  } else {
-    const auto query = reference.find('?');
-    auto path = reference.substr(0, query);
-    std::string merged;
-    if (path.front() != '/') {
-      const auto base_path = base_target.substr(0, base_target.find('?'));
-      merged.assign(base_path.substr(0, base_path.rfind('/') + 1));
-      merged.append(path);
-      path = merged;
-    }
-    // A dot segment can only follow '/' in this origin-form path.
-    if (path.find("/.") == std::string_view::npos) resolved.append(path);
-    else resolved.append(remove_dot_segments(path));
-    if (query != std::string_view::npos) resolved.append(reference.substr(query));
-  }
-  return resolved;
 }
 
 namespace {
@@ -1878,7 +1911,8 @@ static Result<std::string> zlib_transform(std::string_view input, bool encode,
   stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(input.data()));
   stream.avail_in = static_cast<uInt>(std::min<std::size_t>(input.size(), UINT_MAX));
   std::string output;
-  std::array<char, 32 * 1024> buffer{};
+  // zlib reports the initialized prefix through avail_out.
+  std::array<char, 32 * 1024> buffer;
   int result = Z_OK;
   do {
     stream.next_out = reinterpret_cast<Bytef *>(buffer.data());
@@ -1922,6 +1956,13 @@ Result<std::string> compress(std::string_view input, std::string_view encoding) 
     return output;
   }
   if (normalized == "zstd") {
+    // Short frames can fit directly in the returned string's inline storage.
+    if (input.size() <= 64) {
+      std::array<char, ZSTD_COMPRESSBOUND(64)> buffer;
+      const auto size = ZSTD_compress(buffer.data(), buffer.size(), input.data(), input.size(), 3);
+      if (ZSTD_isError(size)) return ErrorInfo{Error::compression, ZSTD_getErrorName(size)};
+      return std::string(buffer.data(), size);
+    }
     std::string output(ZSTD_compressBound(input.size()), '\0');
     const auto size = ZSTD_compress(output.data(), output.size(), input.data(), input.size(), 3);
     if (ZSTD_isError(size)) return ErrorInfo{Error::compression, ZSTD_getErrorName(size)};
@@ -1948,7 +1989,7 @@ Result<std::string> decompress(std::string_view input, std::string_view encoding
     const uint8_t *next_in = reinterpret_cast<const uint8_t *>(input.data());
     size_t available_in = input.size();
     std::string output;
-    std::array<uint8_t, 32 * 1024> buffer{};
+    std::array<uint8_t, 32 * 1024> buffer;
     while (true) {
       uint8_t *next_out = buffer.data();
       size_t available_out = buffer.size();

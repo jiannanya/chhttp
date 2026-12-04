@@ -439,11 +439,8 @@ public:
   }
 
   Impl(std::string url, ClientOptions client_options)
-      : runtime(std::make_shared<detail::Runtime>()), options(std::move(client_options)) {
-    auto base = detail::parse_url(url);
-    if (base) base_url = base->origin() + base->target;
-    else base_url = base.error();
-  }
+      : runtime(std::make_shared<detail::Runtime>()), options(std::move(client_options)),
+        base_url(detail::parse_url(url)) {}
 
   ~Impl() {
     std::vector<std::shared_ptr<detail::Connection>> connections;
@@ -463,12 +460,20 @@ public:
     detail::stop_runtime(std::move(runtime));
   }
 
+  std::string pool_key(const detail::ParsedUrl &url) const {
+    // Every pool belongs to one client with fixed proxy options. Use a short,
+    // nonempty key for its configured origin; absolute origins contain "://".
+    if (url.same_origin(*base_url))
+      return "/";
+    return url.origin();
+  }
+
   Task<Result<Lease>> acquire(
       const detail::ParsedUrl &url,
       const std::shared_ptr<RequestControl> &control,
       const RequestOptions &request_options) {
     co_await detail::resume_on(runtime);
-    const std::string key = url.origin() + "|" + options.proxy.url;
+    const std::string key = pool_key(url);
     const auto cancelled = [&] {
       if (request_options.cancellation && *request_options.cancellation)
         control->cancel();
@@ -854,19 +859,16 @@ public:
         }
       }
 
-      if (options.follow_redirects && redirect_status(response->status) &&
-          response->headers.contains("Location")) {
+      const auto *location = options.follow_redirects && redirect_status(response->status)
+          ? detail::find_header(response->headers, "Location") : nullptr;
+      if (location) {
         if (redirects >= options.max_redirects)
           co_return ErrorInfo{Error::redirect_limit,
                               "HTTP redirect limit exceeded"};
-        auto resolved = detail::resolve_url(url.origin() + url.target,
-                                            response->headers.get("Location"));
-        if (!resolved)
-          co_return resolved.error();
-        auto next_url = detail::parse_url(*resolved);
-        if (!next_url)
-          co_return next_url.error();
-        const bool same_origin = next_url->origin() == url.origin();
+        const auto reference = std::string_view(*location).substr(0, location->find('#'));
+        auto next_url = detail::parse_url_from_base(reference, url);
+        if (!next_url) co_return next_url.error();
+        const bool same_origin = next_url->same_origin(url);
         if (!same_origin) {
           request.headers.erase("Authorization");
           request.headers.erase("Cookie");
@@ -940,7 +942,7 @@ public:
         request_options.stop_token, [control] { control->cancel(); });
     if (request_options.cancellation && *request_options.cancellation)
       control->cancel();
-    auto url = detail::parse_url(request.target, *base_url);
+    auto url = detail::parse_url_from_base(request.target, *base_url);
     if (!url) co_return url.error();
     request.target = url->target;
     if (control->cancelled())
@@ -952,7 +954,7 @@ public:
     // saturated origin waits in this smaller frame, using the existing pool
     // wakeups; acquire() still owns slot reservation and rechecks availability.
     if (options.max_connections_per_origin != 0) {
-      const std::string key = url->origin() + "|" + options.proxy.url;
+      const std::string key = pool_key(*url);
       for (;;) {
         bool full = false;
         {
@@ -1031,7 +1033,7 @@ public:
 
   std::shared_ptr<detail::Runtime> runtime;
   ClientOptions options;
-  Result<std::string> base_url;
+  Result<detail::ParsedUrl> base_url;
   std::mutex mutex;
   std::unordered_map<std::string, std::vector<Lease>> pool;
   std::unordered_map<std::string, std::size_t> connection_counts;

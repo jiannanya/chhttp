@@ -235,6 +235,54 @@ void benchmark_parse(std::size_t iterations) {
                 static_cast<double>(parsed_fields) / parse_seconds / 1e6);
 }
 
+void benchmark_header_shapes(std::size_t iterations) {
+  for (const auto &[count, width] : {std::pair{0, 0}, {4, 16}, {32, 16}, {128, 16},
+                                     {4, 512}, {1, 8192}, {1, 60000}}) {
+    std::string head = "GET / HTTP/1.1\r\nHost: example.com\r\n";
+    for (int field = 0; field < count; ++field)
+      head += "X-Field-" + std::to_string(field) + ": " + std::string(width, 'x') + "\r\n";
+    head += "\r\n";
+    const auto repeats = iterations / (1 + head.size() / 360);
+    Measurement measurement;
+    for (std::size_t i = 0; i < repeats; ++i) {
+      chhttp::detail::ReadBuffer buffer;
+      buffer.append_view(head);
+      auto parsed = chhttp::detail::read_request_head({}, buffer, {}, false).get();
+      require(parsed && parsed->body.headers.size() == static_cast<std::size_t>(count + 1) &&
+              buffer.empty());
+    }
+    measurement.report("HTTP fields " + std::to_string(count) + " x " + std::to_string(width),
+                       static_cast<double>(repeats));
+  }
+}
+
+#ifdef CHHTTP_HAS_COMPRESSION
+void benchmark_compression(std::size_t scale) {
+  constexpr std::string_view pattern = "data: file=123; x.abcdef\r\n";
+  for (const std::string_view coding : {"gzip", "deflate", "br", "zstd"}) {
+    for (const std::size_t size : {0u, 32u, 1024u, 65536u}) {
+      std::string input(size, 'x');
+      for (std::size_t i = 0; i < size; ++i) input[i] = pattern[(i + i / 271) % pattern.size()];
+      const auto encoded = chhttp::detail::compress(input, coding);
+      require(static_cast<bool>(encoded));
+      const auto label = std::string(coding) + " " + std::to_string(size) + " B";
+      for (bool encode : {false, true}) {
+        const auto iterations = (encode ? (coding == "br" ? 160 : 3500) : 6000) * scale /
+                                (1 + size / 2048);
+        Measurement measurement;
+        for (std::size_t i = 0; i < iterations; ++i) {
+          const auto output = encode ? chhttp::detail::compress(input, coding)
+                                     : chhttp::detail::decompress(*encoded, coding, size);
+          require(output && *output == (encode ? *encoded : input));
+        }
+        measurement.report((encode ? "encode " : "decode ") + label,
+                           static_cast<double>(iterations));
+      }
+    }
+  }
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Encoding and streaming protocol paths, checked against their expected output.
 // ---------------------------------------------------------------------------
@@ -1175,6 +1223,10 @@ int main(int argc, char **argv) {
                 "  form-read    buffered and streaming multipart parsing\n"
                 "  multipart     small/large multipart construction\n"
                 "  query-fields  plain, mixed and escaped parameter lists\n"
+                "  head-fields  request heads of varying field counts and widths\n"
+#ifdef CHHTTP_HAS_COMPRESSION
+                "  compression  buffered compression and decompression by format and size\n"
+#endif
                 "  url-resolve  origin-form, relative and absolute targets\n"
                 "  url-encode   URL encoding and query construction\n"
                 "  body-writers  SSE and JSON writes to a checking sink\n"
@@ -1204,6 +1256,10 @@ int main(int argc, char **argv) {
   };
   std::printf("chhttp benchmarks (scale %zu), peak resident %.1f MiB\n\n", scale,
               static_cast<double>(peak_resident_bytes()) / 1048576.0);
+  if (selected("head-fields")) benchmark_header_shapes(40000 * scale);
+#ifdef CHHTTP_HAS_COMPRESSION
+  if (selected("compression")) benchmark_compression(scale);
+#endif
   if (selected("event-wire")) benchmark_event_transfer(600 * scale);
   if (selected("query-wire")) benchmark_query_transfer(3000 * scale);
   if (selected("event-batch")) benchmark_event_batch(1000 * scale);
