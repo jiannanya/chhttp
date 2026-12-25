@@ -83,13 +83,6 @@ public:
     }
     if (value.empty()) return dispatch();
     if (value.front() == ':') return {};
-    const auto colon = value.starts_with("data:") ? 4 : value.find(':');
-    const auto field = value.substr(0, colon);
-    auto field_value = colon == std::string_view::npos
-                           ? std::string_view{}
-                           : value.substr(colon + 1);
-    if (!field_value.empty() && field_value.front() == ' ')
-      field_value.remove_prefix(1);
     const auto exceeds_event_limit = [&](std::size_t data_size,
                                          std::size_t type_size,
                                          std::size_t id_size) {
@@ -100,7 +93,10 @@ public:
       }
       return false;
     };
-    if (field == "data") {
+    if (value.starts_with("data:") || value == "data") {
+      auto field_value = value.size() == 4 ? std::string_view{} : value.substr(5);
+      if (!field_value.empty() && field_value.front() == ' ')
+        field_value.remove_prefix(1);
       if (field_value.size() >= options.max_event_size ||
           data.size() > options.max_event_size - field_value.size() - 1 ||
           exceeds_event_limit(data.size() + field_value.size() + 1,
@@ -108,7 +104,16 @@ public:
         return {Error::body_too_large, "SSE event exceeds configured limit"};
       data.append(field_value);
       data.push_back('\n');
-    } else if (field == "event") {
+      return {};
+    }
+    const auto colon = value.find(':');
+    const auto field = value.substr(0, colon);
+    auto field_value = colon == std::string_view::npos
+                           ? std::string_view{}
+                           : value.substr(colon + 1);
+    if (!field_value.empty() && field_value.front() == ' ')
+      field_value.remove_prefix(1);
+    if (field == "event") {
       if (exceeds_event_limit(data.size(), field_value.size(), last_id.size()))
         return {Error::body_too_large, "SSE event exceeds configured limit"};
       event_type = field_value;

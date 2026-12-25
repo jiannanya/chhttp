@@ -166,13 +166,25 @@ public:
     thread_ = std::thread([this, response = std::move(response), bytewise] {
       raw_socket_t client = ::accept(listener_, nullptr, nullptr);
       if (client == invalid_raw_socket) return;
+      // A client may close as soon as it sees a bodyless status or bad framing.
+      // Let the fixture observe the socket error when it sends the extra bytes.
+#ifdef SO_NOSIGPIPE
+      const int enabled = 1;
+      setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE,
+                 reinterpret_cast<const char *>(&enabled), sizeof(enabled));
+#endif
+#ifdef MSG_NOSIGNAL
+      constexpr int send_flags = MSG_NOSIGNAL;
+#else
+      constexpr int send_flags = 0;
+#endif
       std::array<char, 2048> request{};
       ::recv(client, request.data(), static_cast<int>(request.size()), 0);
       std::size_t offset = 0;
       while (offset < response.size()) {
         const auto count = bytewise ? std::size_t{1} : response.size() - offset;
         const int sent = ::send(client, response.data() + offset,
-                                static_cast<int>(count), 0);
+                                static_cast<int>(count), send_flags);
         if (sent <= 0) break;
         offset += static_cast<std::size_t>(sent);
       }
@@ -5387,11 +5399,14 @@ TEST(large_websocket_frames_preserve_masking_and_connection_reuse) {
   CHECK(connected);
   std::string binary(1024 * 1024, '\0');
   for (std::size_t i = 0; i < binary.size(); ++i) binary[i] = static_cast<char>(i % 256);
-  CHECK((*connected)->send_binary(std::as_bytes(std::span(binary))).get());
-  auto echoed = (*connected)->read().get();
-  CHECK(echoed && echoed->data == binary);
+  for (auto size : {0u, 16u, 23u, 32u, 125u, 126u, 4096u, 65535u, 65536u, 65537u, 1024u * 1024}) {
+    auto payload = std::span(binary).first(size);
+    CHECK((*connected)->send_binary(std::as_bytes(payload)).get());
+    auto echoed = (*connected)->read().get();
+    CHECK(echoed && echoed->data == std::string_view(payload.data(), payload.size()));
+  }
   CHECK((*connected)->send_text("after-large-frame").get());
-  echoed = (*connected)->read().get();
+  auto echoed = (*connected)->read().get();
   CHECK(echoed && echoed->data == "after-large-frame");
   (*connected)->close().get();
 }
@@ -5504,21 +5519,28 @@ TEST(multipart_large_input_preserves_order_limits_and_ignores_epilogue) {
   auto [type, wire] = chhttp::make_multipart(
       {{.name = "one", .content = payload}, {.name = "two", .content = "tail"}}, "large");
   wire.append(4 * 1024 * 1024, 'e');
-  chhttp::MultipartParser parser(type);
-  auto events = parser.feed(wire);
-  CHECK(events && parser.finish() && parser.complete());
-  std::array<std::string, 2> decoded;
-  std::size_t active = 0;
-  for (const auto &event : *events) {
-    CHECK(event.part_index == active);
-    if (event.type == chhttp::MultipartEventType::part_data) {
-      CHECK(event.data.size() <= 64 * 1024);
-      decoded[active] += event.data;
+  const auto boundary = wire.find("\r\n--large\r\n", payload.size());
+  CHECK(boundary != std::string::npos);
+  for (const auto split : {wire.size(), boundary + 1}) {
+    chhttp::MultipartParser parser(type);
+    std::array<std::string, 2> decoded;
+    std::size_t active = 0;
+    for (auto input : {std::string_view(wire).substr(0, split), std::string_view(wire).substr(split)}) {
+      auto events = parser.feed(input);
+      CHECK(events);
+      for (const auto &event : *events) {
+        CHECK(active < decoded.size() && event.part_index == active);
+        if (event.type == chhttp::MultipartEventType::part_data) {
+          CHECK(event.data.size() <= 64 * 1024);
+          decoded[active] += event.data;
+        }
+        if (event.type == chhttp::MultipartEventType::part_end) ++active;
+      }
     }
-    if (event.type == chhttp::MultipartEventType::part_end) ++active;
+    CHECK(parser.finish() && parser.complete());
+    CHECK(active == 2 && decoded[0] == payload && decoded[1] == "tail");
+    CHECK(parser.feed("ignored")->empty());
   }
-  CHECK(active == 2 && decoded[0] == payload && decoded[1] == "tail");
-  CHECK(parser.feed("ignored")->empty());
   chhttp::MultipartParser limited(type, {.max_total_size = payload.size() + 3});
   auto error = limited.feed(wire);
   CHECK(!error && error.error().code == chhttp::Error::body_too_large);

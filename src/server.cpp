@@ -13,6 +13,26 @@
 #include <shared_mutex>
 
 namespace chhttp {
+namespace detail {
+
+struct CompletedWrite {
+  static Task<bool> success() {
+    // One immutable, already published result per loop thread. Only lend
+    // it to a single consumer at a time. A caller can move its task to
+    // another thread or keep it past loop shutdown.
+    static thread_local const auto ready = complete();
+    auto &refs = ready.frame_.promise().state.references;
+    unsigned idle = 1;
+    if (!refs.compare_exchange_strong(idle, 2, std::memory_order_acq_rel))
+      return complete();
+    return Task<bool>{ready.frame_};
+  }
+
+private:
+  static Task<bool> complete() { co_return true; }
+};
+
+} // namespace detail
 namespace {
 
 // A compiled route pattern is matched by a small hand-written matcher whenever
@@ -277,52 +297,32 @@ public:
       if (thread.joinable()) thread.join();
   }
 
-  // The handler callable is stored inside the shared completion state so the
-  // queued closures stay within std::function's small-buffer limit. Dispatching a
-  // handler therefore costs one allocation (the state) instead of two. The
-  // awaiter is returned directly rather than wrapped in a Task, so a dispatch
-  // does not also allocate a coroutine frame and a TaskState.
+  // The dispatch Task itself keeps the awaiter alive through both queues.
+  // The worker publishes completion only after it has finished with the awaiter.
   template <class Function> class DispatchAwaiter {
   public:
-    struct State {
-      WorkerPool *pool{nullptr};
-      std::coroutine_handle<> continuation{};
-      std::exception_ptr exception;
-      Function function;
-      State(WorkerPool *pool, Function value)
-          : pool(pool), function(std::move(value)) {}
-    };
-
     DispatchAwaiter(WorkerPool *pool, Function function)
-        : state_(std::make_shared<State>(pool, std::move(function))) {}
-    DispatchAwaiter(DispatchAwaiter &&) noexcept = default;
-    DispatchAwaiter &operator=(DispatchAwaiter &&) noexcept = default;
-    DispatchAwaiter(const DispatchAwaiter &) = delete;
-    DispatchAwaiter &operator=(const DispatchAwaiter &) = delete;
+        : pool_(pool), function_(std::move(function)) {}
 
     bool await_ready() const noexcept { return false; }
-    void await_suspend(std::coroutine_handle<> continuation) {
-      state_->continuation = continuation;
-      auto state_copy = state_;
-      // Capturing only the state keeps the queued closure inside std::function's
-      // small-buffer limit, so dispatching does not pay a second allocation. The
-      // pool pointer travels inside the state instead of the closure.
-      state_copy->pool->enqueue([state_copy] {
+    void await_suspend(std::coroutine_handle<> handle) {
+      pool_->enqueue([this, handle] {
         try {
-          state_copy->function();
+          function_();
         } catch (...) {
-          state_copy->exception = std::current_exception();
+          exception_ = std::current_exception();
         }
-        state_copy->pool->runtime_->post(
-            [state_copy] { state_copy->continuation.resume(); });
+        pool_->runtime_->post([handle] { handle.resume(); });
       });
     }
     void await_resume() {
-      if (state_->exception) std::rethrow_exception(state_->exception);
+      if (exception_) std::rethrow_exception(exception_);
     }
 
   private:
-    std::shared_ptr<State> state_;
+    WorkerPool *pool_;
+    Function function_;
+    std::exception_ptr exception_;
   };
 
   template <class Function> DispatchAwaiter<Function> execute(Function function) {
@@ -374,30 +374,101 @@ private:
   bool stopping_{false};
 };
 
-class ChunkSink final : public StreamWriter::Sink {
+class ChunkSink final : public detail::SmallStreamSink,
+                        public std::enable_shared_from_this<ChunkSink> {
 public:
   ChunkSink(std::shared_ptr<detail::Connection> connection,
             std::chrono::milliseconds timeout, bool chunked)
       : connection_(std::move(connection)), timeout_(timeout),
-        chunked_(chunked) {}
+        chunked_(chunked) {
+#ifdef __cpp_rtti
+    response_type.store(&typeid(ChunkSink), std::memory_order_relaxed);
+#endif
+  }
 
   Task<bool> write(std::string data) override {
-    if (!open_) co_return false;
-    if (data.empty()) co_return true;
-    auto error = co_await (chunked_
-        ? detail::write_stream_chunk(connection_, data, timeout_)
-        : connection_->write(std::move(data), timeout_));
-    if (error) open_ = false;
-    co_return !error;
+    if (!open_) return completed(false);
+    if (data.empty()) return completed(true);
+    if (data.size() > 64 * 1024 || !connection_->on_loop_thread() || connection_->secure())
+      return write_async(std::move(data));
+
+    if (chunked_ && data.size() >= detail::WriteAwaiter::chunk_threshold)
+      return queue_write(std::move(data), 0, true);
+    if (chunked_) detail::frame_stream_chunk(data);
+    // Most small writes finish on the stack. Only the unsent suffix
+    // needs a coroutine that owns the data and the libuv request.
+    detail::WriteAwaiter write{connection_.get(), data, timeout_};
+    if (!write.await_ready()) return queue_write(std::move(data), write.offset, false);
+    if (!write.result) return detail::CompletedWrite::success();
+    open_ = false;
+    return completed(false);
   }
-  Task<bool> flush() override { co_return open(); }
+  Task<bool> write_small(std::string_view data) override {
+    if (!open_) return completed(false);
+    if (!connection_->on_loop_thread() || connection_->secure())
+      return write_async(std::string(data));
+
+    // Build a single contiguous buffer for the synchronous TCP probe.
+    // If it short-writes, copy only the unsent suffix before returning.
+    std::array<char, limit + 9> frame;
+    if (chunked_) {
+      auto *end = std::to_chars(frame.data(), frame.data() + 5, data.size(), 16).ptr;
+      *end++ = '\r';
+      *end++ = '\n';
+      std::memcpy(end, data.data(), data.size());
+      end += data.size();
+      *end++ = '\r';
+      *end++ = '\n';
+      data = {frame.data(), static_cast<std::size_t>(end - frame.data())};
+    }
+    detail::WriteAwaiter write{connection_.get(), data, timeout_};
+    if (!write.await_ready())
+      return queue_write(std::string(data.substr(write.offset)), 0, false);
+    if (!write.result) return detail::CompletedWrite::success();
+    open_ = false;
+    return completed(false);
+  }
+
+  Task<bool> flush() override { return completed(open()); }
   bool open() const noexcept override {
     return open_ && connection_ && connection_->open();
   }
   void close() noexcept { open_ = false; }
 
 private:
+  static Task<bool> completed(bool success) { co_return success; }
+
+  Task<bool> queue_write(std::string data, std::size_t offset, bool gather) {
+    // A producer may return before a queued write completes. Rebuild
+    // the view after moving the string, including inline payloads.
+    auto keep_alive = shared_from_this();
+    detail::WriteAwaiter write{connection_.get(), data, timeout_};
+    if (gather) write.queue_chunk();
+    else write.offset = offset;
+    write.request.swap(queued_write_);
+    const bool success = !(co_await write);
+    write.request.swap(queued_write_);
+    if (!success) open_ = false;
+    co_return success;
+  }
+
+  Task<bool> write_async(std::string data) {
+    auto keep_alive = shared_from_this();
+    bool success;
+    if (data.size() <= 64 * 1024) {
+      if (chunked_) detail::frame_stream_chunk(data);
+      success = !(co_await connection_->start_write(data, timeout_));
+    } else {
+      success = !(co_await (chunked_
+          ? detail::write_stream_chunk(connection_, data, timeout_)
+          : connection_->write(std::move(data), timeout_)));
+    }
+    if (!success) open_ = false;
+    co_return success;
+  }
+
   std::shared_ptr<detail::Connection> connection_;
+  std::unique_ptr<uv_write_t> queued_write_;
   std::chrono::milliseconds timeout_;
   bool chunked_{true};
   std::atomic_bool open_{true};
@@ -408,10 +479,9 @@ private:
 class ServerRequestBodySource final : public RequestBodyStream::Source {
 public:
   ServerRequestBodySource(std::shared_ptr<detail::Connection> connection,
-                          std::shared_ptr<detail::ReadBuffer> buffer,
                           detail::RequestBodyState state,
                           detail::HttpReadOptions options, Request *request)
-      : connection_(std::move(connection)), buffer_(std::move(buffer)),
+      : connection_(std::move(connection)),
         state_(std::move(state)), options_(std::move(options)),
         request_(request) {
     if (!state_.chunked && state_.content_length.value_or(0) == 0) {
@@ -444,8 +514,8 @@ public:
       const bool accepted = co_await consumer(data);
       co_return accepted;
     };
-    auto body = co_await detail::read_request_body(connection_, *buffer_, state_,
-                                                   options_);
+    auto body = co_await detail::read_request_body(connection_, connection_->http_input,
+                                                   state_, options_);
     if (!body) {
       error_ = body.error();
       co_return error_;
@@ -475,7 +545,6 @@ public:
 
 private:
   std::shared_ptr<detail::Connection> connection_;
-  std::shared_ptr<detail::ReadBuffer> buffer_;
   detail::RequestBodyState state_;
   detail::HttpReadOptions options_;
   Request *request_{nullptr};
@@ -510,11 +579,6 @@ public:
     std::filesystem::path root;
     Headers headers;
   };
-  struct Session {
-    std::shared_ptr<detail::Connection> connection;
-    std::atomic_bool in_request{false};
-  };
-
   explicit Impl(ServerOptions server_options)
       : options(std::move(server_options)) {
     if (options.worker_threads == 0)
@@ -571,14 +635,16 @@ public:
             connection->close();
             return;
           }
-          auto session = std::make_shared<Session>();
-          session->connection = std::move(connection);
           {
             std::lock_guard lock(sessions_mutex);
-            sessions.push_back(session);
+            if (stopping) {
+              connection->close();
+              return;
+            }
+            detail::add_active(sessions, connection);
+            ++active_sessions;
           }
-          ++active_sessions;
-          detail::detach_task(serve(std::move(session)));
+          detail::detach_task(serve(std::move(connection)));
         },
         options.reuse_address);
     if (!created) {
@@ -608,8 +674,8 @@ public:
     if (listener) listener->close();
     {
       std::lock_guard lock(sessions_mutex);
-      for (const auto &session : sessions)
-        if (session && !session->in_request) session->connection->close();
+      for (const auto &connection : sessions)
+        if (!connection->in_request_) connection->close();
     }
     {
       std::unique_lock lock(state_mutex);
@@ -618,8 +684,7 @@ public:
     }
     if (active_sessions != 0) {
       std::lock_guard lock(sessions_mutex);
-      for (const auto &session : sessions)
-        if (session) session->connection->close();
+      for (const auto &connection : sessions) connection->close();
     }
     {
       std::unique_lock lock(state_mutex);
@@ -641,8 +706,38 @@ public:
     state_cv.notify_all();
   }
 
-  Task<void> serve(std::shared_ptr<Session> session) {
-    auto connection = session->connection;
+  // Only malformed requests need a synthetic request and response. Keep
+  // them outside the frame retained for the entire keep-alive session.
+  Task<void> reject_head(const std::shared_ptr<detail::Connection> &connection,
+                         Error code) {
+    Request invalid;
+    invalid.keep_alive = false;
+    Response response;
+    response.status = code == Error::body_too_large ? 413 : 400;
+    response.keep_alive = false;
+    response.set_content(status_reason(response.status));
+    co_await detail::write_response(connection, invalid, response, options.request_timeout);
+  }
+
+  std::shared_ptr<ServerRequestBodySource> make_body_source(
+      const std::shared_ptr<detail::Connection> &connection, Request &request,
+      detail::RequestBodyState &body, const StreamRoute &entry, std::size_t body_limit) {
+    detail::HttpReadOptions read_options{
+        .max_header_size = options.max_header_size,
+        .max_body_size = body_limit,
+        .read_timeout = options.request_timeout,
+        .first_body_byte_timeout = entry.options.first_body_byte_timeout,
+        .idle_timeout = entry.options.idle_timeout,
+        .auto_decompress = options.auto_decompress_request &&
+                           entry.options.auto_decompress};
+    if (entry.options.total_timeout)
+      read_options.deadline = std::chrono::steady_clock::now() +
+                              *entry.options.total_timeout;
+    return std::make_shared<ServerRequestBodySource>(
+        connection, std::move(body), std::move(read_options), &request);
+  }
+
+  Task<void> serve(std::shared_ptr<detail::Connection> connection) {
 #ifdef CHHTTP_HAS_TLS
     if (tls_context) {
       auto error = connection->enable_tls(tls_context, true);
@@ -650,42 +745,53 @@ public:
         error = co_await connection->handshake(options.request_timeout);
       if (error) {
         connection->close();
-        session_finished(session);
+        session_finished(*connection);
         co_return;
       }
     }
 #endif
-    auto buffer = std::make_shared<detail::ReadBuffer>();
+    auto &buffer = connection->http_input;
     std::size_t request_count = 0;
     while (connection->open() &&
            request_count < options.keep_alive_max_requests) {
-      session->in_request = false;
+      connection->in_request_ = false;
       if (stopping) break;
       const auto timeout = request_count == 0 ? options.request_timeout
                                               : options.keep_alive_timeout;
-      // The session takes ownership of the parsed fields below, so the head is
-      // read without duplicating them onto Request::headers.
-      auto parsed = co_await detail::read_request_head(
-          connection, *buffer,
-          {.max_header_size = options.max_header_size,
-           .max_body_size = options.max_body_size,
-           .read_timeout = timeout},
-          false);
+      if (request_count) connection->schedule_http_cleanup();
+      // Keep the scan cursor in this session while waiting for the next
+      // request. The server only needs a socket timeout for header reads.
+      std::size_t start = 0;
+      auto bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
+      while (bytes && bytes->empty()) {
+        if (connection->secure()) {
+          auto chunk = co_await connection->read(timeout, /*short_lived=*/true);
+          if (!chunk || chunk->eof) {
+            bytes = chunk ? ErrorInfo{Error::protocol, "Connection closed during HTTP headers"}
+                          : chunk.error();
+            break;
+          }
+          buffer.append_view(chunk->view());
+        } else {
+          auto read = co_await connection->read_into(buffer, timeout);
+          if (!read || !*read) {
+            bytes = read ? ErrorInfo{Error::protocol, "Connection closed during HTTP headers"}
+                         : read.error();
+            break;
+          }
+        }
+        bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
+      }
+      auto parsed = bytes ? detail::parse_request_head(buffer, *bytes, false)
+                          : Result<detail::RequestHeadResult>(bytes.error());
       if (!parsed) {
         if (parsed.error().code == Error::body_too_large ||
             parsed.error().code == Error::protocol) {
-          Request invalid;
-          invalid.keep_alive = false;
-          Response response;
-          response.status = parsed.error().code == Error::body_too_large ? 413 : 400;
-          response.keep_alive = false;
-          response.set_content(status_reason(response.status));
-          co_await detail::write_response(connection, invalid, response,
-                                           options.request_timeout);
+          co_await reject_head(connection, parsed.error().code);
         }
         break;
       }
-      session->in_request = true;
+      connection->in_request_ = true;
       // The parsed request is reused in place rather than moved into a second
       // object: it is only ever touched while `parsed` is alive, and a duplicate
       // would be reserved in this frame (which stays resident while the session
@@ -710,20 +816,7 @@ public:
                                            options.request_timeout);
           break;
         }
-        detail::HttpReadOptions read_options{
-            .max_header_size = options.max_header_size,
-            .max_body_size = body_limit,
-            .read_timeout = options.request_timeout,
-            .first_body_byte_timeout = entry.options.first_body_byte_timeout,
-            .idle_timeout = entry.options.idle_timeout,
-            .auto_decompress = options.auto_decompress_request &&
-                               entry.options.auto_decompress};
-        if (entry.options.total_timeout)
-          read_options.deadline = std::chrono::steady_clock::now() +
-                                  *entry.options.total_timeout;
-        auto source = std::make_shared<ServerRequestBodySource>(
-            connection, buffer, std::move(parsed->body),
-            std::move(read_options), &request);
+        auto source = make_body_source(connection, request, parsed->body, entry, body_limit);
         RequestBodyStream body(source);
         Response response;
         response.version = request.version;
@@ -754,7 +847,7 @@ public:
           }
         }
         ++request_count;
-        session->in_request = false;
+        connection->in_request_ = false;
         if (error || !reusable) break;
         continue;
       }
@@ -766,12 +859,15 @@ public:
                             parsed->body.content_length.value_or(0) != 0 ||
                             parsed->body.expect_continue;
       if (has_body) {
-        auto request_body = co_await detail::read_request_body(
-            connection, *buffer, parsed->body,
-            {.max_header_size = options.max_header_size,
-             .max_body_size = options.max_body_size,
-             .read_timeout = options.request_timeout,
-             .auto_decompress = options.auto_decompress_request});
+        const auto &state = parsed->body;
+        const bool buffered = !state.expect_continue && !state.chunked &&
+            state.content_length.value_or(0) <= buffer.size() &&
+            (!options.auto_decompress_request ||
+             !detail::find_header(state.headers, "Content-Encoding"));
+        auto request_body = buffered
+            ? detail::read_buffered_body(buffer, state.content_length, body_options)
+            : co_await detail::read_request_body(connection, buffer, parsed->body,
+                                                 body_options);
         if (!request_body) {
           Response response;
           response.status = request_body.error().code == Error::body_too_large
@@ -825,7 +921,7 @@ public:
             connection, request, selected, options.request_timeout);
         if (handshake) break;
         auto channel = detail::make_websocket_channel(
-            connection, std::move(*buffer), false, selected,
+            connection, std::move(buffer), false, selected,
             options.request_timeout);
         WebSocket socket(channel);
         bool handler_failed = false;
@@ -837,7 +933,7 @@ public:
         if (socket.open())
           co_await socket.close(handler_failed ? 1011 : 1000,
                                 handler_failed ? "Handler error" : "");
-        session_finished(session);
+        session_finished(*connection);
         co_return;
       }
 
@@ -858,17 +954,17 @@ public:
         }
       }
       ++request_count;
-      session->in_request = false;
+      connection->in_request_ = false;
       if (error || !reusable) break;
     }
     connection->close();
-    session_finished(session);
+    session_finished(*connection);
   }
 
-  void session_finished(const std::shared_ptr<Session> &session) {
+  void session_finished(const detail::Connection &connection) {
     {
       std::lock_guard lock(sessions_mutex);
-      std::erase(sessions, session);
+      detail::remove_active(sessions, connection);
     }
     // stop() checks this predicate while holding state_mutex. Publish under
     // the same mutex so completion cannot notify between its check and wait,
@@ -880,15 +976,13 @@ public:
     sessions_cv.notify_all();
   }
 
-  // Dispatch index. Route patterns cannot change once the server is running, so
-  // the bucket layout is built once and then only read. Literal routes resolve
-  // through a hash lookup, and only the patterned routes that precede the
-  // matched literal are actually evaluated, which preserves registration order.
-  // Ordered with a transparent comparator so a std::string_view can be looked up
-  // without constructing a temporary key on the request path.
+  // Routes stay in registration order and are immutable while the server is
+  // running. The sorted literal index borrows their strings and uses binary
+  // search; only patterns registered before a literal hit need to be tested.
+  using LiteralRoute = std::pair<std::string_view, std::size_t>;
   struct MethodRoutes {
     std::vector<std::size_t> patterned;
-    std::map<std::string, std::size_t, std::less<>> literal_first;
+    std::vector<LiteralRoute> literals;
   };
   using MethodRoutesMap = std::map<std::string, MethodRoutes, std::less<>>;
 
@@ -917,25 +1011,32 @@ public:
     std::size_t length_{0};
   };
 
+  template <class Table>
+  static void index_routes(const Table &table, MethodRoutesMap &methods) {
+    methods.clear();
+    for (std::size_t index = 0; index < table.size(); ++index) {
+      const auto &route = table[index];
+      auto &bucket = methods[route.method];
+      if (route.pattern.literal_only)
+        bucket.literals.emplace_back(route.pattern.literal, index);
+      else
+        bucket.patterned.push_back(index);
+    }
+    for (auto &[_, bucket] : methods) {
+      auto &literals = bucket.literals;
+      // The secondary sort key puts the first registration ahead of duplicates.
+      std::ranges::sort(literals);
+      const auto duplicates = std::ranges::unique(literals, {}, &LiteralRoute::first);
+      if (!duplicates.empty()) {
+        literals.erase(duplicates.begin(), duplicates.end());
+        literals.shrink_to_fit();
+      }
+    }
+  }
+
   void build_dispatch_index() {
-    routes_by_method.clear();
-    stream_routes_by_method.clear();
-    for (std::size_t index = 0; index < routes.size(); ++index) {
-      const auto &route = routes[index];
-      auto &bucket = routes_by_method[route.method];
-      if (route.pattern.literal_only)
-        bucket.literal_first.try_emplace(route.pattern.literal, index);
-      else
-        bucket.patterned.push_back(index);
-    }
-    for (std::size_t index = 0; index < stream_routes.size(); ++index) {
-      const auto &route = stream_routes[index];
-      auto &bucket = stream_routes_by_method[route.method];
-      if (route.pattern.literal_only)
-        bucket.literal_first.try_emplace(route.pattern.literal, index);
-      else
-        bucket.patterned.push_back(index);
-    }
+    index_routes(routes, routes_by_method);
+    index_routes(stream_routes, stream_routes_by_method);
   }
 
   // Walks at most two method buckets (HEAD also consults GET) in registration
@@ -950,8 +1051,8 @@ public:
     std::size_t literal_index = none;
     for (const auto *bucket : buckets) {
       if (bucket == nullptr) continue;
-      const auto found = bucket->literal_first.find(path);
-      if (found != bucket->literal_first.end() && found->second < literal_index)
+      const auto found = std::ranges::lower_bound(bucket->literals, path, {}, &LiteralRoute::first);
+      if (found != bucket->literals.end() && found->first == path && found->second < literal_index)
         literal_index = found->second;
     }
     // The two lists are disjoint and sorted by registration order. Once
@@ -1116,8 +1217,6 @@ public:
       co_return co_await detail::write_response(connection, request, response,
                                                 options.request_timeout);
     }
-    // Keep cleanup outside the transfer coroutine so every read/write failure
-    // closes the descriptor on the file pool before returning to the session.
     auto transfer = [&]() -> Task<ErrorInfo> {
       std::uint64_t first = 0;
       std::uint64_t last = size == 0 ? 0 : size - 1;
@@ -1162,10 +1261,10 @@ public:
       // Each iteration costs a filesystem-pool hop plus a socket write, so larger
       // transfers are read in blocks that amortise both.
       constexpr std::uint64_t block_size = 256 * 1024;
+      std::string chunk;
       while (remaining > 0) {
         if (!connection->open())
           co_return ErrorInfo{Error::write, "File transfer connection closed"};
-        std::string chunk;
         bool read_failed = false;
         co_await detail::run_file_io([&] {
           if (seek) {
@@ -1177,11 +1276,14 @@ public:
           input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
           read_failed = input.bad() ||
               input.gcount() != static_cast<std::streamsize>(chunk.size());
+          // The buffer survives closing the descriptor on the file worker.
+          if (read_failed || chunk.size() == remaining) input.close();
         });
         if (read_failed)
           co_return ErrorInfo{Error::read, "Static file read was truncated"};
         remaining -= chunk.size();
-        error = co_await connection->write(std::move(chunk), options.request_timeout);
+        // Wait for the transport to release the block before refilling it.
+        error = co_await connection->start_write(chunk, options.request_timeout);
         if (error) co_return error;
       }
       co_return ErrorInfo{};
@@ -1193,7 +1295,9 @@ public:
     } catch (...) {
       exception = std::current_exception();
     }
-    co_await detail::run_file_io([&] { input.close(); });
+    // Early exits can leave the file open before the final read is reached.
+    if (input.is_open())
+      co_await detail::run_file_io([&] { input.close(); });
     if (exception) std::rethrow_exception(exception);
     co_return error;
   }
@@ -1202,36 +1306,9 @@ public:
       const std::shared_ptr<detail::Connection> &connection,
       const Request &request, Response &response) {
     if (ServerAccess::file(response))
-      co_return co_await send_file(connection, request, response);
-    if (response.is_streaming()) {
-      const bool omit_body = detail::iequals(request.method, "HEAD") ||
-                             (response.status >= 100 && response.status < 200) ||
-                             response.status == 204 || response.status == 205 ||
-                             response.status == 304;
-      const bool chunked = request.version >= 11;
-      if (!chunked) response.keep_alive = false;
-      auto error = co_await detail::write_response_head(
-          connection, request, response, chunked,
-          chunked ? std::optional<std::uint64_t>{0} : std::nullopt,
-          options.request_timeout);
-      if (error || omit_body) co_return error;
-      auto sink = std::make_shared<ChunkSink>(connection, options.request_timeout,
-                                              chunked);
-      StreamWriter writer(sink);
-      try {
-        co_await ServerAccess::stream(response)(writer);
-      } catch (...) {
-        sink->close();
-        co_return ErrorInfo{Error::write, "Streaming response handler failed"};
-      }
-      if (!sink->open())
-        co_return ErrorInfo{Error::write, "Streaming connection closed"};
-      if (chunked)
-        error = co_await detail::write_last_chunk(connection,
-                                                  options.request_timeout);
-      sink->close();
-      co_return error;
-    }
+      return send_file(connection, request, response);
+    if (response.is_streaming())
+      return send_stream(connection, request, response);
     if (options.auto_compress_response &&
         response.body.size() >= options.compression_threshold &&
         !response.headers.contains("Content-Encoding") &&
@@ -1240,28 +1317,75 @@ public:
         response.status != 204 && response.status != 205 && response.status != 304) {
       const auto *accept_encoding =
           detail::find_header(request.headers, "Accept-Encoding");
-      const auto encoding =
+      auto encoding =
           detail::select_encoding(accept_encoding ? *accept_encoding
                                                   : std::string_view{});
-      if (!encoding.empty()) {
-        Result<std::string> compressed{ErrorInfo{Error::internal, "Compression pending"}};
-        co_await workers->execute([&] {
-          compressed = detail::compress(response.body, encoding);
-        });
-        if (compressed) {
-          response.body = std::move(*compressed);
-          response.headers.set("Content-Encoding", encoding);
-          if (!detail::has_token(response.headers, "Vary", "Accept-Encoding") &&
-              !detail::has_token(response.headers, "Vary", "*"))
-            response.headers.add("Vary", "Accept-Encoding");
-        }
-      }
+      if (!encoding.empty())
+        return send_compressed(connection, request, response, std::move(encoding));
+    }
+    return detail::write_response(connection, request, response, options.request_timeout);
+  }
+
+  Task<ErrorInfo> send_stream(
+      const std::shared_ptr<detail::Connection> &connection,
+      const Request &request, Response &response) {
+    const bool omit_body = detail::iequals(request.method, "HEAD") ||
+                           (response.status >= 100 && response.status < 200) ||
+                           response.status == 204 || response.status == 205 ||
+                           response.status == 304;
+    const bool chunked = request.version >= 11;
+    if (!chunked) response.keep_alive = false;
+    auto error = co_await detail::write_response_head(
+        connection, request, response, chunked,
+        chunked ? std::optional<std::uint64_t>{0} : std::nullopt,
+        options.request_timeout);
+    if (error || omit_body) co_return error;
+    auto sink = std::make_shared<ChunkSink>(connection, options.request_timeout,
+                                            chunked);
+    StreamWriter writer(sink);
+    try {
+      co_await ServerAccess::stream(response)(writer);
+    } catch (...) {
+      sink->close();
+      co_return ErrorInfo{Error::write, "Streaming response handler failed"};
+    }
+    // A producer can finish on a different executor. Finalize the stream
+    // and arm any keep-alive timers on the socket's loop.
+    if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
+    if (!sink->open())
+      co_return ErrorInfo{Error::write, "Streaming connection closed"};
+    if (chunked)
+      error = co_await detail::write_last_chunk(connection,
+                                                options.request_timeout);
+    sink->close();
+    co_return error;
+  }
+
+  Task<ErrorInfo> send_compressed(
+      const std::shared_ptr<detail::Connection> &connection,
+      const Request &request, Response &response, std::string encoding) {
+    Result<std::string> compressed{ErrorInfo{Error::internal, "Compression pending"}};
+    co_await workers->execute([&] {
+      compressed = detail::compress(response.body, encoding);
+    });
+    if (compressed) {
+      response.body = std::move(*compressed);
+      response.headers.set("Content-Encoding", encoding);
+      if (!detail::has_token(response.headers, "Vary", "Accept-Encoding") &&
+          !detail::has_token(response.headers, "Vary", "*"))
+        response.headers.add("Vary", "Accept-Encoding");
     }
     co_return co_await detail::write_response(connection, request, response,
                                                options.request_timeout);
   }
 
   ServerOptions options;
+  // Ordinary request bodies use the same immutable limits on every session.
+  const detail::HttpReadOptions body_options{
+      .max_header_size = options.max_header_size,
+      .max_body_size = options.max_body_size,
+      .read_timeout = options.request_timeout,
+      .auto_decompress = options.auto_decompress_request};
   std::shared_ptr<detail::Runtime> runtime;
   std::unique_ptr<WorkerPool> workers;
   std::shared_ptr<detail::Listener> listener;
@@ -1285,7 +1409,7 @@ public:
   std::atomic_bool stopping{false};
   std::atomic_size_t active_sessions{0};
   std::mutex sessions_mutex;
-  std::vector<std::shared_ptr<Session>> sessions;
+  detail::ActiveConnections sessions;
   std::mutex state_mutex;
   std::condition_variable state_cv;
   std::condition_variable sessions_cv;

@@ -314,14 +314,16 @@ Result<std::chrono::milliseconds> limited_timeout(
   return std::max(std::min(timeout, remaining), 1ms);
 }
 
+Task<ResponseResult> empty_async_client() {
+  co_return ErrorInfo{Error::internal, "Empty async client"};
+}
+
 } // namespace
 
 class AsyncClient::Impl {
 public:
   struct Lease {
     std::shared_ptr<detail::Connection> connection;
-    detail::ReadBuffer buffer;
-    std::string key;
     bool reused{false};
   };
 
@@ -447,7 +449,7 @@ public:
     {
       std::lock_guard lock(mutex);
       for (auto &[_, entries] : pool)
-        for (auto &entry : entries) connections.push_back(entry.connection);
+        for (auto &entry : entries) connections.push_back(entry);
       for (auto &connection : active)
         if (connection) connections.push_back(connection);
       pool.clear();
@@ -468,51 +470,47 @@ public:
     return url.origin();
   }
 
-  Task<Result<Lease>> acquire(
-      const detail::ParsedUrl &url,
+  enum class Acquisition { reused, reserved, wait };
+
+  // Check and reserve under the same lock. A reused lease needs none of
+  // the coroutine storage for DNS, proxy negotiation or TLS setup.
+  Acquisition try_acquire(const std::string &key, RequestControl &control,
+                          Lease &lease) {
+    std::lock_guard lock(mutex);
+    auto &entries = pool[key];
+    while (!entries.empty()) {
+      lease.connection = std::move(entries.back());
+      entries.pop_back();
+      if (lease.connection && lease.connection->open()) {
+        lease.connection->cancel_http_cleanup();
+        lease.reused = true;
+        control.notified_origin.clear();
+        detail::add_active(active, lease.connection);
+        control.bind(lease.connection);
+        return Acquisition::reused;
+      }
+      lease = {};
+      auto &count = connection_counts[key];
+      if (count != 0) --count;
+    }
+    auto &count = connection_counts[key];
+    if (options.max_connections_per_origin != 0 &&
+        count >= options.max_connections_per_origin)
+      return Acquisition::wait;
+    ++count;
+    control.notified_origin.clear();
+    return Acquisition::reserved;
+  }
+
+  Task<Result<Lease>> open_reserved(
+      const detail::ParsedUrl &url, const std::string &key,
       const std::shared_ptr<RequestControl> &control,
       const RequestOptions &request_options) {
-    co_await detail::resume_on(runtime);
-    const std::string key = pool_key(url);
     const auto cancelled = [&] {
       if (request_options.cancellation && *request_options.cancellation)
         control->cancel();
       return control->cancelled();
     };
-    for (;;) {
-      if (cancelled())
-        co_return ErrorInfo{Error::cancelled, "Request cancelled while queued"};
-      if (request_options.deadline &&
-          std::chrono::steady_clock::now() >= *request_options.deadline)
-        co_return ErrorInfo{Error::timeout, "Request deadline exceeded in connection queue"};
-      {
-        std::lock_guard lock(mutex);
-        auto &entries = pool[key];
-        while (!entries.empty()) {
-          auto lease = std::move(entries.back());
-          entries.pop_back();
-          if (lease.connection && lease.connection->open()) {
-            lease.reused = true;
-            control->notified_origin.clear();
-            active.push_back(lease.connection);
-            control->bind(lease.connection);
-            co_return lease;
-          }
-          auto &count = connection_counts[key];
-          if (count != 0) --count;
-        }
-        auto &count = connection_counts[key];
-        if (options.max_connections_per_origin == 0 ||
-            count < options.max_connections_per_origin) {
-          ++count;
-          control->notified_origin.clear();
-          break;
-        }
-      }
-      if (auto error = co_await PoolAwaiter{this, key, control, request_options}; error)
-        co_return error;
-    }
-
     const auto fail = [&](ErrorInfo error) -> Result<Lease> {
       release_slot(key);
       return error;
@@ -616,66 +614,34 @@ public:
     }
     {
       std::lock_guard lock(mutex);
-      active.push_back(connection);
+      detail::add_active(active, connection);
     }
-    co_return Lease{connection, {}, key, false};
+    co_return Lease{std::move(connection), false};
   }
 
-  void remove_active(const std::shared_ptr<detail::Connection> &connection) {
-    std::lock_guard lock(mutex);
-    std::erase(active, connection);
-  }
-
-  void discard(Lease lease) {
-    remove_active(lease.connection);
-    lease.connection->close();
-    release_slot(lease.key);
-  }
-
-  void release(Lease lease, bool reusable) {
-    remove_active(lease.connection);
-    if (!reusable || !options.keep_alive || !lease.connection->open()) {
-      lease.connection->close();
-      release_slot(lease.key);
-      return;
-    }
-    const auto key = lease.key;
-    bool pooled = false;
+  void release(Lease lease, const std::string &key, bool reusable = false) {
     {
       std::lock_guard lock(mutex);
-      auto &entries = pool[key];
-      if (entries.size() < options.connection_pool_size) {
-        lease.reused = false;
-        entries.push_back(std::move(lease));
-        pooled = true;
+      detail::remove_active(active, *lease.connection);
+      if (reusable && options.keep_alive && lease.connection->open()) {
+        auto &entries = pool[key];
+        if (entries.size() < options.connection_pool_size) {
+          lease.connection->schedule_http_cleanup();
+          entries.push_back(std::move(lease.connection));
+        }
       }
     }
-    if (pooled) wake_pool_waiter(key);
-    else {
+    if (lease.connection) {
       lease.connection->close();
       release_slot(key);
+    } else {
+      wake_pool_waiter(key);
     }
   }
 
-  Task<ResponseResult> exchange(detail::ParsedUrl url, Request request,
-                                RequestOptions request_options,
-                                const std::shared_ptr<RequestControl> &control,
-                                std::size_t redirects, bool digest_attempted,
-                                bool allow_automatic_auth) {
-    const auto cancelled = [&] {
-      if (request_options.cancellation && *request_options.cancellation)
-        control->cancel();
-      return control->cancelled();
-    };
-    if (cancelled())
-      co_return with_transfer(ErrorInfo{Error::cancelled, "Request cancelled"},
-                              TransferPhase::none);
-    if (request_options.deadline &&
-        std::chrono::steady_clock::now() >= *request_options.deadline)
-      co_return with_transfer(
-          ErrorInfo{Error::timeout, "Request deadline exceeded"},
-          TransferPhase::none);
-
+  void prepare_request(const detail::ParsedUrl &url, Request &request,
+                       [[maybe_unused]] bool auto_decompress,
+                       bool allow_automatic_auth) {
     for (const auto &[name, value] : options.default_headers) {
       if (!allow_automatic_auth &&
           (detail::iequals(name, "Authorization") ||
@@ -683,13 +649,18 @@ public:
         continue;
       if (!request.headers.contains(name)) request.headers.add(name, value);
     }
+#ifdef CHHTTP_HAS_COMPRESSION
+    const bool add_encoding = auto_decompress && !request.headers.contains("Accept-Encoding");
+    // With zero or one initial field, appending both generated fields would
+    // grow the vector twice. A supplied Host needs no extra slot.
+    if (add_encoding && request.headers.size() < 2 && !request.headers.contains("Host"))
+      request.headers.reserve(request.headers.size() + 2);
+#endif
     request.headers.set("Host", url.authority());
     request.keep_alive = options.keep_alive;
-    const bool auto_decompress =
-        request_options.auto_decompress.value_or(options.auto_decompress);
 #ifdef CHHTTP_HAS_COMPRESSION
-    if (auto_decompress && !request.headers.contains("Accept-Encoding"))
-      request.headers.set("Accept-Encoding", "gzip, deflate, br, zstd");
+    if (add_encoding)
+      request.headers.add("Accept-Encoding", "gzip, deflate, br, zstd");
 #endif
     if (allow_automatic_auth && !request.headers.contains("Authorization")) {
       switch (options.authentication.type) {
@@ -711,74 +682,116 @@ public:
       request.headers.set(
           "Proxy-Authorization",
           basic_auth(options.proxy.username, options.proxy.password));
+  }
 
-    for (int attempt = 0; attempt != 2; ++attempt) {
-      std::uint64_t uploaded = 0;
-      std::uint64_t downloaded = 0;
-      bool response_started = false;
-      bool response_head_accepted = false;
-      ProgressHandler upload_progress = [&](const TransferProgress &progress) {
-        uploaded = progress.transferred;
-        return !request_options.on_upload_progress ||
-               request_options.on_upload_progress(progress);
-      };
-      ProgressHandler download_progress =
-          [&](const TransferProgress &progress) {
-            downloaded = progress.transferred;
-            if (request_options.on_download_progress)
-              return request_options.on_download_progress(progress);
-            return !request_options.on_progress ||
-                   request_options.on_progress(progress.transferred,
-                                               progress.total.value_or(0));
-          };
-      auto lease_result = co_await acquire(url, control, request_options);
-      if (!lease_result)
-        co_return with_transfer(lease_result.error(),
-                                connection_phase(lease_result.error()));
-      auto lease = std::move(*lease_result);
+  Task<ResponseResult> exchange(detail::ParsedUrl &url, Request &request,
+                                const RequestOptions &request_options,
+                                const std::shared_ptr<RequestControl> &control) {
+    const auto cancelled = [&] {
+      if (request_options.cancellation && *request_options.cancellation)
+        control->cancel();
+      return control->cancelled();
+    };
+    const bool auto_decompress =
+        request_options.auto_decompress.value_or(options.auto_decompress);
+    std::size_t redirects = 0;
+    bool digest_attempted = false;
+    bool allow_automatic_auth = true;
+    bool retried = false;
+    // A follow-up request needs the same inputs, but no storage from the
+    // previous response. Release each response before starting the next hop.
+    for (;;) {
+      if (!retried) {
+        if (cancelled())
+          co_return with_transfer({Error::cancelled, "Request cancelled"},
+                                  TransferPhase::none);
+        if (request_options.deadline &&
+            std::chrono::steady_clock::now() >= *request_options.deadline)
+          co_return with_transfer({Error::timeout, "Request deadline exceeded"},
+                                  TransferPhase::none);
+        prepare_request(url, request, auto_decompress, allow_automatic_auth);
+      }
+      co_await detail::resume_on(runtime);
+      Lease lease;
+      const auto key = pool_key(url);
+      for (;;) {
+        if (cancelled())
+          co_return with_transfer(
+              {Error::cancelled, "Request cancelled while queued"}, TransferPhase::connect);
+        if (request_options.deadline &&
+            std::chrono::steady_clock::now() >= *request_options.deadline)
+          co_return with_transfer(
+              {Error::timeout, "Request deadline exceeded in connection queue"},
+              TransferPhase::connect);
+        const auto state = try_acquire(key, *control, lease);
+        if (state == Acquisition::reused) break;
+        if (state == Acquisition::reserved) {
+          auto opened = co_await open_reserved(url, key, control, request_options);
+          if (!opened)
+            co_return with_transfer(opened.error(), connection_phase(opened.error()));
+          lease = std::move(*opened);
+          break;
+        }
+        if (auto error = co_await PoolAwaiter{this, key, control, request_options}; error)
+          co_return with_transfer(error, connection_phase(error));
+      }
       if (cancelled()) {
         control->unbind(lease.connection);
-        discard(std::move(lease));
+        release(std::move(lease), key);
         co_return with_transfer(
             ErrorInfo{Error::cancelled, "Request cancelled"},
             TransferPhase::connect);
       }
-      std::string proxy_target;
-      std::string_view wire_target = url.target;
-      if (!options.proxy.url.empty() && !url.secure) {
-        proxy_target = url.origin() + url.target;
-        wire_target = proxy_target;
+      // Only the byte count crosses over from upload to response delivery.
+      std::uint64_t uploaded = 0;
+      {
+        ProgressHandler upload_progress = [&](const TransferProgress &progress) {
+          uploaded = progress.transferred;
+          return !request_options.on_upload_progress ||
+                 request_options.on_upload_progress(progress);
+        };
+        std::string proxy_target;
+        std::string_view wire_target = url.target;
+        if (!options.proxy.url.empty() && !url.secure) {
+          proxy_target = url.origin() + url.target;
+          wire_target = proxy_target;
+        }
+        auto write_timeout = limited_timeout(
+            request_options.write_timeout.value_or(options.write_timeout),
+            request_options.deadline);
+        if (!write_timeout) {
+          control->unbind(lease.connection);
+          release(std::move(lease), key);
+          co_return with_transfer(write_timeout.error(),
+                                  TransferPhase::request_head);
+        }
+        auto write_error = co_await detail::write_request(
+            lease.connection, request, wire_target, *write_timeout, upload_progress);
+        if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
+        if (write_error) {
+          const bool retry = lease.reused && !retried &&
+                             idempotent_method(request.method) &&
+                             !request.body_stream;
+          control->unbind(lease.connection);
+          release(std::move(lease), key);
+          if (cancelled())
+            co_return with_transfer(
+                ErrorInfo{Error::cancelled, "Request cancelled"},
+                write_error.transfer ? write_error.transfer->phase
+                                     : TransferPhase::request_body,
+                uploaded);
+          if (retry) {
+            retried = true;
+            continue;
+          }
+          const auto phase = write_error.transfer ? write_error.transfer->phase
+                                                  : TransferPhase::request_body;
+          co_return with_transfer(std::move(write_error), phase, uploaded);
+        }
       }
-      auto write_timeout = limited_timeout(
-          request_options.write_timeout.value_or(options.write_timeout),
-          request_options.deadline);
-      if (!write_timeout) {
-        control->unbind(lease.connection);
-        discard(std::move(lease));
-        co_return with_transfer(write_timeout.error(),
-                                TransferPhase::request_head);
-      }
-      auto write_error = co_await detail::write_request(
-          lease.connection, request, wire_target, *write_timeout, upload_progress);
-      if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
-      if (write_error) {
-        const bool retry = lease.reused && attempt == 0 &&
-                           idempotent_method(request.method) &&
-                           !request.body_stream;
-        control->unbind(lease.connection);
-        discard(std::move(lease));
-        if (cancelled())
-          co_return with_transfer(
-              ErrorInfo{Error::cancelled, "Request cancelled"},
-              write_error.transfer ? write_error.transfer->phase
-                                   : TransferPhase::request_body,
-              uploaded);
-        if (retry)
-          continue;
-        const auto phase = write_error.transfer ? write_error.transfer->phase
-                                                : TransferPhase::request_body;
-        co_return with_transfer(std::move(write_error), phase, uploaded);
-      }
+      std::uint64_t downloaded = 0;
+      bool response_started = false;
+      bool response_head_accepted = false;
       detail::HttpReadOptions read_options{
           .max_header_size = 64 * 1024,
           .max_body_size = request_options.max_response_body_size.value_or(
@@ -805,24 +818,34 @@ public:
               },
           .on_data = request_options.on_data,
           .on_data_async = request_options.on_data_async,
-          .on_progress = download_progress};
+          .on_progress =
+              [&](const TransferProgress &progress) {
+                downloaded = progress.transferred;
+                if (request_options.on_download_progress)
+                  return request_options.on_download_progress(progress);
+                return !request_options.on_progress ||
+                       request_options.on_progress(progress.transferred,
+                                                   progress.total.value_or(0));
+              }};
       auto response = co_await detail::read_response(
-          lease.connection, lease.buffer, request.method, read_options);
+          lease.connection, lease.connection->http_input, request.method, read_options);
       if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
       if (!response) {
-        const bool retry = !response_started && lease.reused && attempt == 0 &&
+        const bool retry = !response_started && lease.reused && !retried &&
                            idempotent_method(request.method) &&
                            !request.body_stream;
         control->unbind(lease.connection);
-        discard(std::move(lease));
+        release(std::move(lease), key);
         if (cancelled())
           co_return with_transfer(
               ErrorInfo{Error::cancelled, "Request cancelled"},
               response_head_accepted ? TransferPhase::response_body
                                      : TransferPhase::response_head,
               uploaded, downloaded, response_started);
-        if (retry)
+        if (retry) {
+          retried = true;
           continue;
+        }
         co_return with_transfer(response.error(),
                                 response_head_accepted
                                     ? TransferPhase::response_body
@@ -831,7 +854,7 @@ public:
       }
       if (cancelled()) {
         control->unbind(lease.connection);
-        discard(std::move(lease));
+        release(std::move(lease), key);
         co_return with_transfer(
             ErrorInfo{Error::cancelled, "Request cancelled"},
             TransferPhase::response_body, uploaded, downloaded,
@@ -840,7 +863,7 @@ public:
 
       const bool reusable = request.keep_alive && response->keep_alive;
       control->unbind(lease.connection);
-      release(std::move(lease), reusable);
+      release(std::move(lease), key, reusable);
 
       if (response->status == 401 && !digest_attempted &&
           allow_automatic_auth &&
@@ -853,9 +876,9 @@ public:
               options.authentication.password, *challenge);
           if (!authorization) co_return authorization.error();
           request.headers.set("Authorization", std::move(*authorization));
-          co_return co_await exchange(std::move(url), std::move(request),
-                                      std::move(request_options), control,
-                                      redirects, true, allow_automatic_auth);
+          digest_attempted = true;
+          retried = false;
+          continue;
         }
       }
 
@@ -885,20 +908,57 @@ public:
           request.headers.erase("Transfer-Encoding");
           request.headers.erase("Expect");
         }
-        request.target = next_url->target;
-        co_return co_await exchange(
-            std::move(*next_url), std::move(request), std::move(request_options), control,
-            redirects + 1, false, same_origin && allow_automatic_auth);
+        url = std::move(*next_url);
+        ++redirects;
+        digest_attempted = false;
+        allow_automatic_auth = same_origin && allow_automatic_auth;
+        retried = false;
+        continue;
       }
       co_return response;
     }
-    co_return with_transfer(
-        ErrorInfo{Error::connect, "Unable to use pooled connection"},
-        TransferPhase::connect);
   }
 
-  Task<ResponseResult> request(Request request,
-                               RequestOptions request_options) {
+  struct RequestInput {
+    Request request;
+    RequestOptions options;
+
+    RequestInput(Request &&input, RequestOptions &&settings)
+        : request(std::move(input)), options(std::move(settings)) {}
+
+    RequestInput(const char *method, std::string &&target, Headers &&headers,
+                 RequestOptions &&settings)
+        : request{.method = method, .target = std::move(target),
+                  .headers = std::move(headers)}, options(std::move(settings)) {}
+
+    RequestInput(const char *method, std::string &&target, Headers &&headers,
+                 RequestOptions &&settings, std::string &&body, std::string &&content_type)
+        : RequestInput(method, std::move(target), std::move(headers), std::move(settings)) {
+      request.body = std::move(body);
+      request.headers.set("Content-Type", std::move(content_type));
+    }
+  };
+
+  // Construct the queued input directly without moving an intermediate
+  // request and every callback through another public method.
+  template <class... Args>
+  static Task<ResponseResult> submit(const std::shared_ptr<Impl> &owner, Args &&...args) {
+    if (!owner) return empty_async_client();
+    return owner->request(std::make_optional<RequestInput>(std::forward<Args>(args)...), owner);
+  }
+
+  Task<ResponseResult> request(std::optional<RequestInput> input,
+                               std::shared_ptr<Impl> owner) {
+    // Release the client when the operation completes, even if its completed
+    // Task is kept by the caller. The coroutine parameter is then empty.
+    const auto lifetime = std::move(owner);
+    // The outer task owns the inputs even while queued. Lend them to exchange
+    // and release callbacks and payloads before publishing a retained result.
+    struct ReleaseInput {
+      std::optional<RequestInput> &input;
+      ~ReleaseInput() { input.reset(); }
+    } release{input};
+    auto &[request, request_options] = *input;
     if (!base_url)
       co_return base_url.error();
     if (request_options.on_data && request_options.on_data_async)
@@ -942,9 +1002,8 @@ public:
         request_options.stop_token, [control] { control->cancel(); });
     if (request_options.cancellation && *request_options.cancellation)
       control->cancel();
-    auto url = detail::parse_url_from_base(request.target, *base_url);
+    auto url = detail::parse_owned_url_from_base(std::move(request.target), *base_url);
     if (!url) co_return url.error();
-    request.target = url->target;
     if (control->cancelled())
       co_return with_transfer({Error::cancelled, "Request cancelled"}, TransferPhase::none);
     if (request_options.deadline &&
@@ -952,7 +1011,7 @@ public:
       co_return with_transfer({Error::timeout, "Request deadline exceeded"}, TransferPhase::none);
     // Do not allocate a full exchange frame for every queued request. A
     // saturated origin waits in this smaller frame, using the existing pool
-    // wakeups; acquire() still owns slot reservation and rechecks availability.
+    // wakeups; try_acquire() still owns slot reservation and rechecks availability.
     if (options.max_connections_per_origin != 0) {
       const std::string key = pool_key(*url);
       for (;;) {
@@ -983,9 +1042,7 @@ public:
           co_return with_transfer(std::move(error), TransferPhase::connect);
       }
     }
-    co_return co_await exchange(std::move(*url), std::move(request),
-                                std::move(request_options), control, 0, false,
-                                true);
+    co_return co_await exchange(*url, request, request_options, control);
   }
 
   // Intrusive list of live requests, guarded by `mutex`. Registration and
@@ -1035,11 +1092,12 @@ public:
   ClientOptions options;
   Result<detail::ParsedUrl> base_url;
   std::mutex mutex;
-  std::unordered_map<std::string, std::vector<Lease>> pool;
+  using IdleConnections = std::vector<std::shared_ptr<detail::Connection>>;
+  std::unordered_map<std::string, IdleConnections> pool;
   std::unordered_map<std::string, std::size_t> connection_counts;
   // Accessed exclusively from the libuv loop.
   std::unordered_map<std::string, PoolQueue> pool_waiters;
-  std::vector<std::shared_ptr<detail::Connection>> active;
+  detail::ActiveConnections active;
   // Guarded by `mutex`.
   RequestControl *controls_head{nullptr};
   RequestControl *controls_tail{nullptr};
@@ -1064,87 +1122,49 @@ AsyncClient &AsyncClient::operator=(AsyncClient &&other) noexcept {
 
 Task<ResponseResult> AsyncClient::request(Request request,
                                           RequestOptions options) {
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, std::move(request), std::move(options));
 }
 
 Task<ResponseResult> AsyncClient::get(std::string target, Headers headers,
                                       RequestOptions options) {
-  Request request;
-  request.method = "GET";
-  request.target = std::move(target);
-  request.headers = std::move(headers);
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "GET", std::move(target), std::move(headers),
+                      std::move(options));
 }
 
 Task<ResponseResult> AsyncClient::head(std::string target, Headers headers,
                                       RequestOptions options) {
-  Request request;
-  request.method = "HEAD";
-  request.target = std::move(target);
-  request.headers = std::move(headers);
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "HEAD", std::move(target), std::move(headers),
+                      std::move(options));
 }
 
 Task<ResponseResult> AsyncClient::post(std::string target, std::string body,
                                        std::string content_type,
                                        Headers headers,
                                        RequestOptions options) {
-  Request request;
-  request.method = "POST";
-  request.target = std::move(target);
-  request.body = std::move(body);
-  request.headers = std::move(headers);
-  request.headers.set("Content-Type", std::move(content_type));
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "POST", std::move(target), std::move(headers),
+                      std::move(options), std::move(body), std::move(content_type));
 }
 
 Task<ResponseResult> AsyncClient::put(std::string target, std::string body,
                                       std::string content_type,
                                       Headers headers,
                                       RequestOptions options) {
-  Request request;
-  request.method = "PUT";
-  request.target = std::move(target);
-  request.body = std::move(body);
-  request.headers = std::move(headers);
-  request.headers.set("Content-Type", std::move(content_type));
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "PUT", std::move(target), std::move(headers),
+                      std::move(options), std::move(body), std::move(content_type));
 }
 
 Task<ResponseResult> AsyncClient::patch(std::string target, std::string body,
                                         std::string content_type,
                                         Headers headers,
                                         RequestOptions options) {
-  Request request;
-  request.method = "PATCH";
-  request.target = std::move(target);
-  request.body = std::move(body);
-  request.headers = std::move(headers);
-  request.headers.set("Content-Type", std::move(content_type));
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "PATCH", std::move(target), std::move(headers),
+                      std::move(options), std::move(body), std::move(content_type));
 }
 
 Task<ResponseResult> AsyncClient::del(std::string target, Headers headers,
                                       RequestOptions options) {
-  Request request;
-  request.method = "DELETE";
-  request.target = std::move(target);
-  request.headers = std::move(headers);
-  if (!impl_) co_return ErrorInfo{Error::internal, "Empty async client"};
-  auto impl = impl_;
-  co_return co_await impl->request(std::move(request), std::move(options));
+  return Impl::submit(impl_, "DELETE", std::move(target), std::move(headers),
+                      std::move(options));
 }
 
 void AsyncClient::cancel() {

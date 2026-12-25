@@ -32,6 +32,8 @@ template <class T> class Task;
 
 namespace detail {
 
+struct CompletedWrite;
+
 // Completion channel shared between a coroutine and its single consumer.
 //
 // One atomic word carries the whole hand-off. It holds either a sentinel (no
@@ -374,6 +376,7 @@ public:
   }
 
 private:
+  friend struct detail::CompletedWrite;
   explicit Task(std::coroutine_handle<promise_type> frame) noexcept
       : frame_(frame) {}
 

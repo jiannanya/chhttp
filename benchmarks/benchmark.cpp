@@ -13,12 +13,15 @@
 
 #include "../src/detail.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -280,6 +283,57 @@ void benchmark_compression(std::size_t scale) {
       }
     }
   }
+}
+
+void benchmark_content_decode(std::size_t scale) {
+  auto runtime = std::make_shared<chhttp::detail::Runtime>();
+  auto connection = std::make_shared<chhttp::detail::Connection>(runtime);
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(runtime);
+    for (const std::string_view coding : {"gzip", "deflate", "br", "zstd"}) {
+      for (const std::size_t size : {64u, 65536u}) {
+        std::string input(size, 'x');
+        for (std::size_t i = 0; i < size; ++i)
+          input[i] = static_cast<char>('a' + (i + i / 271) % 26);
+        const auto encoded = chhttp::detail::compress(input, coding);
+        require(static_cast<bool>(encoded));
+        const auto wire = "HTTP/1.1 200 OK\r\nContent-Encoding: " + std::string(coding) +
+                          "\r\nContent-Length: " + std::to_string(encoded->size()) +
+                          "\r\n\r\n" + *encoded;
+        const auto iterations = (size < 1024 ? 12000 : 1500) * scale;
+        for (const std::string_view mode : {"buffered", "callback", "awaited"}) {
+          chhttp::detail::HttpReadOptions options;
+          options.auto_decompress = true;
+          std::size_t delivered = 0;
+          const auto consume = [&](std::string_view bytes) {
+            require(bytes.size() <= 32 * 1024 && bytes == std::string_view(input).substr(delivered, bytes.size()));
+            delivered += bytes.size();
+            return true;
+          };
+          if (mode == "callback") options.on_data = consume;
+          if (mode == "awaited") {
+            options.on_data_async = [&](std::string_view bytes) -> chhttp::Task<bool> {
+              co_return consume(bytes);
+            };
+          }
+          const auto label = "HTTP decode " + std::string(coding) + " " +
+                             std::to_string(size) + " B " + std::string(mode);
+          chhttp::detail::ReadBuffer buffer;
+          Measurement measurement;
+          for (std::size_t i = 0; i < iterations; ++i) {
+            delivered = 0;
+            buffer.append_view(wire);
+            auto result = co_await chhttp::detail::read_response(connection, buffer, "GET", options);
+            require(result && buffer.empty());
+            require(mode == "buffered" ? result->body == input
+                                       : result->body.empty() && delivered == size);
+          }
+          measurement.report(label, static_cast<double>(iterations));
+        }
+      }
+    }
+  };
+  run().get();
 }
 #endif
 
@@ -696,7 +750,7 @@ void benchmark_websocket_frames(std::size_t iterations, const std::string &name,
   measurement.report(name, static_cast<double>(iterations) * batch_size);
 }
 
-void benchmark_websocket_echo(std::size_t iterations) {
+void benchmark_websocket_echo(std::size_t scale, std::initializer_list<unsigned> sizes) {
   chhttp::Server server;
   server.websocket("/echo", [](const auto &, chhttp::WebSocket &socket) -> chhttp::Task<void> {
     while (auto message = co_await socket.read()) {
@@ -707,7 +761,8 @@ void benchmark_websocket_echo(std::size_t iterations) {
   auto socket = chhttp::AsyncWebSocketClient::connect(
       "ws://127.0.0.1:" + std::to_string(server.port()) + "/echo").get();
   require(static_cast<bool>(socket));
-  for (const auto size : {32u, 4096u}) {
+  for (const auto size : sizes) {
+    const auto iterations = scale * std::min(4000u, 32u * 1024 * 1024 / size);
     const std::string data(size, 's');
     Measurement measurement;
     for (std::size_t i = 0; i < iterations; ++i) {
@@ -993,28 +1048,45 @@ void benchmark_parameter_routes(std::size_t iterations) {
 // the client lease together. A server gate holds every request until all
 // connections are established, which forces the pool to keep them all.
 // ---------------------------------------------------------------------------
-void benchmark_idle_connections(std::size_t connections) {
+void benchmark_idle_connections(std::size_t connections, bool large = false,
+                                const char *tls_directory = nullptr) {
   chhttp::ServerOptions options;
   options.auto_compress_response = false;
+  chhttp::ClientOptions client_options;
+  if (tls_directory) {
+    const std::filesystem::path directory(tls_directory);
+    options.tls = chhttp::TlsServerOptions{.certificate_file = directory / "cert.pem",
+                                          .private_key_file = directory / "key.pem"};
+    client_options.tls.ca_file = directory / "cert.pem";
+    client_options.tls.use_system_certificates = false;
+  }
   chhttp::Server server(options);
   std::atomic_size_t arrived{0};
-  server.get_async("/gate", [&](const chhttp::Request &,
-                                chhttp::Response &response) -> chhttp::Task<void> {
-    arrived.fetch_add(1);
+  require(connections > 0);
+  std::mutex ports_mutex;
+  std::vector<std::uint16_t> ports(connections);
+  std::vector<std::uint16_t> reused_ports(connections);
+  const std::string payload(large ? 24 * 1024 : 0, 'p');
+  const auto gate = [&](const chhttp::Request &request,
+                        chhttp::Response &response) -> chhttp::Task<void> {
+    const auto index = arrived.fetch_add(1);
+    require(index < connections);
+    const bool ping = request.path == "/ping";
+    {
+      std::lock_guard lock(ports_mutex);
+      (ping ? reused_ports : ports)[index] = request.remote_port;
+    }
     const auto deadline = Clock::now() + std::chrono::seconds(10);
     while (arrived.load() < connections && Clock::now() < deadline)
       co_await chhttp::sleep_for(std::chrono::milliseconds(1));
-    response.set_content("open");
-    co_return;
-  });
-  server.get("/ping", [](const chhttp::Request &, chhttp::Response &response) {
-    response.set_content("pong");
-  });
-  if (!server.start("127.0.0.1", 0)) {
-    std::printf("idle-connection benchmark: server did not start\n");
-    return;
-  }
-  chhttp::ClientOptions client_options;
+    require(arrived.load() == connections);
+    require(ping ? request.body.empty() : request.body == payload);
+    response.set_content(ping ? "pong" : large ? payload : "open");
+  };
+  server.get_async("/gate", gate);
+  server.post_async("/gate", gate);
+  server.get_async("/ping", gate);
+  require(server.start("127.0.0.1", 0));
   client_options.max_connections_per_origin = connections;
   client_options.connection_pool_size = connections;
   const auto baseline = current_resident_bytes();
@@ -1023,39 +1095,48 @@ void benchmark_idle_connections(std::size_t connections) {
   std::size_t reused_bytes = 0;
   HeapUsage idle_heap{};
   HeapUsage reused_heap{};
-  bool completed = false;
   {
-    chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()),
+    const std::string scheme = tls_directory ? "https://" : "http://";
+    chhttp::AsyncClient client(scheme + "127.0.0.1:" + std::to_string(server.port()),
                                client_options);
-    std::vector<chhttp::Task<chhttp::ResponseResult>> pending;
-    pending.reserve(connections);
-    for (std::size_t index = 0; index < connections; ++index)
-      pending.push_back(client.get("/gate"));
-    bool ok = true;
-    for (auto &task : pending) {
-      auto response = task.get();
-      ok = static_cast<bool>(response) && ok;
-    }
-    if (ok) {
-      // Every socket is parked in the pool at this point.
-      idle_bytes = current_resident_bytes();
-      idle_heap = heap_usage();
-      // Prove each parked socket is usable, so the sample cannot hide sockets
-      // that would be discarded on the next use.
-      for (std::size_t index = 0; index < connections; ++index)
-        client.get("/ping").get();
-      reused_bytes = current_resident_bytes();
-      reused_heap = heap_usage();
-      completed = true;
-    } else {
-      std::printf("idle-connection benchmark: request failed\n");
-    }
+    const auto batch = [&](bool reuse) {
+      arrived = 0;
+      std::vector<chhttp::Task<chhttp::ResponseResult>> pending;
+      pending.reserve(connections);
+      for (std::size_t index = 0; index < connections; ++index) {
+        if (large && !reuse)
+          pending.push_back(client.post("/gate", payload, "application/octet-stream"));
+        else
+          pending.push_back(client.get(reuse ? "/ping" : "/gate"));
+      }
+      for (auto &task : pending) {
+        auto response = task.get();
+        require(response && response->status == 200);
+        require(reuse ? response->body == "pong"
+                      : large ? response->body == payload : response->body == "open");
+      }
+    };
+    batch(false);
+    if (tls_directory || large)
+      std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    idle_bytes = current_resident_bytes();
+    idle_heap = heap_usage();
+    // Gate the second batch too. A sequential loop can reuse a single socket.
+    batch(true);
+    reused_bytes = current_resident_bytes();
+    reused_heap = heap_usage();
+    std::lock_guard lock(ports_mutex);
+    std::sort(ports.begin(), ports.end());
+    std::sort(reused_ports.begin(), reused_ports.end());
+    require(ports == reused_ports && ports.front() != 0 &&
+            std::adjacent_find(ports.begin(), ports.end()) == ports.end());
   }
   // The client is destroyed here: every pooled socket has been closed.
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   const auto released = current_resident_bytes();
-  if (completed) {
-    std::printf("idle keep-alive connections: %zu\n", connections);
+  {
+    std::printf("idle keep-alive connections: %zu (%s)\n", connections,
+                tls_directory ? "HTTPS" : large ? "HTTP after 24 KiB bodies" : "HTTP");
     report_memory("resident baseline", baseline, baseline);
     report_memory("all idle", idle_bytes, baseline);
     report_memory("after reuse", reused_bytes, baseline);
@@ -1092,6 +1173,24 @@ void benchmark_idle_connections(std::size_t connections) {
   server.stop();
 }
 
+// Capacity remains observable after the HTTP reader hands the body to the caller.
+void benchmark_body_capacity() {
+  chhttp::Server server({.auto_compress_response = false});
+  server.post_async("/", [](const auto &request, auto &response) -> chhttp::Task<void> {
+    response.body = request.body;
+    co_return;
+  });
+  require(server.start("127.0.0.1", 0));
+  chhttp::Client client("http://127.0.0.1:" + std::to_string(server.port()));
+  for (const auto size : {64u, 65u, 96u, 128u, 300u, 512u, 513u, 1024u, 1152u}) {
+    const std::string payload(size * 1024, 'x');
+    auto response = client.post("/", payload, "application/octet-stream");
+    require(response && response->status == 200 && response->body == payload);
+    std::printf("    %u KiB response, %zu bytes of string capacity\n",
+                size, response->body.capacity());
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Memory: streamed request bodies must stay bounded. `connections` uploads of
 // `payload_bytes` are held in flight while the server drains them slowly, and
@@ -1123,8 +1222,7 @@ void benchmark_streaming_memory(std::size_t connections, std::size_t payload_byt
     co_return;
   });
   if (!server.start("127.0.0.1", 0)) {
-    std::printf("streaming-memory benchmark: server did not start\n");
-    return;
+    throw std::runtime_error("streaming-memory benchmark: server did not start");
   }
   chhttp::ClientOptions client_options;
   client_options.max_connections_per_origin = connections;
@@ -1169,9 +1267,9 @@ void benchmark_streaming_memory(std::size_t connections, std::size_t payload_byt
     bool ok = consuming.load() == connections;
     for (auto &task : pending) {
       auto response = task.get();
-      ok = static_cast<bool>(response) && ok;
+      ok = response && response->status == 200 && response->body == "drained" && ok;
     }
-    completed = ok;
+    completed = ok && received.load() == connections * payload_bytes;
   }
   server.stop();
   const double payload_mib =
@@ -1192,7 +1290,7 @@ void benchmark_streaming_memory(std::size_t connections, std::size_t payload_byt
                           (payload_mib * 1048576.0) * 100.0
                     : 0.0);
   } else {
-    std::printf("streaming-memory benchmark: transfer failed\n");
+    throw std::runtime_error("streaming-memory benchmark: transfer failed");
   }
 }
 
@@ -1213,6 +1311,7 @@ int main(int argc, char **argv) {
                 "  websocket    buffered masked WebSocket frame parsing\n"
                 "  ws-messages  text and fragmented WebSocket messages\n"
                 "  ws-matrix    binary sizes and mixed UTF-8 text\n"
+                "  ws-large     large text frames over TCP around length boundaries\n"
                 "  ws-rtt       text message round trips over TCP\n"
                 "  streaming    small streamed chunks over TCP\n"
                 "  keep-alive   single-connection round trips\n"
@@ -1226,6 +1325,7 @@ int main(int argc, char **argv) {
                 "  head-fields  request heads of varying field counts and widths\n"
 #ifdef CHHTTP_HAS_COMPRESSION
                 "  compression  buffered compression and decompression by format and size\n"
+                "  content-decode  HTTP content decoding by format, size and delivery mode\n"
 #endif
                 "  url-resolve  origin-form, relative and absolute targets\n"
                 "  url-encode   URL encoding and query construction\n"
@@ -1241,6 +1341,11 @@ int main(int argc, char **argv) {
                 "  parameter-routes  routes sharing a parameter and different suffixes\n"
                 "  routing      large route table\n"
                 "  memory-idle  resident memory per idle keep-alive connection\n"
+                "  memory-capacity  retained string capacity for buffered responses\n"
+                "  memory-body  idle connections after 24 KiB uploads and responses\n"
+#ifdef CHHTTP_HAS_TLS
+                "  memory-tls   HTTPS idle connections (pass cert.pem/key.pem directory as third argument)\n"
+#endif
                 "  memory-stream  resident memory for streamed uploads in flight\n",
                 argv[0]);
     return 0;
@@ -1259,6 +1364,7 @@ int main(int argc, char **argv) {
   if (selected("head-fields")) benchmark_header_shapes(40000 * scale);
 #ifdef CHHTTP_HAS_COMPRESSION
   if (selected("compression")) benchmark_compression(scale);
+  if (selected("content-decode")) benchmark_content_decode(scale);
 #endif
   if (selected("event-wire")) benchmark_event_transfer(600 * scale);
   if (selected("query-wire")) benchmark_query_transfer(3000 * scale);
@@ -1289,7 +1395,10 @@ int main(int argc, char **argv) {
   if (selected("websocket"))
     benchmark_websocket_frames(512 * scale, "WebSocket parse masked 256-byte frames",
                                std::string(256, 'w'));
-  if (selected("ws-rtt")) benchmark_websocket_echo(4000 * scale);
+  if (selected("ws-rtt")) benchmark_websocket_echo(scale, {32u, 4096u});
+  if (selected("ws-large"))
+    benchmark_websocket_echo(scale, {65535u, 65536u, 65537u, 81920u, 131072u,
+                                     307200u, 524288u, 525312u, 1048576u});
   if (selected("ws-matrix")) {
     for (const auto size : {0u, 24u, 125u, 126u, 1024u, 16384u}) {
       benchmark_websocket_frames(192 * scale, "WebSocket binary " + std::to_string(size),
@@ -1332,6 +1441,17 @@ int main(int argc, char **argv) {
   if (selected("parameter-routes")) benchmark_parameter_routes(10000 * scale);
   if (selected("routing")) benchmark_route_table(64, 20000 * scale);
   if (selected("memory-idle")) benchmark_idle_connections(64 * scale);
+  if (selected("memory-capacity")) benchmark_body_capacity();
+  if (selected("memory-body")) benchmark_idle_connections(64 * scale, true);
+#ifdef CHHTTP_HAS_TLS
+  if (selector == "memory-tls") {
+    if (argc < 4) {
+      std::fprintf(stderr, "memory-tls requires a certificate directory\n");
+      return 2;
+    }
+    benchmark_idle_connections(64 * scale, false, argv[3]);
+  }
+#endif
   if (selected("memory-stream"))
     benchmark_streaming_memory(16 * scale, 4 * 1024 * 1024);
   std::printf("\npeak resident after run %.1f MiB\n",

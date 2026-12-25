@@ -2,6 +2,7 @@
 """Alternate two equally configured benchmark builds and report medians."""
 
 import argparse
+import itertools
 import json
 import re
 import statistics
@@ -16,6 +17,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--scale", type=int, default=2)
+    parser.add_argument("--baseline-control", action="store_true",
+                        help="Run the baseline twice per round to measure baseline spread")
     parser.add_argument("--cases", nargs="+", default=[
         "parse", "chunked", "encoding", "url-decode", "sse", "websocket", "streaming",
         "keep-alive", "8-conn", "64-conn", "static", "echo", "routing", "multipart",
@@ -30,6 +33,10 @@ def main():
         r"^(.*?)\s+(\d+) ops/s\s+wall\s+([\d.]+) us\s+"
         r"user\s+([\d.]+) us\s+sys\s+([\d.]+) us$", re.MULTILINE)
     records = []
+    builds = [("baseline", args.baseline), ("candidate", args.candidate)]
+    if args.baseline_control:
+        builds.append(("control", args.baseline))
+    orders = list(itertools.permutations(builds))
     for case in args.cases:
         expected_names = None
         # Warm both executables before collecting results for this workload.
@@ -37,9 +44,7 @@ def main():
             subprocess.run([str(executable.resolve()), "1", case],
                            check=True, capture_output=True, text=True, timeout=300)
         for index in range(args.rounds):
-            order = [("baseline", args.baseline), ("candidate", args.candidate)]
-            if index % 2:
-                order.reverse()
+            order = orders[index % len(orders)]
             for label, executable in order:
                 result = subprocess.run(
                     [str(executable.resolve()), str(args.scale), case],
@@ -71,18 +76,37 @@ def main():
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
-    print("\n| Case | Baseline ops/s | Candidate ops/s | Throughput | User CPU |")
-    print("|---|---:|---:|---:|---:|")
-    for name in dict.fromkeys(record["name"] for record in records):
+    control_columns = " Paired throughput | Baseline spread |" if args.baseline_control else ""
+    print("\n| Case | Baseline ops/s | Candidate ops/s | Throughput | User CPU |" + control_columns)
+    print("|---|---:|---:|---:|---:|" + ("---:|---:|" if args.baseline_control else ""))
+    printed = set()
+    for record in records:
+        case, name = record["case"], record["name"]
+        if name in printed:
+            continue
+        printed.add(name)
         medians = {}
+        measurements = {}
         for build in ("baseline", "candidate"):
-            matching = [record for record in records if record["name"] == name and record["build"] == build]
+            matching = [row for row in records if row["case"] == case and
+                        row["name"] == name and row["build"] == build]
+            measurements[build] = [row["ops"] for row in matching]
             medians[build] = {metric: statistics.median(record[metric] for record in matching)
                               for metric in ("ops", "user")}
         old, new = medians["baseline"], medians["candidate"]
         cpu = f"{(new['user'] / old['user'] - 1) * 100:+.1f}%" if old["user"] else "n/a"
+        control = ""
+        if args.baseline_control:
+            repeated = [row["ops"] for row in records if row["case"] == case and
+                        row["name"] == name and row["build"] == "control"]
+            pairs = [(first + second) / 2 for first, second in zip(measurements["baseline"], repeated)]
+            change = statistics.median(candidate / reference - 1 for candidate, reference in
+                                       zip(measurements["candidate"], pairs))
+            spread = statistics.median(abs(first - second) / reference for first, second, reference in
+                                       zip(measurements["baseline"], repeated, pairs))
+            control = f" {change * 100:+.1f}% | {spread * 100:.1f}% |"
         print(f"| {name} | {old['ops']:.0f} | {new['ops']:.0f} | "
-              f"{(new['ops'] / old['ops'] - 1) * 100:+.1f}% | {cpu} |")
+              f"{(new['ops'] / old['ops'] - 1) * 100:+.1f}% | {cpu} |{control}")
 
 
 if __name__ == "__main__":

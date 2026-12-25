@@ -14,9 +14,11 @@
 #include <cstring>
 #include <deque>
 #include <future>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <typeinfo>
 
 namespace chhttp::detail {
 
@@ -60,8 +62,11 @@ public:
   void clear() noexcept {
     offset_ = 0;
     // Large WebSocket frames must not pin their entire allocation while idle.
-    if (storage_.capacity() > 64 * 1024) std::string{}.swap(storage_);
+    if (storage_.capacity() > reuse_limit) std::string{}.swap(storage_);
     else storage_.clear();
+  }
+  [[nodiscard]] bool large_for_idle() const noexcept {
+    return storage_.capacity() > 4 * 1024;
   }
   void append(std::string bytes) {
     if (empty()) {
@@ -86,7 +91,47 @@ public:
     storage_.append(bytes);
   }
 
+  // A large data frame can take ownership of its receive storage. Keep
+  // growing geometrically until the payload is within one doubling.
+  // On a split at the frame boundary, copy only the next frame's prefix
+  // into a new buffer instead of growing the completed frame again.
+  bool append_frame(std::string_view bytes, std::size_t frame_size, std::string &frame) {
+    const auto capacity = storage_.capacity();
+    if (frame_size > reuse_limit && bytes.size() > capacity - size() &&
+        frame_size <= 2 * capacity + 14) {
+      if (offset_ != 0) {
+        storage_.erase(0, offset_);
+        offset_ = 0;
+      }
+      if (fits_frame(frame_size) && frame.empty()) {
+        const auto needed = frame_size - size();
+        storage_.append(bytes.substr(0, needed));
+        storage_.swap(frame);
+        storage_.append(bytes.substr(needed));
+        return true;
+      }
+      storage_.reserve(std::max(frame_size, size() + bytes.size()));
+    }
+    append_view(bytes);
+    return false;
+  }
+
+  // Hand off storage that clear() would discard. Keep coalesced frames
+  // and avoid pinning excess capacity in the returned message.
+  bool detach_frame(std::string &frame, std::size_t frame_size) noexcept {
+    if (size() != frame_size || !fits_frame(frame_size) || !frame.empty())
+      return false;
+    storage_.swap(frame);
+    offset_ = 0;
+    return true;
+  }
+
 private:
+  static constexpr std::size_t reuse_limit = 64 * 1024;
+  bool fits_frame(std::size_t frame_size) const noexcept {
+    return frame_size > reuse_limit && storage_.capacity() >= frame_size &&
+           storage_.capacity() - frame_size <= frame_size / 1024;
+  }
   std::string storage_;
   std::size_t offset_{0};
 };
@@ -120,6 +165,7 @@ struct ParsedUrl {
 
 Result<ParsedUrl> parse_url(std::string_view input, std::string_view base = {});
 Result<ParsedUrl> parse_url_from_base(std::string_view input, const ParsedUrl &base);
+Result<ParsedUrl> parse_owned_url_from_base(std::string input, const ParsedUrl &base);
 bool iequals(std::string_view lhs, std::string_view rhs) noexcept;
 bool istarts_with(std::string_view value, std::string_view prefix) noexcept;
 std::string lower(std::string_view value);
@@ -237,9 +283,9 @@ private:
   uv_loop_t loop_{};
   uv_async_t async_{};
   std::mutex queue_mutex_;
-  std::deque<std::function<void()>> queue_;
+  std::vector<std::function<void()>> queue_;
   // Loop-thread-only scratch for the batch currently being drained.
-  std::deque<std::function<void()>> drain_scratch_;
+  std::vector<std::function<void()>> drain_scratch_;
   std::thread thread_;
   std::thread::id thread_id_{};
   std::promise<void> ready_;
@@ -284,6 +330,8 @@ SSL_CTX *create_server_tls_context(const TlsServerOptions &options,
                                    ErrorInfo &error);
 #endif
 
+struct WriteAwaiter;
+
 class Connection : public std::enable_shared_from_this<Connection> {
 public:
   // A received byte range that owns its storage. The transport hands over the
@@ -292,7 +340,11 @@ public:
   class ReadChunk {
   public:
     ReadChunk() = default;
-    ReadChunk(std::unique_ptr<char[]> storage, std::size_t size)
+    struct Release {
+      void operator()(char *bytes) const noexcept;
+    };
+    using Storage = std::unique_ptr<char[], Release>;
+    ReadChunk(Storage storage, std::size_t size)
         : storage_(std::move(storage)), size_(size) {}
     ReadChunk(ReadChunk &&) noexcept = default;
     ReadChunk &operator=(ReadChunk &&) noexcept = default;
@@ -327,7 +379,7 @@ public:
     bool eof{false};
 
   private:
-    std::unique_ptr<char[]> storage_;
+    Storage storage_;
     std::size_t size_{0};
   };
 
@@ -348,27 +400,105 @@ public:
   Task<ErrorInfo> handshake(std::chrono::milliseconds timeout);
 #endif
 
-  Task<Result<ReadChunk>> read(std::chrono::milliseconds timeout);
+  Task<Result<ReadChunk>> read(std::chrono::milliseconds timeout,
+                               bool short_lived = false,
+                               const std::function<bool()> *cancelled = nullptr);
   Task<ErrorInfo> write(std::string data, std::chrono::milliseconds timeout);
+  // Caller keeps the bytes alive and immutable until this task completes.
+  Task<ErrorInfo> write_buffered(std::string_view data,
+                                 std::chrono::milliseconds timeout);
+  // An empty awaiter represents a completed, successful transport write.
+  // Borrow the caller's bytes through await_resume, including on retries.
+  struct BufferedWrite : Task<ErrorInfo>::Awaiter {
+    BufferedWrite() = default;
+    BufferedWrite(Task<ErrorInfo> pending)
+        : Awaiter(std::move(pending).operator co_await()) {}
+    ErrorInfo await_resume() {
+      return frame ? Awaiter::await_resume() : ErrorInfo{};
+    }
+  };
+  BufferedWrite start_write(std::string_view data, std::chrono::milliseconds timeout);
+  struct TlsWriteResult {
+    int error;
+    long code;
+  };
+  template <class Bytes>
+  Task<ErrorInfo> write_impl(Bytes data, std::chrono::milliseconds timeout,
+                            std::optional<TlsWriteResult> submitted = std::nullopt);
   ErrorInfo set_no_delay(bool enabled);
   void close();
   [[nodiscard]] bool open() const noexcept;
   [[nodiscard]] bool secure() const noexcept;
+  [[nodiscard]] bool on_loop_thread() const noexcept { return runtime_->on_loop_thread(); }
   [[nodiscard]] std::string remote_address() const;
   [[nodiscard]] std::uint16_t remote_port() const noexcept;
   [[nodiscard]] std::shared_ptr<Runtime> runtime() const { return runtime_; }
 
 public: // Internal transport implementation; not exposed by the public API.
   explicit Connection(std::shared_ptr<Runtime> runtime);
-  struct PendingRead;
-  struct PendingWrite;
+  struct PendingRead {
+    std::shared_ptr<Connection> connection;
+    std::chrono::milliseconds timeout;
+    std::coroutine_handle<> continuation;
+    Result<ReadChunk> *completion{nullptr};
+    bool short_lived{false};
+    int start_error{0};
+    bool concurrent{false};
+
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<> handle);
+    bool start();
+    Result<ReadChunk> await_resume();
+  };
+
+  // Synchronous consumers return their input block before resuming the caller.
+  template <class Consumer> struct ImmediateRead : PendingRead {
+    Consumer consume;
+    const std::function<bool()> *cancelled;
+
+    bool await_ready() const { return cancelled && *cancelled && (*cancelled)(); }
+    bool await_suspend(std::coroutine_handle<> handle) {
+      short_lived = true;
+      return PendingRead::await_suspend(handle);
+    }
+
+    // Return false on EOF. Like checked_read, preserve a socket timeout
+    // even if the request was cancelled while waiting for it.
+    Result<bool> await_resume() {
+      if (completion && !*completion && completion->error().code == Error::timeout)
+        return completion->error();
+      // Skipping await_suspend means cancellation was already requested.
+      if (!short_lived || (cancelled && *cancelled && (*cancelled)()))
+        return ErrorInfo{Error::cancelled, "Request cancelled"};
+      auto result = PendingRead::await_resume();
+      if (!result) return result.error();
+      if (result->eof) return false;
+      return consume(result->view());
+    }
+  };
+
+  template <class Consumer>
+  auto read_immediate(std::chrono::milliseconds timeout, Consumer consume,
+                      const std::function<bool()> *cancelled = nullptr) {
+    return ImmediateRead<Consumer>{{shared_from_this(), timeout, {}},
+                                   std::move(consume), cancelled};
+  }
+
+  auto read_into(ReadBuffer &buffer, std::chrono::milliseconds timeout,
+                 const std::function<bool()> *cancelled = nullptr) {
+    return read_immediate(timeout, [&buffer](std::string_view bytes) {
+      buffer.append_view(bytes);
+      return true;
+    }, cancelled);
+  }
+
   struct PendingConnect;
 
-  Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout);
+  Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout,
+                                   bool short_lived = false);
   void close_on_loop();
   void finish_connect(Result<std::shared_ptr<Connection>> result);
   void finish_read(Result<ReadChunk> result);
-  void finish_write(ErrorInfo error);
 
   static void allocate(uv_handle_t *, std::size_t, uv_buf_t *);
   static void read_callback(uv_stream_t *, ssize_t, const uv_buf_t *);
@@ -376,6 +506,12 @@ public: // Internal transport implementation; not exposed by the public API.
   static void close_callback(uv_handle_t *);
   static void read_timeout(uv_timer_t *);
   static void write_timeout(uv_timer_t *);
+
+  // The HTTP input stays with the socket while its client lease moves between
+  // the pool and requests. All access, including idle cleanup, is on the loop.
+  ReadBuffer http_input;
+  void schedule_http_cleanup();
+  void cancel_http_cleanup();
 
   std::shared_ptr<Runtime> runtime_;
   std::shared_ptr<Connection> self_keep_;
@@ -387,29 +523,88 @@ public: // Internal transport implementation; not exposed by the public API.
   bool write_timer_initialized_{false};
   bool closing_{false};
   std::atomic_bool open_{false};
-  bool read_started_{false};
-  // Bound consecutive immediate writes so streaming producers still yield to
-  // timers, cancellation and other connections even when the socket stays ready.
-  unsigned immediate_writes_{0};
-  int closing_handles_{0};
+  // Server shutdown closes idle sockets before draining active handlers.
+  std::atomic_bool in_request_{false};
+  bool cleanup_scheduled_{false};
+#ifdef CHHTTP_HAS_TLS
+  bool tls_server_{false};
+#endif
+  // Slot in exactly one client or server list, protected by its mutex.
+  std::size_t active_index_{0};
   std::shared_ptr<PendingConnect> pending_connect_;
-  std::shared_ptr<PendingRead> pending_read_;
-  std::shared_ptr<PendingWrite> pending_write_;
+  PendingRead *pending_read_{nullptr};
+  WriteAwaiter *pending_write_{nullptr};
   std::string remote_address_;
   std::uint16_t remote_port_{0};
+  // Small writes yield after 64 successes to let the loop run timers and I/O.
+  std::uint16_t immediate_writes_{0};
+  int closing_handles_{0};
 
 #ifdef CHHTTP_HAS_TLS
-  // A TLS reader may suspend while the peer is idle. Keep its scratch block
-  // outside the coroutine frame and allocate it only when TLS is enabled.
   static constexpr std::size_t tls_scratch_size = 16 * 1024;
   SSL *ssl_{nullptr};
-  bool tls_server_{false};
-  std::unique_ptr<char[]> tls_read_scratch_;
-  [[nodiscard]] char *tls_read_scratch() noexcept {
-    return tls_read_scratch_.get();
-  }
-  Task<ErrorInfo> flush_tls(std::chrono::milliseconds timeout);
+  auto read_tls_input(std::chrono::milliseconds timeout, Error phase);
+  TlsWriteResult submit_tls(std::string_view &input);
+  bool try_flush_tls(ErrorInfo &error, bool &skip_probe);
+  Task<ErrorInfo> flush_tls(std::chrono::milliseconds timeout,
+                            bool skip_probe = false);
 #endif
+};
+
+// The owner holds its list mutex. A removal moves at most one connection
+// and preserves every other slot, even during a burst of disconnects.
+using ActiveConnections = std::vector<std::shared_ptr<Connection>>;
+inline void add_active(ActiveConnections &list, const std::shared_ptr<Connection> &connection) {
+  connection->active_index_ = list.size();
+  list.push_back(connection);
+}
+
+inline void remove_active(ActiveConnections &list, const Connection &connection) {
+  const auto index = connection.active_index_;
+  if (index != list.size() - 1) {
+    list[index] = std::move(list.back());
+    list[index]->active_index_ = index;
+  }
+  list.pop_back();
+}
+
+struct WriteAwaiter {
+  // A queued TLS fallback already owns the unsent suffix, starting at zero.
+  // Otherwise the offset remains unset until the synchronous probe runs.
+  static constexpr auto unprobed = (std::numeric_limits<std::size_t>::max)();
+
+  WriteAwaiter(Connection *value_connection, std::string_view value_data,
+               std::chrono::milliseconds value_timeout, bool skip_probe = false)
+      : connection(value_connection), data(value_data), timeout(value_timeout),
+        offset(skip_probe ? 0 : unprobed) {}
+
+  WriteAwaiter(Connection *connection, std::string_view head, std::string_view body,
+               std::chrono::milliseconds timeout)
+      : WriteAwaiter(connection, head, timeout) {
+    tail = body;
+  }
+
+  // The coroutine owns the bytes and this state until the write callback,
+  // including when closing the socket cancels a queued write.
+  Connection *connection;
+  std::string_view data;
+  std::string_view tail;
+  std::shared_ptr<Connection> owner;
+  std::chrono::milliseconds timeout;
+  std::unique_ptr<uv_write_t> request;
+  std::coroutine_handle<> continuation;
+  ErrorInfo result;
+  std::size_t offset;
+  std::array<char, 7> chunk_header;
+  unsigned char chunk_header_size{0};
+
+  // Only large blocks already destined for the write queue use three buffers.
+  static constexpr std::size_t chunk_threshold = 16 * 1024;
+  void queue_chunk();
+  bool await_ready();
+  bool await_suspend(std::coroutine_handle<> handle);
+  bool start();
+  ErrorInfo await_resume() { return std::move(result); }
 };
 
 class Listener : public std::enable_shared_from_this<Listener> {
@@ -468,6 +663,14 @@ struct RequestHeadResult {
   RequestBodyState body;
 };
 
+// An empty view requests more data. A complete head aliases the input
+// until it is consumed or modified. Keep the cursor across partial reads.
+Result<std::string_view> poll_head_bytes(const ReadBuffer &buffer,
+                                         std::size_t limit, std::size_t &start);
+Result<RequestHeadResult> parse_request_head(ReadBuffer &buffer,
+                                            std::string_view bytes,
+                                            bool duplicate_headers);
+
 // `duplicate_headers` mirrors the parsed fields onto `Request::headers`. Callers
 // that go on to take ownership of `RequestBodyState::headers` can pass false and
 // avoid a second copy of every field.
@@ -475,6 +678,9 @@ Task<Result<RequestHeadResult>>
 read_request_head(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, const HttpReadOptions &options,
                   bool duplicate_headers = true);
+// For a complete, fixed-length body with synchronous delivery.
+Result<std::string> read_buffered_body(ReadBuffer &buffer, std::optional<std::uint64_t> length,
+                                       const HttpReadOptions &options);
 Task<Result<std::string>>
 read_request_body(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, RequestBodyState &state,
@@ -502,6 +708,18 @@ write_response_head(const std::shared_ptr<Connection> &connection,
 Task<ErrorInfo> write_chunk(const std::shared_ptr<Connection> &connection,
                             std::string_view data,
                             std::chrono::milliseconds timeout);
+// Optional internal fast path. A borrowed view is valid only until the
+// function returns, even if the returned task is still pending.
+struct SmallStreamSink : StreamWriter::Sink {
+  // Only the built-in response sink opts in. Match its exact type so that
+  // user-defined sinks need no hierarchy walk and keep the original ABI.
+  static inline constinit std::atomic<const std::type_info *> response_type{nullptr};
+  static constexpr std::size_t limit = 1024;
+  virtual Task<bool> write_small(std::string_view data) = 0;
+};
+
+// Prefix and terminate one nonempty producer block of at most 64 KiB.
+void frame_stream_chunk(std::string &data);
 Task<ErrorInfo> write_stream_chunk(const std::shared_ptr<Connection> &connection,
                                    std::string &data,
                                    std::chrono::milliseconds timeout);

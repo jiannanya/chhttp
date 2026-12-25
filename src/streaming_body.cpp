@@ -66,53 +66,54 @@ private:
 };
 
 struct FileIoAwaiter {
-  struct State {
-    uv_work_t request{};
-    std::coroutine_handle<> continuation{};
-    std::shared_ptr<detail::Runtime> runtime;
-    std::shared_ptr<State> self_keep;
-    std::function<void()> operation;
-    std::exception_ptr exception;
-    void execute() noexcept {
-      try {
-        operation();
-      } catch (...) {
-        exception = std::current_exception();
-      }
-    }
-  };
+  explicit FileIoAwaiter(std::function<void()> &operation) : operation(operation) {}
 
-  std::shared_ptr<State> state;
+  std::function<void()> &operation;
+  uv_work_t request{};
+  std::coroutine_handle<> continuation{};
+  std::shared_ptr<detail::Runtime> runtime;
+  std::exception_ptr exception{};
+
+  void execute() noexcept {
+    try {
+      operation();
+    } catch (...) {
+      exception = std::current_exception();
+    }
+  }
+
   bool await_ready() const noexcept { return false; }
-  bool await_suspend(std::coroutine_handle<> continuation) {
-    state->continuation = continuation;
-    if (state->runtime) {
+  bool await_suspend(std::coroutine_handle<> handle) {
+    if (auto *owner = detail::current_runtime()) {
       // A uv request keeps the loop alive until its completion callback runs,
       // including while Runtime::stop closes the general-purpose post queue.
-      state->request.data = state.get();
-      state->self_keep = state;
-      const int status = uv_queue_work(state->runtime->loop(), &state->request,
+      // The running Task owns the awaiter until that callback resumes it.
+      runtime = owner->shared_from_this();
+      continuation = handle;
+      request.data = this;
+      const int status = uv_queue_work(runtime->loop(), &request,
           [](uv_work_t *request) {
-            static_cast<State *>(request->data)->execute();
+            static_cast<FileIoAwaiter *>(request->data)->execute();
           }, [](uv_work_t *request, int) {
-            auto completed = std::move(static_cast<State *>(request->data)->self_keep);
-            completed->continuation.resume();
+            auto *awaiter = static_cast<FileIoAwaiter *>(request->data);
+            auto runtime = std::move(awaiter->runtime);
+            auto handle = awaiter->continuation;
+            handle.resume();
           });
       if (status != 0) {
-        state->self_keep.reset();
-        state->exception = std::make_exception_ptr(std::runtime_error(uv_strerror(status)));
+        exception = std::make_exception_ptr(std::runtime_error(uv_strerror(status)));
         return false;
       }
     } else {
-      FileIoPool::instance().submit([state = state] {
-        state->execute();
-        state->continuation.resume();
+      FileIoPool::instance().submit([this, handle] {
+        execute();
+        handle.resume();
       });
     }
     return true;
   }
   void await_resume() {
-    if (state->exception) std::rethrow_exception(state->exception);
+    if (exception) std::rethrow_exception(exception);
   }
 };
 
@@ -193,6 +194,8 @@ std::string quote_parameter(std::string_view value) {
 
 Result<MultipartPart> parse_part_head(std::string_view input) {
   MultipartPart part;
+  if (!input.empty() && input.size() <= 4096)
+    part.headers.reserve(1 + static_cast<std::size_t>(std::count(input.begin(), input.end(), '\n')));
   std::size_t dispositions = 0;
   std::size_t content_types = 0;
   std::size_t cursor = 0;
@@ -304,6 +307,31 @@ std::string json_escape(std::string_view value) {
   }
   output.resize(size);
   auto *out = output.data();
+  // Mixed text can emit four one- or two-byte codes with independent
+  // lookups. The next store overwrites each literal's padding byte. Leave
+  // at least one input byte for the tail so even the last store fits.
+  static constexpr auto pairs = [] {
+    std::array<std::array<char, 2>, 256> table{};
+    for (unsigned i = 0; i < table.size(); ++i)
+      table[i] = {short_escape[i] ? '\\' : static_cast<char>(i), short_escape[i]};
+    return table;
+  }();
+  // Heavily escaped text is cheaper in the scalar loop. It also handles
+  // any remaining input once a six-byte Unicode escape is encountered.
+  if (size - value.size() < value.size()) {
+    while (value.size() > 4) {
+      const auto *p = reinterpret_cast<const unsigned char *>(value.data());
+      const auto a = escape_extra[p[0]], b = escape_extra[p[1]];
+      const auto c = escape_extra[p[2]], d = escape_extra[p[3]];
+      if ((a | b | c | d) > 1) break;
+      std::memcpy(out, pairs[p[0]].data(), 2);
+      std::memcpy(out + 1 + a, pairs[p[1]].data(), 2);
+      std::memcpy(out + 2 + a + b, pairs[p[2]].data(), 2);
+      std::memcpy(out + 3 + a + b + c, pairs[p[3]].data(), 2);
+      out += 4 + a + b + c + d;
+      value.remove_prefix(4);
+    }
+  }
   for (const unsigned char ch : value) {
     if (const auto escaped = short_escape[ch]) {
       *out++ = '\\';
@@ -323,11 +351,7 @@ std::string json_escape(std::string_view value) {
 } // namespace
 
 Task<void> detail::run_file_io(std::function<void()> operation) {
-  auto state = std::make_shared<FileIoAwaiter::State>();
-  state->operation = std::move(operation);
-  if (auto *runtime = current_runtime())
-    state->runtime = runtime->shared_from_this();
-  co_await FileIoAwaiter{std::move(state)};
+  co_await FileIoAwaiter{operation};
 }
 
 Result<void> Request::set_file_body(std::filesystem::path file_path,
@@ -745,75 +769,89 @@ public:
   Result<std::vector<MultipartEvent>> feed(std::string_view input) {
     if (error) return error;
     std::vector<MultipartEvent> events;
-    // Bound parser storage independently of the caller's input size. Events
-    // own their payload; only incomplete headers/boundaries remain buffered.
+    // Events own their bytes. Only incomplete headers and boundaries need
+    // storage between calls.
     while (!input.empty() && state != State::complete) {
       const auto count = std::min<std::size_t>(input.size(), 64 * 1024);
-      buffer.append_view(input.substr(0, count));
+      auto bytes = input.substr(0, count);
       input.remove_prefix(count);
-      if (auto failed = parse_available(events)) return failed;
+      const auto prefix = buffer.view();
+      // In the body, a prefix without CR cannot start a delimiter across the
+      // join. Emit it with the incoming payload and search the borrowed span.
+      if (prefix.empty() || (state == State::body && count >= 1024 &&
+                             prefix.find('\r') == std::string_view::npos)) {
+        if (auto failed = parse_available(bytes, events, prefix)) return failed;
+        buffer.clear();
+        if (!bytes.empty()) buffer.append_view(bytes);
+      } else {
+        buffer.append_view(bytes);
+        bytes = buffer.view();
+        const auto size = bytes.size();
+        if (auto failed = parse_available(bytes, events)) return failed;
+        buffer.consume(size - bytes.size());
+      }
     }
     return events;
   }
 
-  ErrorInfo parse_available(std::vector<MultipartEvent> &events) {
+  ErrorInfo parse_available(std::string_view &bytes,
+                            std::vector<MultipartEvent> &events,
+                            std::string_view body_prefix = {}) {
     for (;;) {
-      const auto previous_size = buffer.size();
-      const auto previous_state = state;
       if (state == State::first_boundary) {
-        auto position = buffer.find(first_marker, search_from);
-        while (position != std::string::npos && position != 0 &&
-               (position < 2 || buffer.view().substr(position - 2, 2) != "\r\n"))
-          position = buffer.find(first_marker, position + 1);
-        if (position == std::string::npos) {
+        auto position = bytes.find(first_marker, search_from);
+        while (position != std::string_view::npos && position != 0 &&
+               (position < 2 || bytes.substr(position - 2, 2) != "\r\n"))
+          position = bytes.find(first_marker, position + 1);
+        if (position == std::string_view::npos) {
           const auto keep = first_marker.size() + 2;
-          if (buffer.size() > options.max_header_size &&
-              buffer.size() - options.max_header_size > keep)
+          if (bytes.size() > options.max_header_size &&
+              bytes.size() - options.max_header_size > keep)
             return fail("Multipart preamble exceeds configured limit");
-          search_from = buffer.size() >= first_marker.size()
-                            ? buffer.size() - first_marker.size() + 1 : 0;
+          search_from = bytes.size() >= first_marker.size()
+                            ? bytes.size() - first_marker.size() + 1 : 0;
           break;
         }
         if (position > options.max_header_size)
           return fail("Multipart preamble exceeds configured limit");
         const auto suffix = position + first_marker.size();
-        if (buffer.size() < suffix + 2) {
+        if (bytes.size() < suffix + 2) {
           search_from = position;
           break;
         }
-        const auto ending = buffer.view().substr(suffix, 2);
+        const auto ending = bytes.substr(suffix, 2);
         if (ending != "\r\n" && ending != "--") {
           // Keep the original preamble origin for both line-start validation
           // and its cumulative size limit, even across false candidates.
           search_from = position + 1;
           continue;
         }
-        buffer.consume(suffix);
+        bytes.remove_prefix(suffix);
         search_from = 0;
         state = State::boundary_suffix;
       } else if (state == State::boundary_suffix) {
-        if (buffer.size() < 2) break;
-        if (buffer.view().starts_with("--")) {
-          buffer.consume(2);
+        if (bytes.size() < 2) break;
+        if (bytes.starts_with("--")) {
+          bytes.remove_prefix(2);
           state = State::complete;
-        } else if (buffer.view().starts_with("\r\n")) {
-          buffer.consume(2);
+        } else if (bytes.starts_with("\r\n")) {
+          bytes.remove_prefix(2);
           state = State::headers;
         } else {
           return fail("Malformed multipart delimiter suffix");
         }
       } else if (state == State::headers) {
-        const auto end = buffer.find("\r\n\r\n", search_from);
-        if (end == std::string::npos) {
-          if (buffer.size() > options.max_header_size &&
-              buffer.size() - options.max_header_size > 3)
+        const auto end = bytes.find("\r\n\r\n", search_from);
+        if (end == std::string_view::npos) {
+          if (bytes.size() > options.max_header_size &&
+              bytes.size() - options.max_header_size > 3)
             return fail("Multipart part headers exceed configured limit");
-          search_from = buffer.size() > 3 ? buffer.size() - 3 : 0;
+          search_from = bytes.size() > 3 ? bytes.size() - 3 : 0;
           break;
         }
         if (end > options.max_header_size)
           return fail("Multipart part headers exceed configured limit");
-        auto parsed = parse_part_head(buffer.view().substr(0, end));
+        auto parsed = parse_part_head(bytes.substr(0, end));
         if (!parsed) return fail(parsed.error().message);
         if (part_count >= options.max_parts)
           return fail("Too many multipart parts");
@@ -822,41 +860,46 @@ public:
         events.push_back({MultipartEventType::part_begin, part_count,
                           current, {}});
         ++part_count;
-        buffer.consume(end + 4);
+        bytes.remove_prefix(end + 4);
         search_from = 0;
         state = State::body;
       } else if (state == State::body) {
-        auto position = buffer.find(delimiter);
-        if (position != std::string::npos) {
+        const auto emit = [&](std::size_t count) {
+          if (!emit_data(events, body_prefix, bytes.substr(0, count))) return false;
+          body_prefix = {};
+          return true;
+        };
+        auto position = bytes.find(delimiter);
+        if (position != std::string_view::npos) {
           const auto suffix = position + delimiter.size();
-          if (buffer.size() < suffix + 2) {
-            if (!emit_data(events, position)) return error;
-            buffer.consume(position);
+          if (bytes.size() < suffix + 2) {
+            if (!emit(position)) return error;
+            bytes.remove_prefix(position);
             break;
           }
-          const auto ending = buffer.view().substr(suffix, 2);
+          const auto ending = bytes.substr(suffix, 2);
           if (ending != "\r\n" && ending != "--") {
-            if (!emit_data(events, position + 2)) return error;
-            buffer.consume(position + 2);
+            if (!emit(position + 2)) return error;
+            bytes.remove_prefix(position + 2);
             continue;
           }
-          if (!emit_data(events, position)) return error;
+          if (!emit(position)) return error;
           events.push_back({MultipartEventType::part_end, part_count - 1,
                             std::move(current), {}});
-          buffer.consume(suffix);
+          bytes.remove_prefix(suffix);
           state = State::boundary_suffix;
         } else {
           const auto keep = delimiter.size() + 1;
-          if (buffer.size() <= keep) break;
-          const auto count = buffer.size() - keep;
-          if (!emit_data(events, count)) return error;
-          buffer.consume(count);
+          if (bytes.size() <= keep) break;
+          const auto count = bytes.size() - keep;
+          if (!emit(count)) return error;
+          bytes.remove_prefix(count);
+          break;
         }
       } else {
-        buffer.clear();
+        bytes = {};
         break;
       }
-      if (previous_size == buffer.size() && previous_state == state) break;
     }
     return {};
   }
@@ -875,7 +918,9 @@ public:
     return error;
   }
 
-  bool emit_data(std::vector<MultipartEvent> &events, std::size_t count) {
+  bool emit_data(std::vector<MultipartEvent> &events, std::string_view prefix,
+                 std::string_view bytes) {
+    const auto count = prefix.size() + bytes.size();
     if (count == 0) return true;
     if (count > options.max_part_size ||
         current_size > options.max_part_size - count) {
@@ -891,8 +936,14 @@ public:
     }
     current_size += count;
     total_size += count;
-    events.push_back({MultipartEventType::part_data, part_count - 1, {},
-                      buffer.substr(0, count)});
+    auto data = prefix.empty() ? std::string(bytes) : std::string{};
+    if (!prefix.empty()) {
+      data.reserve(count);
+      data.append(prefix);
+      data.append(bytes);
+    }
+    events.push_back({MultipartEventType::part_data, part_count - 1,
+                      {}, std::move(data)});
     return true;
   }
 
@@ -1103,21 +1154,62 @@ std::string Base64Encoder::update(std::span<const std::byte> data) {
     return std::string(encoded, sizeof(encoded));
   };
   if (data.size() == 1) {
-    pending_[pending_size_++] = data.front();
-    if (pending_size_ < 3) return {};
+    if (pending_size_ < 2) {
+      pending_[pending_size_++] = data.front();
+      return {};
+    }
+    const std::byte triple[]{pending_[0], pending_[1], data.front()};
     pending_size_ = 0;
-    return encode_one(pending_.data());
+    return encode_one(triple);
   }
+  if (data.size() == 3 && pending_size_ == 0)
+    return encode_one(data.data());
   const auto groups = data.size() / 3 + (data.size() % 3 + pending_size_) / 3;
   if (groups == 0) {
-    for (auto byte : data) pending_[pending_size_++] = byte;
+    // Single bytes were handled above. Only an empty span or a pair
+    // with no carry can reach this point.
+    if (!data.empty()) {
+      pending_[0] = data[0];
+      pending_[1] = data[1];
+      pending_size_ = 2;
+    }
     return {};
   }
-  if (groups == 1 && pending_size_ == 0) {
-    pending_size_ = data.size() - 3;
-    if (pending_size_ != 0) pending_[0] = data[3];
-    if (pending_size_ == 2) pending_[1] = data[4];
-    return encode_one(data.data());
+  // Construct short results directly from one or two complete quartets.
+  // Only the first triple can span two updates. Save the next carry after
+  // reading the previous one, even when the input ends on a group boundary.
+  if (groups == 1) {
+    if (pending_size_ == 0) {
+      pending_size_ = data.size() - 3;
+      if (pending_size_ != 0) pending_[0] = data[3];
+      if (pending_size_ == 2) pending_[1] = data[4];
+      return encode_one(data.data());
+    }
+    const auto needed = 3 - pending_size_;
+    const std::byte triple[]{pending_[0], needed == 2 ? data[0] : pending_[1],
+                             data[needed - 1]};
+    pending_size_ = data.size() - needed;
+    if (pending_size_ != 0) pending_[0] = data[needed];
+    if (pending_size_ == 2) pending_[1] = data[needed + 1];
+    return encode_one(triple);
+  }
+  if (groups == 2) {
+    char encoded[8];
+    const auto needed = 3 - pending_size_;
+    if (pending_size_ == 0) {
+      detail::base64_encode_triple(reinterpret_cast<const char *>(data.data()), encoded);
+    } else {
+      const std::byte triple[]{pending_[0], needed == 2 ? data[0] : pending_[1],
+                               data[needed - 1]};
+      detail::base64_encode_triple(reinterpret_cast<const char *>(triple), encoded);
+    }
+    const auto *next = reinterpret_cast<const char *>(data.data() + needed);
+    detail::base64_encode_triple(next, encoded + 4);
+    const auto consumed = needed + 3;
+    pending_size_ = data.size() - consumed;
+    if (pending_size_ != 0) pending_[0] = data[consumed];
+    if (pending_size_ == 2) pending_[1] = data[consumed + 1];
+    return std::string(encoded, sizeof(encoded));
   }
   if (groups > std::string{}.max_size() / 4)
     throw std::length_error("Base64 output exceeds the string size limit");
@@ -1127,10 +1219,9 @@ std::string Base64Encoder::update(std::span<const std::byte> data) {
     // At least one triple is available. Fill only its missing one or two
     // bytes before encoding the remaining contiguous input.
     const auto needed = 3 - pending_size_;
-    if (needed == 2) pending_[1] = data.front();
-    pending_[2] = data[needed - 1];
-    detail::base64_encode_triple(reinterpret_cast<const char *>(pending_.data()),
-                                 destination);
+    const std::byte triple[]{pending_[0], needed == 2 ? data[0] : pending_[1],
+                             data[needed - 1]};
+    detail::base64_encode_triple(reinterpret_cast<const char *>(triple), destination);
     destination += 4;
     data = data.subspan(needed);
   }

@@ -600,15 +600,20 @@ avoids type-erased closures and coroutine frames on paths that never suspend.
 - Buffered and synchronous body consumers are fed without a coroutine frame per
   block, and a received block is delivered straight from the read chunk whenever
   no pipelined bytes are pending, which removes one full copy from large bodies.
-- The transport allocates each receive block with the read result as its owner
-  instead of copying through a shared per-runtime slab, so a completed read never
-  copies its payload; blocks are capped at 32 KiB because larger allocations are
-  disproportionately expensive on some platforms. Idle sockets retain no receive
-  buffer.
+- Short-lived reads can borrow one of two shared 32 KiB blocks. If both blocks
+  are busy, a read gets independent storage without waiting. An asynchronous
+  consumer can retain its input across suspension. TLS reads feed ciphertext
+  directly to OpenSSL and decrypt up to 16 KiB at a time.
+- Idle HTTP connections can release empty parser buffers larger than 4 KiB and
+  unused OpenSSL record buffers after 250 ms. Pipelined bytes stay available
+  for the next request. Cleanup leaves the configured read timeout unchanged.
 - Outgoing messages substitute framing fields while serializing the caller's
   field set in place, so a request or response no longer copies every header
   just to change `Connection`, `Content-Length` or `Transfer-Encoding`. A small
   buffered response body is coalesced with the head into one write.
+- Stream producers writing plain TCP blocks up to 64 KiB on the I/O loop can
+  await the transport directly. Queued writes own their bytes through completion
+  and keep the same timeout and fairness budget.
 - Static file responses are read from the filesystem pool in larger blocks and
   only the candidate path is canonicalised per request, because mount roots are
   canonicalised when they are registered.

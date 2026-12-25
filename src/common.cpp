@@ -115,6 +115,15 @@ Task<bool> failed_stream_operation(std::exception_ptr error = {}) {
 Task<bool> StreamWriter::write(std::string_view data) {
   try {
     if (!sink_) return failed_stream_operation();
+#ifdef __cpp_rtti
+    // Keep custom sinks and no-RTTI builds on the owning interface.
+    if (data.size() > std::string{}.capacity() && data.size() <= detail::SmallStreamSink::limit) {
+      const auto *type = detail::SmallStreamSink::response_type.load(std::memory_order_relaxed);
+      auto *sink = sink_.get();
+      if (type && &typeid(*sink) == type)
+        return static_cast<detail::SmallStreamSink *>(sink)->write_small(data);
+    }
+#endif
     // Sink takes ownership before returning its eager task. Forward that task
     // without allocating another coroutine for each producer write.
     return sink_->write(std::string(data));
@@ -194,23 +203,42 @@ bool Response::is_streaming() const noexcept {
   return static_cast<bool>(stream_handler_);
 }
 
-Task<Result<WebSocket::Message>> WebSocket::read() {
-  if (!channel_) {
-    co_return ErrorInfo{Error::websocket_closed, "WebSocket is not connected"};
+namespace {
+
+Task<Result<WebSocket::Message>> failed_websocket_read(std::exception_ptr error = {}) {
+  if (error) std::rethrow_exception(error);
+  co_return ErrorInfo{Error::websocket_closed, "WebSocket is not connected"};
+}
+
+Task<bool> send_websocket_message(WebSocket::Channel *channel,
+                                  std::string_view bytes, bool binary) {
+  try {
+    if (!channel) return failed_stream_operation();
+    // The channel owns the bytes before its task can suspend.
+    return channel->send(std::string(bytes), binary);
+  } catch (...) {
+    return failed_stream_operation(std::current_exception());
   }
-  co_return co_await channel_->read();
+}
+
+} // namespace
+
+Task<Result<WebSocket::Message>> WebSocket::read() {
+  try {
+    if (!channel_) return failed_websocket_read();
+    return channel_->read();
+  } catch (...) {
+    return failed_websocket_read(std::current_exception());
+  }
 }
 
 Task<bool> WebSocket::send_text(std::string_view data) {
-  if (!channel_) co_return false;
-  co_return co_await channel_->send(std::string(data), false);
+  return send_websocket_message(channel_.get(), data, false);
 }
 
-Task<bool>
-WebSocket::send_binary(std::span<const std::byte> data) {
-  if (!channel_) co_return false;
+Task<bool> WebSocket::send_binary(std::span<const std::byte> data) {
   const auto *ptr = reinterpret_cast<const char *>(data.data());
-  co_return co_await channel_->send(std::string(ptr, data.size()), true);
+  return send_websocket_message(channel_.get(), {ptr, data.size()}, true);
 }
 
 Task<void> WebSocket::ping(std::string_view data) {
@@ -339,18 +367,12 @@ std::string url_encode(std::string_view value, bool space_as_plus) {
 }
 
 namespace {
-bool has_url_escapes(std::string_view value, bool plus_as_space) {
-  return value.find('%') != std::string_view::npos ||
-         (plus_as_space && value.find('+') != std::string_view::npos);
-}
-
-// Decoding never grows the input. The caller sizes the destination once so
-// writing individual bytes needs no capacity check or terminator update.
+// Decoding never grows the input. The caller supplies a buffer at least as
+// large as the encoded bytes and uses the advanced pointer as the new end.
 const char *decode_url_escapes(std::string_view value, bool plus_as_space,
-                               std::string &output) {
+                               char *&out) {
   const char *input = value.data();
   const char *const end = input + value.size();
-  char *out = output.data();
   while (input != end) {
     const char ch = *input++;
     if (ch == '%') {
@@ -364,12 +386,18 @@ const char *decode_url_escapes(std::string_view value, bool plus_as_space,
       *out++ = plus_as_space && ch == '+' ? ' ' : ch;
     }
   }
-  output.resize(static_cast<std::size_t>(out - output.data()));
   return nullptr;
 }
 
 bool decode_query_field(std::string_view value, std::string &output,
                         bool escaped) {
+  std::array<char, 64> buffer;
+  if (escaped && value.size() <= buffer.size()) {
+    auto *end = buffer.data();
+    if (decode_url_escapes(value, true, end)) return false;
+    value = {buffer.data(), static_cast<std::size_t>(end - buffer.data())};
+    escaped = false;
+  }
   // Reserve the known bound explicitly to avoid geometric growth when a
   // field is just larger than the inline string storage.
   if (value.size() > output.capacity()) output.reserve(value.size());
@@ -378,7 +406,10 @@ bool decode_query_field(std::string_view value, std::string &output,
     return true;
   }
   output.resize(value.size());
-  return !decode_url_escapes(value, true, output);
+  auto *end = output.data();
+  if (decode_url_escapes(value, true, end)) return false;
+  output.resize(static_cast<std::size_t>(end - output.data()));
+  return true;
 }
 // Walk short fields once, recording which side of the first equals sign
 // requires decoding. Plain queries omit escape tracking entirely.
@@ -416,10 +447,25 @@ void append_short_query_fields(Params &result, std::string_view query) {
 } // namespace
 
 Result<std::string> url_decode(std::string_view value, bool plus_as_space) {
-  if (!has_url_escapes(value, plus_as_space)) return std::string(value);
+  if (value.find('%') == std::string_view::npos) {
+    const auto plus = plus_as_space ? value.find('+') : std::string_view::npos;
+    if (plus == std::string_view::npos) return std::string(value);
+    std::string output(value);
+    std::replace(output.data() + plus, output.data() + output.size(), '+', ' ');
+    return output;
+  }
+  std::array<char, 64> buffer;
+  if (value.size() <= buffer.size()) {
+    auto *end = buffer.data();
+    if (const auto *error = decode_url_escapes(value, plus_as_space, end))
+      return ErrorInfo{Error::invalid_url, error};
+    return std::string(buffer.data(), static_cast<std::size_t>(end - buffer.data()));
+  }
   std::string output(value.size(), '\0');
-  if (const char *error = decode_url_escapes(value, plus_as_space, output))
+  auto *end = output.data();
+  if (const auto *error = decode_url_escapes(value, plus_as_space, end))
     return ErrorInfo{Error::invalid_url, error};
+  output.resize(static_cast<std::size_t>(end - output.data()));
   return output;
 }
 
@@ -527,17 +573,29 @@ namespace {
 // quoted string is data, including when the preceding quote was escaped.
 std::optional<std::string_view> next_parameter(std::string_view &remaining) {
   if (remaining.empty()) return std::nullopt;
-  bool quoted = false;
   std::size_t end = 0;
-  for (; end < remaining.size(); ++end) {
-    const char ch = remaining[end];
-    if (quoted && ch == '\\' && end + 1 < remaining.size()) ++end;
-    else if (ch == '"') quoted = !quoted;
-    else if (ch == ';' && !quoted) break;
+  for (;;) {
+    const auto next = detail::find_byte_pair<';', '"'>(remaining.substr(end));
+    if (next == std::string_view::npos) {
+      end = remaining.size();
+      break;
+    }
+    end += next;
+    if (remaining[end] == ';') break;
+    ++end;
+    for (;;) {
+      const auto special = detail::find_byte_pair<'"', '\\'>(remaining.substr(end));
+      if (special == std::string_view::npos) {
+        remaining = {};
+        return std::nullopt;
+      }
+      end += special + 1;
+      if (remaining[end - 1] == '"') break;
+      if (end < remaining.size()) ++end;
+    }
   }
   const auto token = remaining.substr(0, end);
   remaining.remove_prefix(end + (end < remaining.size()));
-  if (quoted) return std::nullopt;
   return detail::trim_whitespace(token);
 }
 
@@ -631,6 +689,9 @@ Result<MultipartForm> parse_multipart(std::string_view body,
       return ErrorInfo{Error::multipart, "Incomplete multipart headers"};
     }
     MultipartPart part;
+    const auto fields = body.substr(begin, header_end - begin);
+    if (!fields.empty() && fields.size() <= 4096)
+      part.headers.reserve(1 + static_cast<std::size_t>(std::count(fields.begin(), fields.end(), '\n')));
     std::size_t line_start = begin;
     while (line_start < header_end) {
       const auto line_end = body.find("\r\n", line_start);
@@ -1401,7 +1462,8 @@ std::string remove_dot_segments(std::string_view path) {
   return output;
 }
 
-std::string resolve_target(std::string_view base_target, std::string_view reference) {
+std::string resolve_target(std::string_view base_target, std::string_view reference,
+                           std::string *owned = nullptr) {
   if (reference.empty()) return std::string(base_target);
   if (reference.front() == '?') {
     std::string target(base_target.substr(0, base_target.find('?')));
@@ -1411,8 +1473,14 @@ std::string resolve_target(std::string_view base_target, std::string_view refere
 
   const auto query = reference.find('?');
   const auto path = reference.substr(0, query);
-  if (path.front() == '/' && path.find("/.") == std::string_view::npos)
+  if (path.front() == '/' && path.find("/.") == std::string_view::npos) {
+    if (owned) {
+      // The reference is a prefix of the owned target after fragment removal.
+      owned->resize(reference.size());
+      return std::move(*owned);
+    }
     return std::string(reference);
+  }
 
   std::string target;
   if (path.front() != '/') {
@@ -1425,30 +1493,25 @@ std::string resolve_target(std::string_view base_target, std::string_view refere
   return target;
 }
 
-bool invalid_url_bytes(std::string_view value) noexcept {
-#if defined(__aarch64__) && defined(__ARM_NEON)
-  while (value.size() >= 16) {
-    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
-    const auto bad = vorrq_u8(vcleq_u8(bytes, vdupq_n_u8(0x20)),
-                              vceqq_u8(bytes, vdupq_n_u8(0x7f)));
-    if (vmaxvq_u8(bad)) return true;
-    value.remove_prefix(16);
-  }
-#endif
-  return std::ranges::any_of(value, [](unsigned char ch) { return ch <= 0x20 || ch == 0x7f; });
-}
-
-Result<ParsedUrl> relative_url(const ParsedUrl &base, std::string_view reference) {
+Result<ParsedUrl> relative_url(const ParsedUrl &base, std::string_view reference,
+                               std::string *owned = nullptr) {
   reference = reference.substr(0, reference.find('#'));
   if (reference.starts_with("//"))
     return parse_url(base.scheme + ":" + std::string(reference));
-  auto target = resolve_target(base.target, reference);
+  auto target = resolve_target(base.target, reference, owned);
   if (invalid_url_bytes(target))
     return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
   // A bracket inside a bracketed host can change meaning when serialized.
   // Reparse its wire form to preserve the canonical authority checks.
   if (base.host.starts_with('[')) return parse_url(base.origin() + target);
   return ParsedUrl{base.scheme, base.host, base.port, std::move(target), base.secure};
+}
+
+Result<ParsedUrl> resolve_from_base(std::string_view input, const ParsedUrl &base,
+                                   std::string *owned) {
+  if (has_url_scheme(input)) return parse_url(input);
+  if (base.host.starts_with('[')) return parse_url(input, base.origin() + base.target);
+  return relative_url(base, input, owned);
 }
 
 } // namespace
@@ -1474,12 +1537,15 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
     return ErrorInfo{Error::invalid_url, "Unsupported URL scheme: " + result.scheme};
   }
   const auto authority_begin = scheme_end + 3;
-  const auto target_begin = complete.find_first_of("/?#", authority_begin);
-  auto authority = complete.substr(
-      authority_begin, target_begin == std::string::npos
-                           ? std::string::npos
-                           : target_begin - authority_begin);
-  if (authority.empty() || authority.find('@') != std::string_view::npos)
+  // Find the authority boundary and reject userinfo in the same pass.
+  std::size_t target_begin = authority_begin;
+  while (target_begin < complete.size()) {
+    const char ch = complete[target_begin];
+    if (ch == '/' || ch == '?' || ch == '#' || ch == '@') break;
+    ++target_begin;
+  }
+  const auto authority = complete.substr(authority_begin, target_begin - authority_begin);
+  if (authority.empty() || (target_begin < complete.size() && complete[target_begin] == '@'))
     return ErrorInfo{Error::invalid_url, "URL has an invalid authority"};
   std::string_view port_text;
   if (authority.front() == '[') {
@@ -1519,7 +1585,7 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
   } else {
     result.port = result.secure ? 443 : 80;
   }
-  if (target_begin != std::string::npos && complete[target_begin] != '#') {
+  if (target_begin < complete.size() && complete[target_begin] != '#') {
     const auto fragment = complete.find('#', target_begin);
     result.target = complete.substr(target_begin, fragment == std::string::npos
                                                       ? std::string::npos
@@ -1531,9 +1597,11 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
 }
 
 Result<ParsedUrl> parse_url_from_base(std::string_view input, const ParsedUrl &base) {
-  if (has_url_scheme(input)) return parse_url(input);
-  if (base.host.starts_with('[')) return parse_url(input, base.origin() + base.target);
-  return relative_url(base, input);
+  return resolve_from_base(input, base, nullptr);
+}
+
+Result<ParsedUrl> parse_owned_url_from_base(std::string input, const ParsedUrl &base) {
+  return resolve_from_base(input, base, &input);
 }
 
 std::string ParsedUrl::authority() const {
@@ -1638,7 +1706,7 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
     const auto table = vld1q_u8_x4(
         reinterpret_cast<const std::uint8_t *>(base64_alphabet.data()));
     const auto sextet_mask = vdupq_n_u8(63);
-    for (std::size_t block = 0; block < blocks; block += lanes) {
+    const auto encode_block = [&](std::size_t block) {
       const auto input = vld3q_u8(
           reinterpret_cast<const std::uint8_t *>(value.data() + block * 3));
       const auto a = input.val[0], b = input.val[1], c = input.val[2];
@@ -1650,6 +1718,16 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
           vorrq_u8(vshlq_n_u8(b, 2), vshrq_n_u8(c, 6))));
       encoded.val[3] = vqtbl4q_u8(table, vandq_u8(sextet_mask, c));
       vst4q_u8(reinterpret_cast<std::uint8_t *>(output + block * 4), encoded);
+    };
+    for (std::size_t block = 0; block < blocks; block += lanes)
+      encode_block(block);
+    if (blocks * 3 == value.size()) return;
+    // For a long tail, repeat part of the last block instead of switching
+    // to scalar lookups. The final load and store end at the exact bounds.
+    const auto groups = value.size() / 3;
+    if (groups - blocks >= 6) {
+      encode_block(groups - lanes);
+      return;
     }
   }
 #else
@@ -1778,19 +1856,28 @@ Result<std::string> decode_base64_blocks(std::string_view value) {
                                          vsubq_u8(bytes, vdupq_n_u8(first)));
       return vqtbx1q_u8(low_result, high, vsubq_u8(bytes, vdupq_n_u8(second)));
     };
-    for (; bulk_size - offset >= 64; offset += 64) {
+    const auto decode_block = [&](std::size_t start) {
       const auto chars = vld4q_u8(
-          reinterpret_cast<const std::uint8_t *>(value.data() + offset));
+          reinterpret_cast<const std::uint8_t *>(value.data() + start));
       const auto a = lookup(chars.val[0]), b = lookup(chars.val[1]);
       const auto c = lookup(chars.val[2]), d = lookup(chars.val[3]);
-      if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) >= 64) break;
+      if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) >= 64) return false;
       uint8x16x3_t result;
       result.val[0] = vorrq_u8(vshlq_n_u8(a, 2), vshrq_n_u8(b, 4));
       result.val[1] = vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2));
       result.val[2] = vorrq_u8(vshlq_n_u8(c, 6), d);
-      vst3q_u8(reinterpret_cast<std::uint8_t *>(out), result);
-      out += 48;
+      vst3q_u8(reinterpret_cast<std::uint8_t *>(output.data() + start / 4 * 3), result);
+      return true;
+    };
+    for (; bulk_size - offset >= 64; offset += 64) {
+      if (!decode_block(offset)) break;
     }
+    // Repeat only validated quartets to cover a long suffix. Keep the
+    // scalar error and padding checks at the first unprocessed quartet.
+    const auto tail = bulk_size - offset;
+    if (offset && tail >= 24 && tail < 64 && decode_block(bulk_size - 64))
+      offset = bulk_size;
+    out += offset / 4 * 3;
   }
 #endif
   for (; offset < value.size(); offset += 4) {

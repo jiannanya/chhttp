@@ -5,13 +5,26 @@
 #include <openssl/x509v3.h>
 #endif
 
+#include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 
 namespace chhttp::detail {
 namespace {
 
 thread_local Runtime *active_runtime = nullptr;
+constexpr std::size_t read_block_size = 32 * 1024;
+
+// Keep scratch space bounded even when every client owns a separate loop.
+// Prefer the last successful slot to avoid moving hot buffers between cores.
+// A callback never waits for another reader to release a slot.
+struct ReadBlock {
+  alignas(128) std::atomic_flag busy{};
+  alignas(128) char data[read_block_size];
+};
+constinit ReadBlock read_blocks[2]{};
+thread_local unsigned preferred_block = 0;
 
 std::uint64_t timeout_ms(std::chrono::milliseconds value) {
   return static_cast<std::uint64_t>(std::max<std::int64_t>(1, value.count()));
@@ -62,10 +75,8 @@ void Runtime::async_callback(uv_async_t *handle) {
 }
 
 void Runtime::drain() {
-  // The loop thread owns the scratch buffer, so it is reused across deliveries
-  // instead of materialising (and immediately discarding) a fresh deque for
-  // every wake-up. Swapping only exchanges the internal maps, which stay
-  // allocated for the next batch.
+  // Swap whole batches under the lock and run them on the loop. Small
+  // batches reuse the two vectors without allocating on every wake-up.
   {
     std::lock_guard lock(queue_mutex_);
     std::swap(drain_scratch_, queue_);
@@ -76,7 +87,13 @@ void Runtime::drain() {
     } catch (...) {
     }
   }
-  drain_scratch_.clear();
+  // Bound the storage retained by each batch after a burst of remote posts.
+  // Destroy callbacks outside the lock, including on the release path.
+  constexpr std::size_t retained = 4096 / sizeof(std::function<void()>);
+  if (drain_scratch_.capacity() > retained)
+    decltype(drain_scratch_){}.swap(drain_scratch_);
+  else
+    drain_scratch_.clear();
 }
 
 void Runtime::stop() {
@@ -124,22 +141,47 @@ void stop_runtime(std::shared_ptr<Runtime> runtime) noexcept {
   }
 }
 
-struct Connection::PendingRead {
-  std::coroutine_handle<> continuation;
-  Result<ReadChunk> result{ErrorInfo{Error::internal, "Read not completed"}};
-  bool completed{false};
-};
+bool Connection::PendingRead::await_suspend(std::coroutine_handle<> handle) {
+  continuation = handle;
+  if (connection->runtime_->on_loop_thread()) return start();
+  auto runtime = connection->runtime_;
+  runtime->post([this, handle] {
+    if (!start()) handle.resume();
+  });
+  return true;
+}
 
-struct Connection::PendingWrite {
-  uv_write_t request{};
-  std::shared_ptr<PendingWrite> self_keep;
-  std::coroutine_handle<> continuation;
-  std::string data;
-  std::size_t offset{0};
-  ErrorInfo result{Error::internal, "Write not completed"};
-  bool completed{false};
-  Connection *connection{nullptr};
-};
+Result<Connection::ReadChunk> Connection::PendingRead::await_resume() {
+  if (completion) return std::move(*completion);
+  if (concurrent) return ErrorInfo{Error::read, "Concurrent reads are not supported"};
+  if (start_error)
+    return ErrorInfo{Error::read, "Unable to start read: " + uv_message(start_error),
+                     start_error};
+  return ReadChunk::closed();
+}
+
+bool Connection::PendingRead::start() {
+  if (!connection->open()) return false;
+  if (connection->pending_read_) {
+    concurrent = true;
+    return false;
+  }
+  // The running Task keeps this awaiter alive until it is resumed. libuv
+  // stores the connection, and completion unlinks the awaiter before resuming.
+  connection->pending_read_ = this;
+  uv_timer_start(&connection->read_timer_, &Connection::read_timeout,
+                 timeout_ms(timeout), 0);
+  const int status = uv_read_start(
+      reinterpret_cast<uv_stream_t *>(&connection->tcp_),
+      &Connection::allocate, &Connection::read_callback);
+  if (status != 0) {
+    connection->pending_read_ = nullptr;
+    uv_timer_stop(&connection->read_timer_);
+    start_error = status;
+    return false;
+  }
+  return true;
+}
 
 struct Connection::PendingConnect {
   uv_getaddrinfo_t resolver{};
@@ -352,7 +394,7 @@ Connection::connect(std::shared_ptr<Runtime> runtime, std::string host,
         deadline - std::chrono::steady_clock::now());
     if (remaining <= std::chrono::milliseconds::zero())
       co_return ErrorInfo{Error::timeout, "Connection attempt timed out"};
-    auto connection = std::shared_ptr<Connection>(new Connection(runtime));
+    auto connection = std::make_shared<Connection>(runtime);
     auto pending = std::make_shared<PendingConnect>();
     pending->connection = connection;
     pending->host = host;
@@ -390,7 +432,7 @@ void Connection::finish_connect(Result<std::shared_ptr<Connection>> result) {
 
 std::shared_ptr<Connection>
 Connection::accept(std::shared_ptr<Runtime> runtime, uv_stream_t *listener) {
-  auto connection = std::shared_ptr<Connection>(new Connection(std::move(runtime)));
+  auto connection = std::make_shared<Connection>(std::move(runtime));
   connection->self_keep_ = connection;
   int status = uv_tcp_init(connection->runtime_->loop(), &connection->tcp_);
   if (status == 0) {
@@ -438,177 +480,163 @@ Connection::accept(std::shared_ptr<Runtime> runtime, uv_stream_t *listener) {
 
 namespace {
 
-struct ReadAwaiter {
-  std::shared_ptr<Connection> connection;
-  std::shared_ptr<Connection::PendingRead> pending;
-  std::chrono::milliseconds timeout;
-  bool await_ready() const noexcept { return false; }
-  void await_suspend(std::coroutine_handle<> continuation) {
-    pending->continuation = continuation;
-    auto connection_copy = connection;
-    auto pending_copy = pending;
-    connection->runtime()->post([connection_copy, pending_copy,
-                                 timeout = timeout] {
-      auto *connection = connection_copy.get();
-      if (!connection->open()) {
-        pending_copy->result = Connection::ReadChunk::closed();
-        pending_copy->completed = true;
-        pending_copy->continuation.resume();
-        return;
-      }
-      if (connection->pending_read_) {
-        pending_copy->result = ErrorInfo{Error::read,
-                                         "Concurrent reads are not supported"};
-        pending_copy->completed = true;
-        pending_copy->continuation.resume();
-        return;
-      }
-      connection->pending_read_ = pending_copy;
-      uv_timer_start(&connection->read_timer_, &Connection::read_timeout,
-                     timeout_ms(timeout), 0);
-      if (!connection->read_started_) {
-        const int status = uv_read_start(
-            reinterpret_cast<uv_stream_t *>(&connection->tcp_),
-            &Connection::allocate, &Connection::read_callback);
-        if (status != 0) {
-          connection->finish_read(ErrorInfo{
-              Error::read, "Unable to start read: " + uv_message(status), status});
-          return;
-        }
-        connection->read_started_ = true;
-      }
-    });
-  }
-  Result<Connection::ReadChunk> await_resume() {
-    return std::move(pending->result);
-  }
-};
+enum class WriteProbe { complete, deferred, incomplete };
 
-struct WriteAwaiter {
-  WriteAwaiter(Connection *value_connection, std::string &value_data,
-               std::chrono::milliseconds value_timeout)
-      : connection(value_connection), data(value_data), timeout(value_timeout) {}
+uv_buf_t write_buffer(std::string_view bytes) noexcept {
+  uv_buf_t buffer;
+  buffer.base = const_cast<char *>(bytes.data());
+  buffer.len = static_cast<decltype(buffer.len)>(bytes.size());
+  return buffer;
+}
 
-  // write() and flush_tls() own data in their coroutine frames. Immediate
-  // writes borrow it. Only a suspending write transfers it to PendingWrite
-  // and pins the connection until the awaiting coroutine resumes.
-  Connection *connection;
-  std::string &data;
-  std::shared_ptr<Connection> owner;
-  std::chrono::milliseconds timeout;
-  std::shared_ptr<Connection::PendingWrite> pending;
-  ErrorInfo result;
-  std::size_t offset{0};
+// uv_try_write reports a byte count across both buffers. Rebuild the
+// unsent range even when the partial write ended inside the second buffer.
+unsigned write_buffers(uv_buf_t *buffers, std::string_view head,
+                       std::string_view body, std::size_t offset) {
+  if (offset >= head.size() && !body.empty()) {
+    buffers[0] = write_buffer(body.substr(offset - head.size()));
+    return 1;
+  }
+  buffers[0] = write_buffer(head.substr(offset));
+  if (body.empty()) return 1;
+  buffers[1] = write_buffer(body);
+  return 2;
+}
 
-  bool await_ready() {
-    if (!connection->runtime_->on_loop_thread()) return false;
-    if (!connection->open()) {
-      result = {Error::write, "Connection is closed"};
-      return true;
-    }
-    if (connection->pending_write_) {
-      result = {Error::write, "Concurrent writes are not supported"};
-      return true;
-    }
-    // Large body blocks already amortize uv_write's bookkeeping. Probing them
-    // first can add a second syscall when the send buffer is under pressure.
-    if (data.size() > 16 * 1024 || connection->immediate_writes_ >= 64) return false;
-    // A successful immediate write needs no request allocation, timer or loop
-    // callback. libuv provides this path on every supported TCP platform.
-    uv_buf_t buffer = uv_buf_init(data.data(),
-                                  static_cast<unsigned int>(data.size()));
-    const int status = uv_try_write(
-        reinterpret_cast<uv_stream_t *>(&connection->tcp_), &buffer, 1);
-    if (status >= 0) {
-      offset = static_cast<std::size_t>(status);
-      ++connection->immediate_writes_;
-      return offset == data.size();
-    }
-    if (status == UV_EAGAIN || status == UV_ENOSYS) return false;
-    result = {Error::write, "Socket write failed: " + uv_message(status), status};
-    return true;
+WriteProbe probe_tcp_write(Connection &connection, std::string_view data,
+                           std::size_t &offset, ErrorInfo &error,
+                           std::string_view tail = {}) {
+  if (!connection.open()) {
+    error = {Error::write, "Connection is closed"};
+    return WriteProbe::complete;
   }
-  void await_suspend(std::coroutine_handle<> continuation) {
-    pending = std::make_shared<Connection::PendingWrite>();
-    pending->data = std::move(data);
-    pending->offset = offset;
-    pending->continuation = continuation;
-    owner = connection->shared_from_this();
-    auto connection_copy = owner;
-    auto pending_copy = pending;
-    connection->runtime()->post([connection_copy, pending_copy,
-                                 timeout = timeout] {
-      auto *connection = connection_copy.get();
-      if (!connection->open()) {
-        pending_copy->result = ErrorInfo{Error::write, "Connection is closed"};
-        pending_copy->completed = true;
-        pending_copy->continuation.resume();
-        return;
-      }
-      if (connection->pending_write_) {
-        pending_copy->result = ErrorInfo{Error::write,
-                                         "Concurrent writes are not supported"};
-        pending_copy->completed = true;
-        pending_copy->continuation.resume();
-        return;
-      }
-      connection->pending_write_ = pending_copy;
-      connection->immediate_writes_ = 0;
-      pending_copy->connection = connection;
-      pending_copy->self_keep = pending_copy;
-      pending_copy->request.data = pending_copy.get();
-      // Keep the original allocation alive until uv_write completes; a partial
-      // try_write only advances the borrowed range, without copying its tail.
-      uv_buf_t buffer = uv_buf_init(
-          pending_copy->data.data() + pending_copy->offset,
-          static_cast<unsigned int>(pending_copy->data.size() - pending_copy->offset));
-      uv_timer_start(&connection->write_timer_, &Connection::write_timeout,
-                     timeout_ms(timeout), 0);
-      const int status = uv_write(
-          &pending_copy->request,
-          reinterpret_cast<uv_stream_t *>(&connection->tcp_), &buffer, 1,
-          &Connection::write_callback);
-      if (status != 0) {
-        connection->finish_write(ErrorInfo{
-            Error::write, "Unable to start write: " + uv_message(status), status});
-        pending_copy->self_keep.reset();
-      }
-    });
+  if (connection.pending_write_) {
+    error = {Error::write, "Concurrent writes are not supported"};
+    return WriteProbe::complete;
   }
-  ErrorInfo await_resume() {
-    return pending ? std::move(pending->result) : std::move(result);
+  // Large blocks amortize queue bookkeeping. Avoid an extra system call when
+  // they encounter socket pressure, and periodically yield during small writes.
+  const auto size = data.size() + tail.size();
+  if (size > 16 * 1024 || connection.immediate_writes_ >= 64)
+    return WriteProbe::deferred;
+  uv_buf_t buffers[2];
+  const auto count = write_buffers(buffers, data, tail, 0);
+  const int status = uv_try_write(reinterpret_cast<uv_stream_t *>(&connection.tcp_),
+                                 buffers, count);
+  if (status >= 0) {
+    offset = static_cast<std::size_t>(status);
+    ++connection.immediate_writes_;
+    return offset == size ? WriteProbe::complete : WriteProbe::incomplete;
   }
-};
+  if (status == UV_EAGAIN || status == UV_ENOSYS) return WriteProbe::incomplete;
+  error = {Error::write, "Socket write failed: " + uv_message(status), status};
+  return WriteProbe::complete;
+}
 
 } // namespace
 
+bool WriteAwaiter::await_ready() {
+  // A stream may already have tried the socket before acquiring its
+  // lifetime guard. In that case queue only the unsent suffix.
+  if (offset != unprobed) return false;
+  offset = 0;
+  return connection->on_loop_thread() &&
+         probe_tcp_write(*connection, data, offset, result, tail) == WriteProbe::complete;
+}
+
+bool WriteAwaiter::await_suspend(std::coroutine_handle<> handle) {
+  continuation = handle;
+  owner = connection->shared_from_this();
+  if (connection->on_loop_thread()) return start();
+  auto runtime = connection->runtime();
+  runtime->post([this] {
+    if (!start()) continuation.resume();
+  });
+  return true;
+}
+
+bool WriteAwaiter::start() {
+  if (!connection->open()) {
+    result = {Error::write, "Connection is closed"};
+    return false;
+  }
+  if (connection->pending_write_) {
+    result = {Error::write, "Concurrent writes are not supported"};
+    return false;
+  }
+  if (!request) request = std::make_unique<uv_write_t>();
+  request->data = this;
+  connection->cleanup_scheduled_ = false;
+  connection->pending_write_ = this;
+  connection->immediate_writes_ = 0;
+  uv_buf_t buffers[3];
+  unsigned count;
+  if (chunk_header_size) {
+    // Large chunks always queue, so the entire prefix and suffix are present.
+    buffers[0] = write_buffer({chunk_header.data(), chunk_header_size});
+    buffers[1] = write_buffer(data);
+    buffers[2] = write_buffer("\r\n");
+    count = 3;
+  } else {
+    count = write_buffers(buffers, data, tail, offset);
+  }
+  uv_timer_start(&connection->write_timer_, &Connection::write_timeout,
+                 timeout_ms(timeout), 0);
+  const int status = uv_write(
+      request.get(), reinterpret_cast<uv_stream_t *>(&connection->tcp_),
+      buffers, count, &Connection::write_callback);
+  if (status == 0) return true;
+  connection->pending_write_ = nullptr;
+  uv_timer_stop(&connection->write_timer_);
+  result = {Error::write, "Unable to start write: " + uv_message(status), status};
+  return false;
+}
+
 Task<Result<Connection::ReadChunk>>
-Connection::raw_read(std::chrono::milliseconds timeout) {
-  auto pending = std::make_shared<PendingRead>();
-  co_return co_await ReadAwaiter{shared_from_this(), pending, timeout};
+Connection::raw_read(std::chrono::milliseconds timeout, bool short_lived) {
+  co_return co_await PendingRead{shared_from_this(), timeout, {}, nullptr, short_lived};
+}
+
+namespace {
+
+char *try_read_block() noexcept {
+  for (unsigned i = 0; i < std::size(read_blocks); ++i) {
+    const auto index = (preferred_block + i) % std::size(read_blocks);
+    auto &block = read_blocks[index];
+    if (block.busy.test(std::memory_order_relaxed) ||
+        block.busy.test_and_set(std::memory_order_acquire)) continue;
+    preferred_block = static_cast<unsigned>(index);
+    return block.data;
+  }
+  return nullptr;
+}
+
+} // namespace
+
+void Connection::ReadChunk::Release::operator()(char *bytes) const noexcept {
+  for (auto &slot : read_blocks) {
+    if (bytes == slot.data) {
+      slot.busy.clear(std::memory_order_release);
+      return;
+    }
+  }
+  delete[] bytes;
 }
 
 void Connection::allocate(uv_handle_t *handle, std::size_t suggested, uv_buf_t *buf) {
-  (void)handle;
-  // The read result takes ownership of this block, so a completed read never
-  // copies its payload and no shared receive slab has to be tracked. The block
-  // stays at or below 32 KiB because larger allocations are disproportionately
-  // expensive on some platforms, and a failed allocation is reported to libuv
-  // as UV_ENOBUFS by a zero-length buffer.
-  const auto size = std::clamp<std::size_t>(suggested, 16 * 1024, 32 * 1024);
-  buf->base = new (std::nothrow) char[size];
+  const auto size = std::clamp<std::size_t>(suggested, 16 * 1024, read_block_size);
+  auto *pending = static_cast<Connection *>(handle->data)->pending_read_;
+  buf->base = pending && pending->short_lived ? try_read_block() : nullptr;
+  if (!buf->base) buf->base = new (std::nothrow) char[size];
   buf->len = buf->base ? static_cast<decltype(buf->len)>(size) : 0;
 }
 
 void Connection::read_callback(uv_stream_t *stream, ssize_t count,
                                const uv_buf_t *buffer) {
   auto *connection = static_cast<Connection *>(stream->data);
-  // Receives ownership of whatever allocate() handed out; if the read reports
-  // no data the block is simply released with this local owner.
-  std::unique_ptr<char[]> block(static_cast<char *>(buffer->base));
+  ReadChunk::Storage block(buffer->base);
   if (count > 0) {
-    connection->finish_read(Connection::ReadChunk{
-        std::move(block), static_cast<std::size_t>(count)});
+    connection->finish_read(ReadChunk{std::move(block), static_cast<std::size_t>(count)});
     return;
   }
   if (count == UV_EOF) {
@@ -620,38 +648,54 @@ void Connection::read_callback(uv_stream_t *stream, ssize_t count,
   }
 }
 
+void Connection::schedule_http_cleanup() {
+  if ((!http_input.large_for_idle() && !secure()) || !http_input.empty() ||
+      !open() || pending_write_) return;
+#ifdef CHHTTP_HAS_TLS
+  if (ssl_ && (SSL_has_pending(ssl_) || BIO_ctrl_pending(SSL_get_rbio(ssl_))))
+    return;
+#endif
+  // Reuse the inactive write timer between exchanges. Leave the read
+  // timeout untouched. Hot connections reuse their buffers without churn.
+  cleanup_scheduled_ = uv_timer_start(&write_timer_, [](uv_timer_t *timer) {
+    auto *connection = static_cast<Connection *>(timer->data);
+    connection->cleanup_scheduled_ = false;
+    auto &input = connection->http_input;
+    if (input.empty() && input.large_for_idle()) input = {};
+#ifdef CHHTTP_HAS_TLS
+    // OpenSSL retains buffers with pending data and recreates freed buffers
+    // on the next read or write.
+    if (connection->ssl_) (void)SSL_free_buffers(connection->ssl_);
+#endif
+  }, 250, 0) == 0;
+}
+
+void Connection::cancel_http_cleanup() {
+  if (!cleanup_scheduled_) return;
+  cleanup_scheduled_ = false;
+  if (!pending_write_ && !closing_) uv_timer_stop(&write_timer_);
+}
+
 void Connection::finish_read(Result<ReadChunk> result) {
-  auto pending = std::exchange(pending_read_, {});
-  if (!pending || pending->completed) return;
-  pending->completed = true;
+  auto *pending = std::exchange(pending_read_, nullptr);
+  if (!pending) return;
+  if (cleanup_scheduled_) cancel_http_cleanup();
   uv_timer_stop(&read_timer_);
-  if (read_started_) {
-    uv_read_stop(reinterpret_cast<uv_stream_t *>(&tcp_));
-    read_started_ = false;
-  }
-  pending->result = std::move(result);
+  // start() unlinks the pending read if uv_read_start fails.
+  uv_read_stop(reinterpret_cast<uv_stream_t *>(&tcp_));
+  // await_resume moves the result before this callback returns.
+  pending->completion = &result;
   pending->continuation.resume();
 }
 
 void Connection::write_callback(uv_write_t *request, int status) {
-  auto *pending = static_cast<PendingWrite *>(request->data);
-  auto self = pending->self_keep;
-  if (!pending->completed) {
-    if (status == 0)
-      pending->connection->finish_write(ErrorInfo{});
-    else
-      pending->connection->finish_write(ErrorInfo{
-          Error::write, "Socket write failed: " + uv_message(status), status});
-  }
-  pending->self_keep.reset();
-}
-
-void Connection::finish_write(ErrorInfo error) {
-  auto pending = std::exchange(pending_write_, {});
-  if (!pending || pending->completed) return;
-  pending->completed = true;
-  uv_timer_stop(&write_timer_);
-  pending->result = std::move(error);
+  auto *pending = static_cast<WriteAwaiter *>(request->data);
+  auto *connection = pending->connection;
+  connection->pending_write_ = nullptr;
+  if (!connection->closing_) uv_timer_stop(&connection->write_timer_);
+  if (status != 0 && !pending->result)
+    pending->result = {Error::write, "Socket write failed: " + uv_message(status),
+                       status};
   pending->continuation.resume();
 }
 
@@ -671,28 +715,56 @@ void Connection::read_timeout(uv_timer_t *timer) {
 
 void Connection::write_timeout(uv_timer_t *timer) {
   auto *connection = static_cast<Connection *>(timer->data);
-  connection->finish_write(
-      ErrorInfo{Error::timeout, "Socket write timed out", UV_ETIMEDOUT});
+  if (auto *pending = connection->pending_write_)
+    pending->result = {Error::timeout, "Socket write timed out", UV_ETIMEDOUT};
   connection->close_on_loop();
 }
 
+#ifdef CHHTTP_HAS_TLS
+namespace {
+
+// Finish using the record buffer before any coroutine can suspend. A read
+// may need to flush TLS output even when it has already produced plaintext.
+int read_tls_record(SSL *ssl, Connection::ReadChunk &chunk, bool short_lived) {
+  // read_tls_input has returned the encrypted block. Reuse an available
+  // slot for plaintext, falling back to an exact copy for long-lived reads.
+  static_assert(Connection::tls_scratch_size <= read_block_size);
+  Connection::ReadChunk::Storage block(short_lived ? try_read_block() : nullptr);
+  std::array<char, Connection::tls_scratch_size> scratch;
+  auto *output = block ? block.get() : scratch.data();
+  std::size_t count = 0;
+  const int status = SSL_read_ex(ssl, output, scratch.size(), &count);
+  if (status != 1) return SSL_get_error(ssl, status);
+  chunk = block ? Connection::ReadChunk{std::move(block), count}
+                : Connection::ReadChunk::copy_of({output, count});
+  return SSL_ERROR_NONE;
+}
+
+} // namespace
+
+auto Connection::read_tls_input(std::chrono::milliseconds timeout, Error phase) {
+  return read_immediate(timeout, [this, phase](std::string_view input) -> Result<bool> {
+    if (BIO_write(SSL_get_rbio(ssl_), input.data(), static_cast<int>(input.size())) <= 0)
+      return ErrorInfo{phase, phase == Error::tls_handshake
+                                  ? "Unable to feed TLS handshake"
+                                  : "Unable to feed TLS input"};
+    return true;
+  });
+}
+#endif
+
 Task<Result<Connection::ReadChunk>>
-Connection::read(std::chrono::milliseconds timeout) {
+Connection::read(std::chrono::milliseconds timeout, bool short_lived,
+                 [[maybe_unused]] const std::function<bool()> *cancelled) {
   if (!runtime_->on_loop_thread()) co_await resume_on(runtime_);
 #ifdef CHHTTP_HAS_TLS
   if (ssl_) {
-    // The decrypted block lives in a per-connection buffer rather than in this
-    // coroutine's frame. A 16 KiB local that is live across the flush below would
-    // otherwise be reserved in every frame of this coroutine, including plain
-    // connections that never take the TLS branch, and a suspended read would keep
-    // the whole 16 KiB resident for as long as the peer is quiet.
-    char *const output = tls_read_scratch();
-    const std::size_t output_size = tls_scratch_size;
+    const auto stopped = [&] { return cancelled && *cancelled && (*cancelled)(); };
+    if (stopped()) co_return ErrorInfo{Error::cancelled, "Request cancelled"};
+    ReadChunk chunk;
+    ErrorInfo error;
     for (;;) {
-      std::size_t count = 0;
-      const int status = SSL_read_ex(ssl_, output, output_size, &count);
-      const int ssl_error =
-          status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
+      const int ssl_error = read_tls_record(ssl_, chunk, short_lived);
       const auto tls_code =
           ssl_error != SSL_ERROR_NONE && ssl_error != SSL_ERROR_WANT_READ &&
                   ssl_error != SSL_ERROR_WANT_WRITE &&
@@ -700,69 +772,119 @@ Connection::read(std::chrono::milliseconds timeout) {
               ? ERR_get_error()
               : 0;
       if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0) {
-        if (auto error = co_await flush_tls(timeout)) co_return error;
+        error = co_await flush_tls(timeout);
+        if (error) break;
       }
-      if (status == 1 && count > 0)
-        co_return ReadChunk::copy_of(std::string_view(output, count));
-      if (ssl_error == SSL_ERROR_ZERO_RETURN) co_return ReadChunk::closed();
+      if (!chunk.empty()) break;
+      if (ssl_error == SSL_ERROR_ZERO_RETURN) {
+        chunk.eof = true;
+        break;
+      }
       if (ssl_error != SSL_ERROR_WANT_READ && ssl_error != SSL_ERROR_WANT_WRITE) {
-        co_return ErrorInfo{Error::read, "TLS read failed", ssl_error,
-                            static_cast<long>(tls_code)};
+        error = {Error::read, "TLS read failed", ssl_error, static_cast<long>(tls_code)};
+        break;
       }
       if (ssl_error == SSL_ERROR_WANT_READ) {
-        auto encrypted = co_await raw_read(timeout);
-        if (!encrypted) co_return encrypted.error();
-        if (encrypted->eof) co_return ReadChunk::closed();
-        if (BIO_write(SSL_get_rbio(ssl_), encrypted->view().data(),
-                      static_cast<int>(encrypted->view().size())) <= 0)
-          co_return ErrorInfo{Error::read, "Unable to feed TLS input"};
+        auto encrypted = co_await read_tls_input(timeout, Error::read);
+        if (!encrypted) {
+          error = encrypted.error();
+          break;
+        }
+        if (!*encrypted) {
+          chunk.eof = true;
+          break;
+        }
       }
     }
+    // HTTP checks cancellation around a whole read, with timeouts taking
+    // precedence. Reads with a phase deadline still use checked_read.
+    if (cancelled && error.code == Error::timeout)
+      error.message = "Socket read timed out";
+    else if (stopped())
+      co_return ErrorInfo{Error::cancelled, "Request cancelled"};
+    if (error) co_return error;
+    co_return chunk;
   }
 #endif
   // Await the transport directly: an extra coroutine layer here would allocate
   // and unwind a frame for every socket read.
-  co_return co_await ReadAwaiter{shared_from_this(),
-                                 std::make_shared<PendingRead>(), timeout};
+  co_return co_await PendingRead{shared_from_this(), timeout, {}, nullptr, short_lived};
 }
 
 Task<ErrorInfo> Connection::write(std::string data,
                                   std::chrono::milliseconds timeout) {
+  return write_impl(std::move(data), timeout);
+}
+
+Task<ErrorInfo> Connection::write_buffered(std::string_view data,
+                                           std::chrono::milliseconds timeout) {
+  return write_impl(data, timeout);
+}
+
+#ifdef CHHTTP_HAS_TLS
+Connection::TlsWriteResult Connection::submit_tls(std::string_view &input) {
+  const auto offered = std::min<std::size_t>(input.size(), 64 * 1024);
+  std::size_t count = 0;
+  const int status = SSL_write_ex(ssl_, input.data(), offered, &count);
+  if (status == 1) {
+    input.remove_prefix(count);
+    return {SSL_ERROR_NONE, 0};
+  }
+  const int error = SSL_get_error(ssl_, status);
+  const auto code = error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE
+                        ? 0 : ERR_get_error();
+  return {error, static_cast<long>(code)};
+}
+
+namespace {
+Task<ErrorInfo> failed_write(ErrorInfo error) { co_return error; }
+} // namespace
+#endif
+
+Connection::BufferedWrite Connection::start_write(
+    std::string_view data, std::chrono::milliseconds timeout) {
+#ifdef CHHTTP_HAS_TLS
+  if (on_loop_thread() && ssl_ && !data.empty() && data.size() <= 64 * 1024) {
+    const auto step = submit_tls(data);
+    // A retry must use the original address and length. The caller owns
+    // the plaintext throughout, including a suspended WANT_READ.
+    if (step.error != SSL_ERROR_NONE || !data.empty())
+      return write_impl(data, timeout, step);
+    ErrorInfo error;
+    bool skip_probe = false;
+    if (!try_flush_tls(error, skip_probe)) return flush_tls(timeout, skip_probe);
+    if (error) return failed_write(std::move(error));
+    return {};
+  }
+#endif
+  return write_buffered(data, timeout);
+}
+
+template <class Bytes>
+Task<ErrorInfo> Connection::write_impl(
+    Bytes data, std::chrono::milliseconds timeout,
+    [[maybe_unused]] std::optional<TlsWriteResult> submitted) {
   if (!runtime_->on_loop_thread()) co_await resume_on(runtime_);
 #ifdef CHHTTP_HAS_TLS
   if (ssl_) {
-    std::size_t offset = 0;
-    while (offset < data.size()) {
-      std::size_t count = 0;
-      const int status = SSL_write_ex(ssl_, data.data() + offset,
-                                      std::min<std::size_t>(data.size() - offset,
-                                                            64 * 1024), &count);
-      const int ssl_error =
-          status == 1 ? SSL_ERROR_NONE : SSL_get_error(ssl_, status);
-      const auto tls_code =
-          ssl_error != SSL_ERROR_NONE && ssl_error != SSL_ERROR_WANT_READ &&
-                  ssl_error != SSL_ERROR_WANT_WRITE
-              ? ERR_get_error()
-              : 0;
-      auto flushed = co_await flush_tls(timeout);
+    std::string_view input(data);
+    while (!input.empty()) {
+      if (!submitted) submitted = submit_tls(input);
+      ErrorInfo flushed;
+      bool skip_probe = false;
+      if (!try_flush_tls(flushed, skip_probe))
+        flushed = co_await flush_tls(timeout, skip_probe);
       if (flushed) co_return flushed;
-      if (status == 1) {
-        offset += count;
-        continue;
-      }
-      if (ssl_error == SSL_ERROR_WANT_READ) {
-        auto encrypted = co_await raw_read(timeout);
+      if (submitted->error == SSL_ERROR_WANT_READ) {
+        auto encrypted = co_await read_tls_input(timeout, Error::write);
         if (!encrypted) co_return encrypted.error();
-        if (encrypted->eof)
+        if (!*encrypted)
           co_return ErrorInfo{Error::write, "TLS peer closed during write"};
-        if (BIO_write(SSL_get_rbio(ssl_), encrypted->view().data(),
-                      static_cast<int>(encrypted->view().size())) <= 0)
-          co_return ErrorInfo{Error::write, "Unable to feed TLS input"};
-        continue;
+      } else if (submitted->error != SSL_ERROR_NONE &&
+                 submitted->error != SSL_ERROR_WANT_WRITE) {
+        co_return ErrorInfo{Error::write, "TLS write failed", submitted->error, submitted->code};
       }
-      if (ssl_error == SSL_ERROR_WANT_WRITE) continue;
-      co_return ErrorInfo{Error::write, "TLS write failed", ssl_error,
-                          static_cast<long>(tls_code)};
+      submitted.reset();
     }
     if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0)
       co_return co_await flush_tls(timeout);
@@ -791,13 +913,6 @@ ErrorInfo Connection::enable_tls(SSL_CTX *context, bool server,
   if (!runtime_->on_loop_thread())
     return ErrorInfo{Error::tls_configuration,
                      "TLS must be initialized on the owning libuv loop"};
-  try {
-    tls_read_scratch_.reset(new char[tls_scratch_size]);
-  } catch (const std::bad_alloc &) {
-    tls_read_scratch_.reset();
-    return ErrorInfo{Error::tls_configuration,
-                     "Unable to allocate TLS scratch buffers"};
-  }
   ssl_ = SSL_new(context);
   if (!ssl_)
     return ErrorInfo{Error::tls_configuration, "Unable to allocate TLS state",
@@ -841,16 +956,50 @@ ErrorInfo Connection::enable_tls(SSL_CTX *context, bool server,
   return {};
 }
 
-Task<ErrorInfo> Connection::flush_tls(std::chrono::milliseconds timeout) {
+bool Connection::try_flush_tls(ErrorInfo &error, bool &skip_probe) {
   BIO *output = SSL_get_wbio(ssl_);
+  for (;;) {
+    char *data = nullptr;
+    const auto pending = BIO_get_mem_data(output, &data);
+    if (pending == 0) return true;
+    if (pending < 0) return false;
+
+    // Only the synchronous probe borrows BIO storage. Keep the same block
+    // size and fairness limit as flush_tls for multi-record writes.
+    const auto size = std::min<std::size_t>(pending, tls_scratch_size);
+    std::size_t sent = 0;
+    const auto probed = probe_tcp_write(*this, {data, size}, sent, error);
+    if (probed == WriteProbe::deferred) return false;
+    const auto consumed = error ? size : sent;
+    if (consumed != 0) {
+      std::array<char, tls_scratch_size> discard;
+      const auto count = static_cast<int>(consumed);
+      if (BIO_read(output, discard.data(), count) != count && !error) {
+        error = {Error::write, "Unable to consume sent TLS output"};
+        return true;
+      }
+    }
+    if (probed == WriteProbe::incomplete) {
+      skip_probe = true;
+      return false;
+    }
+    if (error || size == static_cast<std::size_t>(pending)) return true;
+  }
+}
+
+Task<ErrorInfo> Connection::flush_tls(std::chrono::milliseconds timeout,
+                                     bool skip_probe) {
+  BIO *output = SSL_get_wbio(ssl_);
+  std::string ciphertext;
   while (const auto pending = BIO_ctrl_pending(output)) {
     const auto size = std::min<std::size_t>(pending, tls_scratch_size);
-    std::string ciphertext(size, '\0');
+    if (ciphertext.size() < size) ciphertext.resize(size);
     const int count = BIO_read(output, ciphertext.data(), static_cast<int>(size));
     if (count <= 0) break;
-    ciphertext.resize(static_cast<std::size_t>(count));
-    auto error = co_await WriteAwaiter{this, ciphertext, timeout};
+    const std::string_view bytes(ciphertext.data(), static_cast<std::size_t>(count));
+    auto error = co_await WriteAwaiter{this, bytes, timeout, skip_probe};
     if (error) co_return error;
+    skip_probe = false;
   }
   co_return ErrorInfo{};
 }
@@ -867,19 +1016,14 @@ Task<ErrorInfo> Connection::handshake(std::chrono::milliseconds timeout) {
                 ssl_error != SSL_ERROR_WANT_WRITE
             ? ERR_get_error()
             : 0;
-    auto flushed = co_await flush_tls(timeout);
-    if (flushed) co_return flushed;
+    if (auto flushed = co_await flush_tls(timeout)) co_return flushed;
     if (status == 1) co_return ErrorInfo{};
     if (ssl_error == SSL_ERROR_WANT_WRITE) continue;
     if (ssl_error == SSL_ERROR_WANT_READ) {
-      auto encrypted = co_await raw_read(timeout);
+      auto encrypted = co_await read_tls_input(timeout, Error::tls_handshake);
       if (!encrypted) co_return encrypted.error();
-      if (encrypted->eof)
-        co_return ErrorInfo{Error::tls_handshake,
-                            "TLS peer closed during handshake"};
-      if (BIO_write(SSL_get_rbio(ssl_), encrypted->view().data(),
-                    static_cast<int>(encrypted->view().size())) <= 0)
-        co_return ErrorInfo{Error::tls_handshake, "Unable to feed TLS handshake"};
+      if (!*encrypted)
+        co_return ErrorInfo{Error::tls_handshake, "TLS peer closed during handshake"};
       continue;
     }
     const long verification = SSL_get_verify_result(ssl_);
@@ -906,8 +1050,10 @@ void Connection::close_on_loop() {
   open_.store(false, std::memory_order_release);
   if (pending_read_)
     finish_read(ErrorInfo{Error::cancelled, "Connection closed"});
-  if (pending_write_)
-    finish_write(ErrorInfo{Error::cancelled, "Connection closed"});
+  // uv_close cancels queued writes. Only the write callback may resume
+  // the owner of their buffers, after libuv has finished using them.
+  if (pending_write_ && !pending_write_->result)
+    pending_write_->result = {Error::cancelled, "Connection closed"};
   if (pending_connect_)
     finish_connect(ErrorInfo{Error::cancelled, "Connection closed"});
   closing_handles_ = 0;

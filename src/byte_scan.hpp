@@ -12,6 +12,21 @@
 
 namespace chhttp::detail {
 
+inline bool invalid_url_bytes(std::string_view value) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  while (value.size() >= 16) {
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const auto bad = vorrq_u8(vcleq_u8(bytes, vdupq_n_u8(0x20)),
+                             vceqq_u8(bytes, vdupq_n_u8(0x7f)));
+    if (vmaxvq_u8(bad)) return true;
+    value.remove_prefix(16);
+  }
+#endif
+  for (const unsigned char ch : value)
+    if (ch <= 0x20 || ch == 0x7f) return true;
+  return false;
+}
+
 // Return the first of two ASCII delimiters. Every load stays within the view.
 template <char First, char Second>
 std::size_t find_byte_pair(std::string_view bytes) noexcept {
