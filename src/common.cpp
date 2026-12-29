@@ -18,6 +18,7 @@
 #endif
 
 #include <array>
+#include <bit>
 #include <charconv>
 #include <fstream>
 #include <iomanip>
@@ -25,6 +26,87 @@
 #include <stdexcept>
 
 namespace chhttp {
+
+namespace detail {
+namespace {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+inline bool same_ascii_block(const char *lhs, const char *rhs) noexcept {
+  const auto a = vld1_u8(reinterpret_cast<const std::uint8_t *>(lhs));
+  const auto b = vld1_u8(reinterpret_cast<const std::uint8_t *>(rhs));
+  // Ignore bit 5 only in lanes containing an ASCII letter. For
+  // punctuation and non-ASCII bytes, every bit must match.
+  const auto upper = vand_u8(a, vdup_n_u8(0xdf));
+  const auto other = vcgt_u8(vsub_u8(upper, vdup_n_u8('A')), vdup_n_u8('Z' - 'A'));
+  const auto diff = vand_u8(veor_u8(a, b), vorr_u8(other, vdup_n_u8(0xdf)));
+  return vget_lane_u64(vreinterpret_u64_u8(diff), 0) == 0;
+}
+#endif
+
+inline bool same_ascii(const char *lhs, const char *rhs, std::size_t n) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (n >= 8) {
+    for (;;) {
+      if (!same_ascii_block(lhs, rhs)) return false;
+      if (n == 8) return true;
+      // Overlap the last block so both loads stay within the view.
+      if (n <= 16) return same_ascii_block(lhs + n - 8, rhs + n - 8);
+      lhs += 8;
+      rhs += 8;
+      n -= 8;
+    }
+  }
+#endif
+  for (std::size_t index = 0; index < n; ++index) {
+    const auto left = static_cast<unsigned char>(lhs[index]);
+    const auto right = static_cast<unsigned char>(rhs[index]);
+    if (left == right) continue;
+    // A case-only mismatch differs by bit 5 and must still be a letter:
+    // punctuation such as '[' and '{' must never compare equal.
+    if ((left ^ right) != 0x20) return false;
+    const auto folded = static_cast<unsigned char>(left | 0x20);
+    if (folded < 'a' || folded > 'z') return false;
+  }
+  return true;
+}
+
+} // namespace
+
+bool iequals(std::string_view lhs, std::string_view rhs) noexcept {
+  return lhs.size() == rhs.size() && same_ascii(lhs.data(), rhs.data(), lhs.size());
+}
+
+bool istarts_with(std::string_view value, std::string_view prefix) noexcept {
+  return prefix.size() <= value.size() && same_ascii(value.data(), prefix.data(), prefix.size());
+}
+
+template <bool Value = false, class Iterator>
+static inline auto find_field(Iterator first, Iterator last, std::string_view name) {
+  // Skip fields of a different length before touching their contents.
+  const auto same_length = [&](const auto &field) {
+    return field.first.size() == name.size();
+  };
+  for (auto it = std::find_if(first, last, same_length); it != last;
+       it = std::find_if(it + 1, last, same_length)) {
+    if (same_ascii(it->first.data(), name.data(), name.size())) {
+      if constexpr (Value) return &it->second;
+      else return it;
+    }
+  }
+  if constexpr (Value) return static_cast<const std::string *>(nullptr);
+  else return last;
+}
+
+static inline const std::string *lookup(const Headers &headers,
+                                        std::string_view name) noexcept {
+  return find_field<true>(headers.begin(), headers.end(), name);
+}
+
+const std::string *find_header(const Headers &headers,
+                               std::string_view name) noexcept {
+  return lookup(headers, name);
+}
+
+} // namespace detail
 
 Headers::Headers(std::initializer_list<value_type> values) : values_(values) {}
 
@@ -38,36 +120,64 @@ void Headers::set(std::string name, std::string value) {
 }
 
 bool Headers::erase(std::string_view name) {
-  const auto old_size = values_.size();
-  std::erase_if(values_, [&](const value_type &item) {
-    return detail::iequals(item.first, name);
-  });
-  return values_.size() != old_size;
+  const auto first = detail::find_field(begin(), end(), name);
+  if (first == end()) return false;
+  if (first + 1 == end()) {
+    values_.pop_back();
+    return true;
+  }
+  // name can alias a key or value in this vector. A matching key
+  // is an equivalent search term and survives the compaction.
+  auto key = std::move(first->first);
+  auto out = first;
+  for (auto it = first + 1; it != end(); ++it)
+    if (!detail::iequals(it->first, key)) *out++ = std::move(*it);
+  values_.erase(out, end());
+  return true;
 }
 
 void Headers::reserve(std::size_t count) { values_.reserve(count); }
 
 bool Headers::contains(std::string_view name) const {
-  return std::ranges::any_of(values_, [&](const value_type &item) {
-    return detail::iequals(item.first, name);
-  });
+  return detail::lookup(*this, name) != nullptr;
 }
 
 std::string Headers::get(std::string_view name, std::string_view fallback) const {
-  const auto found = std::ranges::find_if(values_, [&](const value_type &item) {
-    return detail::iequals(item.first, name);
-  });
-  return found == values_.end() ? std::string(fallback) : found->second;
+  if (const auto *value = detail::lookup(*this, name)) return *value;
+  if (fallback.empty()) return {};
+  return std::string(fallback);
 }
 
-std::vector<std::string> Headers::get_all(std::string_view name) const {
+namespace {
+
+// Keep the scratch array off the much more common missing-field path.
+#if defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+[[gnu::noinline]]
+#endif
+std::vector<std::string> copy_values(Headers::const_iterator it,
+                                     Headers::const_iterator last,
+                                     std::string_view name) {
+  std::array<const std::string *, 8> matches;
+  std::size_t count = 0;
+  do {
+    matches[count++] = &it->second;
+    it = detail::find_field(it + 1, last, name);
+  } while (it != last && count != matches.size());
   std::vector<std::string> result;
-  for (const auto &[key, value] : values_) {
-    if (detail::iequals(key, name)) {
-      result.push_back(value);
-    }
+  result.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) result.push_back(*matches[i]);
+  for (; it != last; ++it) {
+    if (detail::iequals(it->first, name)) result.push_back(it->second);
   }
   return result;
+}
+
+} // namespace
+
+std::vector<std::string> Headers::get_all(std::string_view name) const {
+  auto first = detail::find_field(begin(), end(), name);
+  if (first == end()) return {};
+  return copy_values(first, end(), name);
 }
 
 bool Request::has_header(std::string_view name) const {
@@ -516,7 +626,7 @@ Params parse_query(std::string_view query) {
     result.reserve(1);
   } else {
     const auto rest = query.substr(end + 1);
-    result.reserve(2 + static_cast<std::size_t>(std::count(rest.begin(), rest.end(), '&')));
+    result.reserve(2 + detail::count_byte<'&'>(rest));
   }
   std::size_t start = 0;
   for (;;) {
@@ -632,23 +742,29 @@ std::optional<std::string_view> next_parameter(std::string_view &remaining) {
   return detail::trim_whitespace(token);
 }
 
-Result<std::string> decode_header_parameter(std::string_view value) {
+// Unknown parameters still need quote validation, but no owned copy.
+bool decode_header_parameter(std::string_view value, std::string *output) {
   value = detail::trim_whitespace(value);
-  if (value.empty() || value.front() != '"') return std::string(value);
-  if (value.size() < 2 || value.back() != '"')
-    return ErrorInfo{Error::multipart, "Unterminated quoted parameter"};
-  value.remove_prefix(1);
-  value.remove_suffix(1);
-  const auto first_escape = value.find('\\');
-  if (first_escape == std::string_view::npos) return std::string(value);
-  std::string decoded;
-  decoded.reserve(value.size());
-  decoded.append(value.substr(0, first_escape));
-  for (auto index = first_escape; index < value.size(); ++index) {
-    if (value[index] == '\\' && index + 1 < value.size()) ++index;
-    decoded.push_back(value[index]);
+  if (!value.empty() && value.front() == '"') {
+    if (value.size() < 2 || value.back() != '"') return false;
+    if (!output) return true;
+    value.remove_prefix(1);
+    value.remove_suffix(1);
+    const auto first_escape = value.find('\\');
+    if (first_escape != std::string_view::npos) {
+      std::string decoded;
+      decoded.reserve(value.size());
+      decoded.append(value.substr(0, first_escape));
+      for (auto index = first_escape; index < value.size(); ++index) {
+        if (value[index] == '\\' && index + 1 < value.size()) ++index;
+        decoded.push_back(value[index]);
+      }
+      *output = std::move(decoded);
+      return true;
+    }
   }
-  return decoded;
+  if (output) *output = std::string(value);
+  return true;
 }
 
 } // namespace
@@ -660,37 +776,192 @@ Result<std::string> detail::multipart_boundary_parameter(std::string_view conten
   while (auto token = next_parameter(content_type)) {
     const auto equal = token->find('=');
     if (equal != std::string_view::npos &&
-        iequals(trim_whitespace(token->substr(0, equal)), "boundary"))
-      return decode_header_parameter(token->substr(equal + 1));
+        iequals(trim_whitespace(token->substr(0, equal)), "boundary")) {
+      std::string boundary;
+      if (!decode_header_parameter(token->substr(equal + 1), &boundary))
+        return ErrorInfo{Error::multipart, "Unterminated quoted parameter"};
+      return boundary;
+    }
   }
   return ErrorInfo{Error::multipart, "Missing multipart boundary"};
 }
 
-ErrorInfo detail::parse_multipart_disposition(std::string_view value, MultipartPart &part,
-                                              bool require_form_data) {
+namespace detail {
+namespace {
+ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &part,
+                                      bool require_form_data) {
+  // The writer's two common forms need only a single quoted-string scan.
+  // Leave escapes, extensions and non-canonical spacing to the general parser.
+  constexpr std::string_view prefix = "form-data; name=\"";
+  constexpr std::string_view file = "; filename=\"";
+  if (value.starts_with(prefix)) {
+    const auto fields = value.substr(prefix.size());
+    const auto end = find_byte_pair<'"', '\\'>(fields);
+    if (end != std::string_view::npos && fields[end] == '"') {
+      const auto rest = fields.substr(end + 1);
+      if (rest.empty()) {
+        part.name = std::string(fields.substr(0, end));
+        return {};
+      }
+      if (rest.starts_with(file) && rest.size() > file.size() && rest.back() == '"') {
+        const auto filename = rest.substr(file.size(), rest.size() - file.size() - 1);
+        if (find_byte_pair<'"', '\\'>(filename) == std::string_view::npos) {
+          part.name = std::string(fields.substr(0, end));
+          part.filename = std::string(filename);
+          return {};
+        }
+      }
+    }
+  }
   auto type = next_parameter(value);
   if (require_form_data && (!type || !iequals(*type, "form-data")))
     return {Error::multipart, "Unsupported multipart content disposition"};
   while (auto token = next_parameter(value)) {
     const auto equal = token->find('=');
     if (equal == std::string_view::npos) continue;
-    auto decoded = decode_header_parameter(token->substr(equal + 1));
-    if (!decoded) return decoded.error();
     const auto key = trim_whitespace(token->substr(0, equal));
-    if (iequals(key, "name")) part.name = std::move(*decoded);
-    else if (iequals(key, "filename")) part.filename = std::move(*decoded);
+    auto *output = iequals(key, "name") ? &part.name
+                 : iequals(key, "filename") ? &part.filename : nullptr;
+    if (!decode_header_parameter(token->substr(equal + 1), output))
+      return {Error::multipart, "Unterminated quoted parameter"};
   }
   return {};
 }
+
+// Streaming enforces one form-data disposition and an unambiguous
+// content type. The buffered reader has historically been more permissive.
+template <bool Strict>
+ErrorInfo parse_part_head(std::string_view input, MultipartPart &part) {
+  auto lf = input.find('\n');
+  if (!input.empty() && input.size() <= 4096) {
+    const auto count = lf == std::string_view::npos ? 1 :
+        2 + count_byte<'\n'>(input.substr(lf + 1));
+    part.headers.reserve(count);
+  }
+  std::size_t dispositions = 0;
+  std::size_t content_types = 0;
+  std::size_t cursor = 0;
+  while (cursor < input.size()) {
+    if (lf != std::string_view::npos && (lf == cursor || input[lf - 1] != '\r')) {
+      if (Strict) return ErrorInfo{Error::multipart, "Bare LF in multipart header"};
+      const auto crlf = input.find("\r\n", lf + 1);
+      lf = crlf == std::string_view::npos ? crlf : crlf + 1;
+    }
+    const auto line_end = lf == std::string_view::npos ? input.size() : lf - 1;
+    const auto line = input.substr(cursor, line_end - cursor);
+    const auto colon = line.find(':');
+    if (colon == std::string_view::npos)
+      return ErrorInfo{Error::multipart, "Malformed multipart header"};
+    const auto name = trim_whitespace(line.substr(0, colon));
+    const auto value = trim_whitespace(line.substr(colon + 1));
+    const bool is_disposition =
+        name == "Content-Disposition" || iequals(name, "Content-Disposition");
+    const bool is_type = name == "Content-Type" || iequals(name, "Content-Type");
+    if ((!is_disposition && !is_type && !valid_header_name(name)) ||
+        !valid_header_value(value))
+      return ErrorInfo{Error::multipart, "Invalid multipart header"};
+    part.headers.add(std::string(name), std::string(value));
+    if (is_type) {
+      ++content_types;
+      part.content_type = std::string(value);
+    } else if (is_disposition) {
+      ++dispositions;
+      if (auto error = parse_multipart_disposition(value, part, Strict))
+        return error;
+    }
+    if (lf == std::string_view::npos) break;
+    cursor = lf + 1;
+    lf = input.find('\n', cursor);
+  }
+  if (Strict && dispositions != 1)
+    return ErrorInfo{Error::multipart,
+                     "Multipart part requires one Content-Disposition"};
+  if (Strict && content_types > 1)
+    return ErrorInfo{Error::multipart,
+                     "Multipart part has ambiguous Content-Type headers"};
+  return {};
+}
+
+} // namespace
+
+ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart &part) {
+  return parse_part_head<true>(fields, part);
+}
+} // namespace detail
 
 bool detail::valid_multipart_boundary(std::string_view boundary) noexcept {
   if (boundary.empty() || boundary.size() > 70 || boundary.back() == ' ')
     return false;
   constexpr std::string_view punctuation = "'()+_,-./:=? ";
   return std::ranges::all_of(boundary, [&](unsigned char ch) {
-    return std::isalnum(ch) || punctuation.find(static_cast<char>(ch)) !=
-                                   std::string_view::npos;
+    return (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= 'a' && ch <= 'z') ||
+           (ch >= 128 ? std::isalnum(ch) != 0
+                      : punctuation.find(static_cast<char>(ch)) != std::string_view::npos);
   });
+}
+
+// The first CR is usually the delimiter. For binary or line-oriented
+// uploads, filter the remaining positions by both ends of the delimiter
+// before comparing the full boundary. All loads stay inside the input.
+std::size_t detail::find_multipart_delimiter(std::string_view bytes,
+                                              std::string_view delimiter) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (bytes.size() < delimiter.size()) return std::string_view::npos;
+  const auto candidates = bytes.size() - delimiter.size() + 1;
+  auto start = bytes.substr(0, candidates).find('\r');
+  if (start == std::string_view::npos || bytes.substr(start).starts_with(delimiter))
+    return start;
+  ++start;
+  const auto matches = [&](const std::uint8_t *p) {
+    return vandq_u8(vceqq_u8(vld1q_u8(p), vdupq_n_u8('\r')),
+                    vceqq_u8(vld1q_u8(p + delimiter.size() - 1),
+                             vdupq_n_u8(static_cast<unsigned char>(delimiter.back()))));
+  };
+  while (candidates - start >= 64) {
+    const auto *p = reinterpret_cast<const std::uint8_t *>(bytes.data() + start);
+    const auto first = vorrq_u8(matches(p), matches(p + 16));
+    const auto second = vorrq_u8(matches(p + 32), matches(p + 48));
+    if (vmaxvq_u8(vorrq_u8(first, second))) break;
+    start += 64;
+  }
+  return bytes.find(delimiter, start);
+#else
+  return bytes.find(delimiter);
+#endif
+}
+
+// Pre-size only from complete delimiters in a bounded prefix, after validating
+// the first header. A hint never determines where the parser consumes input.
+std::size_t detail::multipart_reserve_hint(std::string_view bytes,
+                                           std::string_view delimiter,
+                                           std::size_t limit, bool events) noexcept {
+  bytes = bytes.substr(0, 8192);
+  limit = std::min<std::size_t>(limit, 32);
+  std::size_t size = 0;
+  for (std::size_t i = 0; i < limit; ++i) {
+    const auto end = find_multipart_delimiter(bytes.substr(0, 1024), delimiter);
+    if (end == std::string_view::npos || (i && end < 4)) break;
+    const auto rest = bytes.substr(end + delimiter.size());
+    const bool last = rest.starts_with("--");
+    if (!last && !rest.starts_with("\r\n")) break;
+    // A complete part always emits begin and end. Empty payloads can only
+    // follow the header terminator (or start at offset zero for the first).
+    if (events) {
+      const bool has_data = i == 0 ? end != 0 : !bytes.substr(0, end).ends_with("\r\n\r\n");
+      size += has_data ? 3 : 2;
+    } else {
+      ++size;
+    }
+    if (last) {
+      if (!events || size == (i + 1) * 3) return size;
+      break;
+    }
+    bytes = rest.substr(2);
+  }
+  // On partial input use a lower bound and keep geometric growth. Both
+  // callers already have enough bytes for at least two entries.
+  return std::bit_ceil(std::max<std::size_t>(size, 2));
 }
 
 Result<MultipartForm> parse_multipart(std::string_view body,
@@ -723,36 +994,18 @@ Result<MultipartForm> parse_multipart(std::string_view body,
     }
     MultipartPart part;
     const auto fields = body.substr(begin, header_end - begin);
-    if (!fields.empty() && fields.size() <= 4096)
-      part.headers.reserve(1 + static_cast<std::size_t>(std::count(fields.begin(), fields.end(), '\n')));
-    std::size_t line_start = begin;
-    while (line_start < header_end) {
-      const auto line_end = body.find("\r\n", line_start);
-      const auto effective_end = std::min(line_end, header_end);
-      const auto line = body.substr(line_start, effective_end - line_start);
-      const auto colon = line.find(':');
-      if (colon == std::string_view::npos) {
-        return ErrorInfo{Error::multipart, "Malformed multipart header"};
-      }
-      const auto name = detail::trim_whitespace(line.substr(0, colon));
-      const auto value = detail::trim_whitespace(line.substr(colon + 1));
-      if (!detail::valid_header_name(name) || !detail::valid_header_value(value))
-        return ErrorInfo{Error::multipart, "Invalid multipart header"};
-      part.headers.add(std::string(name), std::string(value));
-      if (detail::iequals(name, "Content-Type")) part.content_type = value;
-      else if (detail::iequals(name, "Content-Disposition")) {
-        if (auto error = detail::parse_multipart_disposition(value, part, false))
-          return error;
-      }
-      if (line_end == std::string_view::npos || line_end >= header_end) break;
-      line_start = line_end + 2;
-    }
+    if (auto error = detail::parse_part_head<false>(fields, part)) return error;
     const auto content_begin = header_end + 4;
-    const auto next = body.find(delimiter, content_begin);
-    if (next == std::string_view::npos) {
+    const auto length = detail::find_multipart_delimiter(
+        body.substr(content_begin), delimiter);
+    if (length == std::string_view::npos)
       return ErrorInfo{Error::multipart, "Incomplete multipart body"};
-    }
-    part.content.assign(body.substr(content_begin, next - content_begin));
+    const auto next = content_begin + length;
+    if (parts.empty() && length < 1024 && max_parts > 1 &&
+        body.substr(next + delimiter.size(), 2) == "\r\n")
+      parts.reserve(detail::multipart_reserve_hint(
+          body.substr(next), delimiter, max_parts, false));
+    part.content = std::string(body.substr(content_begin, length));
     parts.push_back(std::move(part));
     if (parts.size() > max_parts) {
       return ErrorInfo{Error::multipart, "Too many multipart parts"};
@@ -764,20 +1017,51 @@ Result<MultipartForm> parse_multipart(std::string_view body,
   return parts;
 }
 
-std::pair<std::string, std::string>
-make_multipart(const MultipartForm &parts, std::string boundary) {
-  if (!detail::valid_multipart_boundary(boundary)) boundary = detail::random_boundary();
-  std::string body;
-  std::size_t capacity = 0;
+namespace {
+// Two hexadecimal 64-bit values, preceded by the fixed boundary prefix.
+using BoundaryBuffer = std::array<char, 7 + 2 * 16>;
+
+std::string_view generate_boundary(BoundaryBuffer &buffer) {
+  static thread_local std::mt19937_64 generator(std::random_device{}());
+  constexpr std::string_view prefix = "chhttp-";
+  std::memcpy(buffer.data(), prefix.data(), prefix.size());
+  const auto end = buffer.data() + buffer.size();
+  const auto first = std::to_chars(buffer.data() + prefix.size(), end, generator(), 16);
+  const auto second = std::to_chars(first.ptr, end, generator(), 16);
+  return {buffer.data(), static_cast<std::size_t>(second.ptr - buffer.data())};
+}
+
+constexpr std::string_view disposition = "\r\nContent-Disposition: form-data; name=\"";
+constexpr std::string_view filename_prefix = "\"; filename=\"";
+constexpr std::string_view parameter_end = "\"\r\n";
+
+using PartPrefix = std::array<char, 2 + 70 + disposition.size()>;
+
+std::string_view part_prefix(PartPrefix &storage, std::string_view boundary) {
+  // The boundary has already been validated and is at most 70 bytes.
+  std::memcpy(storage.data(), "--", 2);
+  std::memcpy(storage.data() + 2, boundary.data(), boundary.size());
+  std::memcpy(storage.data() + 2 + boundary.size(), disposition.data(), disposition.size());
+  return {storage.data(), 2 + boundary.size() + disposition.size()};
+}
+
+bool custom_part_header(std::string_view name, std::string_view value) {
+  return name != "Content-Type" && name != "Content-Disposition" &&
+         !detail::iequals(name, "Content-Type") &&
+         !detail::iequals(name, "Content-Disposition") &&
+         detail::valid_header_name(name) && detail::valid_header_value(value);
+}
+
+// Include both the disposition and the empty line before the payload.
+// Streamed forms can compute Content-Length without materializing headers.
+std::size_t measure_multipart_head(std::size_t boundary_size,
+                                   const MultipartPart &part, bool &plain_parameters) {
+  std::size_t capacity = 2 + boundary_size + disposition.size() + parameter_end.size() + 2;
   const auto add_size = [&](std::size_t size) {
-    if (size > body.max_size() - capacity)
+    if (size > std::string{}.max_size() - capacity)
       throw std::length_error("Multipart body is too large");
     capacity += size;
   };
-  constexpr std::string_view disposition = "\r\nContent-Disposition: form-data; name=\"";
-  constexpr std::string_view filename = "\"; filename=\"";
-  constexpr std::string_view parameter_end = "\"\r\n";
-  bool plain_parameters = true;
   const auto parameter_size = [&](std::string_view value) {
     std::size_t omitted = 0;
     std::size_t escapes = 0;
@@ -789,32 +1073,27 @@ make_multipart(const MultipartForm &parts, std::string boundary) {
     add_size(value.size() - omitted);
     if (escapes) add_size(escapes);
   };
-  add_size(boundary.size());
-  add_size(6); // closing delimiter
-  for (const auto &part : parts) {
-    // Boundary prefix, disposition, closing quote, header/body separator and
-    // the CRLF after the content. Boundary length is at most 70 bytes.
-    add_size(2 + boundary.size() + disposition.size() + parameter_end.size() + 4);
-    parameter_size(part.name);
-    if (!part.filename.empty()) {
-      add_size(filename.size());
-      parameter_size(part.filename);
-    }
-    if (!part.content_type.empty()) {
-      add_size(16);
-      add_size(part.content_type.size());
-    }
-    for (const auto &[name, value] : part.headers) {
-      if (!detail::iequals(name, "Content-Disposition") &&
-          !detail::iequals(name, "Content-Type") &&
-          detail::valid_header_name(name) && detail::valid_header_value(value)) {
-        add_size(name.size());
-        add_size(value.size());
-        add_size(4);
-      }
-    }
-    add_size(part.content.size());
+  parameter_size(part.name);
+  if (!part.filename.empty()) {
+    add_size(filename_prefix.size());
+    parameter_size(part.filename);
   }
+  if (!part.content_type.empty()) {
+    add_size(16);
+    add_size(part.content_type.size());
+  }
+  for (const auto &[name, value] : part.headers) {
+    if (custom_part_header(name, value)) {
+      add_size(name.size());
+      add_size(value.size());
+      add_size(4);
+    }
+  }
+  return capacity;
+}
+
+void append_multipart_head(std::string &body, std::string_view prefix,
+                           const MultipartPart &part, bool plain_parameters) {
   // Reuse the sizing pass to copy ordinary names and filenames verbatim.
   const auto append_parameter = [&](std::string_view value) {
     if (plain_parameters) {
@@ -822,47 +1101,93 @@ make_multipart(const MultipartForm &parts, std::string boundary) {
       else body.append(value);
       return;
     }
-    for (const char ch : value) {
-      if (ch == '\r' || ch == '\n') continue;
-      if (ch == '\\' || ch == '"') body.push_back('\\');
-      body.push_back(ch);
+    // Process escaped parameters in bounded runs so the string size and
+    // terminator are updated once per run, not once per byte.
+    std::array<char, 256> escaped;
+    while (!value.empty()) {
+      const auto run = value.substr(0, escaped.size() / 2);
+      auto *out = escaped.data();
+      for (const char ch : run) {
+        if (ch == '\r' || ch == '\n') continue;
+        if (ch == '\\' || ch == '"') *out++ = '\\';
+        *out++ = ch;
+      }
+      body.append(escaped.data(), static_cast<std::size_t>(out - escaped.data()));
+      value.remove_prefix(run.size());
     }
   };
-  body.reserve(capacity);
-  for (const auto &part : parts) {
-    body.append("--");
-    body.append(boundary);
-    body.append(disposition);
-    append_parameter(part.name);
-    if (!part.filename.empty()) {
-      body.append(filename);
-      append_parameter(part.filename);
-    }
-    body.append(parameter_end);
-    if (!part.content_type.empty()) {
-      body.append("Content-Type: ");
-      body.append(part.content_type);
+  body.append(prefix);
+  append_parameter(part.name);
+  if (!part.filename.empty()) {
+    body.append(filename_prefix);
+    append_parameter(part.filename);
+  }
+  body.append(parameter_end);
+  if (!part.content_type.empty()) {
+    body.append("Content-Type: ");
+    body.append(part.content_type);
+    body.append("\r\n");
+  }
+  for (const auto &[name, value] : part.headers) {
+    if (custom_part_header(name, value)) {
+      body.append(name);
+      body.append(": ");
+      body.append(value);
       body.append("\r\n");
     }
-    for (const auto &[name, value] : part.headers) {
-      if (!detail::iequals(name, "Content-Disposition") &&
-          !detail::iequals(name, "Content-Type") &&
-          detail::valid_header_name(name) &&
-          detail::valid_header_value(value)) {
-        body.append(name);
-        body.append(": ");
-        body.append(value);
-        body.append("\r\n");
-      }
-    }
-    body.append("\r\n");
+  }
+  body.append("\r\n");
+}
+
+} // namespace
+
+std::size_t detail::multipart_head_size(std::size_t boundary_size,
+                                        const MultipartPart &part) {
+  bool plain = true;
+  return measure_multipart_head(boundary_size, part, plain);
+}
+
+void detail::format_multipart_head(std::string &output, std::string_view boundary,
+                                   const MultipartPart &part) {
+  bool plain = true;
+  const auto length = measure_multipart_head(boundary.size(), part, plain);
+  output.clear();
+  output.reserve(length);
+  PartPrefix storage;
+  append_multipart_head(output, part_prefix(storage, boundary), part, plain);
+}
+
+std::pair<std::string, std::string>
+make_multipart(const MultipartForm &parts, std::string requested) {
+  BoundaryBuffer generated;
+  const auto boundary = detail::valid_multipart_boundary(requested)
+                            ? std::string_view(requested) : generate_boundary(generated);
+  std::string body;
+  std::size_t capacity = boundary.size() + 6;
+  bool plain = true;
+  for (const auto &part : parts) {
+    const auto head = measure_multipart_head(boundary.size(), part, plain);
+    if (body.max_size() - capacity < 2 || head > body.max_size() - capacity - 2 ||
+        part.content.size() > body.max_size() - capacity - head - 2)
+      throw std::length_error("Multipart body is too large");
+    capacity += head + part.content.size() + 2;
+  }
+  // Reuse the same delimiter and disposition prefix for every part.
+  PartPrefix storage;
+  const auto prefix_view = part_prefix(storage, boundary);
+  body.reserve(capacity);
+  for (const auto &part : parts) {
+    append_multipart_head(body, prefix_view, part, plain);
     body.append(part.content);
     body.append("\r\n");
   }
-  body.append("--");
-  body.append(boundary);
+  body.append(prefix_view.substr(0, 2 + boundary.size()));
   body.append("--\r\n");
-  return {"multipart/form-data; boundary=" + boundary, std::move(body)};
+  constexpr std::string_view prefix = "multipart/form-data; boundary=";
+  std::string type(prefix.size() + boundary.size(), '\0');
+  std::memcpy(type.data(), prefix.data(), prefix.size());
+  std::memcpy(type.data() + prefix.size(), boundary.data(), boundary.size());
+  return {std::move(type), std::move(body)};
 }
 
 std::string mime_type(const std::filesystem::path &path) {
@@ -1275,9 +1600,8 @@ Result<std::string> digest_auth(
 namespace {
 std::string format_sse_fields(std::string_view data, std::string_view type,
                               std::string_view id,
-                              std::optional<std::chrono::milliseconds> retry_delay) {
-  if (data.empty() && type.empty() && id.empty() && !retry_delay)
-    return "data: \n\n";
+                              std::optional<std::chrono::milliseconds> retry_delay,
+                              std::size_t end) {
   std::string output;
   // Reserve the data and its line prefixes up front. Checked additions retain
   // string's length_error behavior instead of wrapping for oversized inputs.
@@ -1287,9 +1611,8 @@ std::string format_sse_fields(std::string_view data, std::string_view type,
       throw std::length_error("SSE event is too large");
     capacity += size;
   };
-  auto end = data.find('\n');
   const auto newlines = end == std::string_view::npos ? 0 :
-      static_cast<std::size_t>(std::count(data.begin(), data.end(), '\n'));
+      1 + detail::count_byte<'\n'>(data.substr(end + 1));
   add(data.size() - newlines);
   const auto lines = newlines + 1;
   if (lines > (output.max_size() - capacity) / 7)
@@ -1307,38 +1630,80 @@ std::string format_sse_fields(std::string_view data, std::string_view type,
     add(8);
     add(retry.size());
   }
+  // Compose the measured bytes directly. Leave a large single-line
+  // payload out of resize() so it only has to be written once.
+  const bool append_data = data.size() > 1024 && !newlines;
   output.reserve(capacity);
+  output.resize(append_data ? capacity - data.size() - 2 : capacity);
+  auto *out = output.data();
+  const auto copy = [&](std::string_view value) {
+    if (value.empty()) return;
+    std::memcpy(out, value.data(), value.size());
+    out += value.size();
+  };
   if (!type.empty()) {
-    output.append("event: ");
-    output.append(type);
-    output.push_back('\n');
+    copy("event: ");
+    copy(type);
+    *out++ = '\n';
   }
   if (!id.empty()) {
-    output.append("id: ");
-    output.append(id);
-    output.push_back('\n');
+    copy("id: ");
+    copy(id);
+    *out++ = '\n';
   }
   if (retry_delay) {
-    output.append("retry: ");
-    output.append(retry);
-    output.push_back('\n');
+    copy("retry: ");
+    copy(retry);
+    *out++ = '\n';
   }
-  std::size_t start = 0;
-  output.append("data: ");
-  while (end != std::string_view::npos) {
-    output.append(data.substr(start, end - start));
-    output.append("\ndata: ");
-    start = end + 1;
-    end = data.find('\n', start);
+  copy("data: ");
+  if (append_data) {
+    output.append(data);
+    output.append("\n\n");
+  } else if (newlines > data.size() / 12) {
+    for (const char ch : data) {
+      if (ch == '\n') copy("\ndata: ");
+      else *out++ = ch;
+    }
+    copy("\n\n");
+  } else {
+    std::size_t start = 0;
+    while (end != std::string_view::npos) {
+      copy(data.substr(start, end - start));
+      copy("\ndata: ");
+      start = end + 1;
+      end = data.find('\n', start);
+    }
+    copy(data.substr(start));
+    copy("\n\n");
   }
-  output.append(data.substr(start));
-  output.append("\n\n");
   return output;
+}
+
+std::string format_sse_data(std::string_view data) {
+  if (data.empty()) return "data: \n\n";
+  const auto end = data.find('\n');
+  if (end != std::string_view::npos) return format_sse_fields(data, {}, {}, {}, end);
+  if (data.size() <= 1024) {
+    std::string line(data.size() + 8, '\0');
+    std::memcpy(line.data(), "data: ", 6);
+    std::memcpy(line.data() + 6, data.data(), data.size());
+    std::memcpy(line.data() + 6 + data.size(), "\n\n", 2);
+    return line;
+  }
+  std::string line;
+  if (data.size() > line.max_size() - 8)
+    throw std::length_error("SSE event is too large");
+  line.reserve(data.size() + 8);
+  line.append("data: ").append(data).append("\n\n");
+  return line;
 }
 } // namespace
 
 std::string format_sse(const SseEvent &event) {
-  return format_sse_fields(event.data, event.event, event.id, event.retry);
+  if (event.event.empty() && event.id.empty() && !event.retry)
+    return format_sse_data(event.data);
+  return format_sse_fields(event.data, event.event, event.id, event.retry, event.data.find('\n'));
 }
 
 Task<bool> SseWriter::send(const SseEvent &event) {
@@ -1351,71 +1716,28 @@ Task<bool> SseWriter::send(const SseEvent &event) {
 
 Task<bool> SseWriter::data(std::string_view value) {
   try {
-    if (value.empty()) return writer_.write_owned("data: \n\n");
-    if (value.size() <= 1024 && value.find('\n') == std::string_view::npos) {
-      std::string line(value.size() + 8, '\0');
-      std::memcpy(line.data(), "data: ", 6);
-      if (!value.empty()) std::memcpy(line.data() + 6, value.data(), value.size());
-      std::memcpy(line.data() + 6 + value.size(), "\n\n", 2);
-      return writer_.write_owned(std::move(line));
-    }
-    return writer_.write_owned(format_sse_fields(value, {}, {}, {}));
+    return writer_.write_owned(format_sse_data(value));
   } catch (...) {
     return failed_stream_operation(std::current_exception());
   }
 }
 
 Task<bool> SseWriter::comment(std::string_view value) {
-  std::string line = ": ";
-  line.append(value);
-  line.append("\n\n");
-  co_return co_await writer_.write_owned(std::move(line));
+  try {
+    std::string line;
+    if (value.size() > line.max_size() - 4)
+      throw std::length_error("SSE comment is too large");
+    line.reserve(value.size() + 4);
+    line.append(": ").append(value).append("\n\n");
+    return writer_.write_owned(std::move(line));
+  } catch (...) {
+    return failed_stream_operation(std::current_exception());
+  }
 }
 
 } // namespace chhttp
 
 namespace chhttp::detail {
-
-bool iequals(std::string_view lhs, std::string_view rhs) noexcept {
-  if (lhs.size() != rhs.size()) return false;
-  // Field names and values are overwhelmingly already lower-case on the wire, so
-  // the equal-byte case is taken without any folding work; only a mismatch pays
-  // for the ASCII case fold.
-  for (std::size_t index = 0; index < lhs.size(); ++index) {
-    auto left = static_cast<unsigned char>(lhs[index]);
-    auto right = static_cast<unsigned char>(rhs[index]);
-    if (left == right) continue;
-    // A case-only mismatch differs by bit 5 and must still be a letter:
-    // punctuation such as '[' and '{' must never compare equal.
-    if ((left ^ right) != 0x20) return false;
-    const auto folded = static_cast<unsigned char>(left | 0x20);
-    if (folded < 'a' || folded > 'z') return false;
-  }
-  return true;
-}
-
-bool istarts_with(std::string_view value, std::string_view prefix) noexcept {
-  if (prefix.size() > value.size()) return false;
-  for (std::size_t index = 0; index < prefix.size(); ++index) {
-    auto left = static_cast<unsigned char>(prefix[index]);
-    auto right = static_cast<unsigned char>(value[index]);
-    if (left == right) continue;
-    // A case-only mismatch differs by bit 5 and must still be a letter:
-    // punctuation such as '[' and '{' must never compare equal.
-    if ((left ^ right) != 0x20) return false;
-    const auto folded = static_cast<unsigned char>(left | 0x20);
-    if (folded < 'a' || folded > 'z') return false;
-  }
-  return true;
-}
-
-const std::string *find_header(const Headers &headers,
-                               std::string_view name) noexcept {
-  for (const auto &entry : headers) {
-    if (iequals(entry.first, name)) return &entry.second;
-  }
-  return nullptr;
-}
 
 std::string lower(std::string_view value) {
   std::string output(value);
@@ -1426,10 +1748,11 @@ std::string lower(std::string_view value) {
 }
 
 std::string_view trim_whitespace(std::string_view value) noexcept {
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
-    value.remove_prefix(1);
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back())))
-    value.remove_suffix(1);
+  const auto whitespace = [](unsigned char ch) {
+    return ch == ' ' || (ch >= '\t' && ch <= '\r') || (ch >= 128 && std::isspace(ch));
+  };
+  while (!value.empty() && whitespace(value.front())) value.remove_prefix(1);
+  while (!value.empty() && whitespace(value.back())) value.remove_suffix(1);
   return value;
 }
 
@@ -1453,15 +1776,8 @@ std::vector<std::string> split_tokens(std::string_view value, char separator) {
 }
 
 std::string random_boundary() {
-  static thread_local std::mt19937_64 generator(std::random_device{}());
-  std::array<char, 32> digits{};
-  const auto first = std::to_chars(digits.data(), digits.data() + digits.size(), generator(), 16);
-  const auto second = std::to_chars(first.ptr, digits.data() + digits.size(), generator(), 16);
-  std::string result;
-  result.reserve(7 + static_cast<std::size_t>(second.ptr - digits.data()));
-  result.append("chhttp-");
-  result.append(digits.data(), static_cast<std::size_t>(second.ptr - digits.data()));
-  return result;
+  BoundaryBuffer generated;
+  return std::string(generate_boundary(generated));
 }
 
 namespace {
@@ -1705,27 +2021,6 @@ std::string ParsedUrl::origin() const {
   return value;
 }
 
-namespace {
-
-// Field-name and field-value validation run once per header in both directions,
-// so each byte is classified with a single indexed load instead of scanning the
-// separator set. The tables are built at compile time and shared by every
-// translation unit; no architecture-specific instruction is involved.
-constexpr std::array<bool, 256> make_token_character_table() {
-  std::array<bool, 256> table{};
-  constexpr std::string_view separators = "()<>@,;:\\\"/[]?={} \t";
-  for (std::size_t code = 0; code < table.size(); ++code) {
-    const auto ch = static_cast<char>(code);
-    table[code] = code > 0x20 && code < 0x7f &&
-                  separators.find(ch) == std::string_view::npos;
-  }
-  return table;
-}
-
-inline constexpr auto token_characters = make_token_character_table();
-
-} // namespace
-
 bool valid_header_name(std::string_view value) noexcept {
   if (value.empty()) return false;
   for (const char ch : value)
@@ -1734,6 +2029,15 @@ bool valid_header_name(std::string_view value) noexcept {
 }
 
 bool valid_header_value(std::string_view value) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (value.size() >= 16) {
+    const auto *end = value.data() + value.size() - 16;
+    auto invalid = invalid_value_bytes(end);
+    for (const char *p = value.data(); p < end; p += 16)
+      invalid = vorrq_u8(invalid, invalid_value_bytes(p));
+    return !vmaxvq_u8(invalid);
+  }
+#endif
   unsigned invalid = 0;
   for (const unsigned char ch : value)
     invalid |= (ch < 0x20 && ch != '\t') || ch == 0x7f;
@@ -1781,22 +2085,41 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
       uint8x16x4_t encoded;
       encoded.val[0] = vqtbl4q_u8(table, vshrq_n_u8(a, 2));
       encoded.val[1] = vqtbl4q_u8(table, vandq_u8(sextet_mask,
-          vorrq_u8(vshlq_n_u8(a, 4), vshrq_n_u8(b, 4))));
+          vsliq_n_u8(vshrq_n_u8(b, 4), a, 4)));
       encoded.val[2] = vqtbl4q_u8(table, vandq_u8(sextet_mask,
-          vorrq_u8(vshlq_n_u8(b, 2), vshrq_n_u8(c, 6))));
+          vsliq_n_u8(vshrq_n_u8(c, 6), b, 2)));
       encoded.val[3] = vqtbl4q_u8(table, vandq_u8(sextet_mask, c));
       vst4q_u8(reinterpret_cast<std::uint8_t *>(output + block * 4), encoded);
     };
     for (std::size_t block = 0; block < blocks; block += lanes)
       encode_block(block);
     if (blocks * 3 == value.size()) return;
-    // For a long tail, repeat part of the last block instead of switching
+    // For two or more trailing triples, overlap the last block instead of switching
     // to scalar lookups. The final load and store end at the exact bounds.
     const auto groups = value.size() / 3;
-    if (groups - blocks >= 6) {
+    if (groups - blocks >= 2) {
       encode_block(groups - lanes);
       return;
     }
+  } else if (value.size() >= 24) {
+    // A half-width load is enough for 8 to 15 groups.
+    const auto table = vld1q_u8_x4(
+        reinterpret_cast<const std::uint8_t *>(base64_alphabet.data()));
+    const auto half = [&](std::size_t block) {
+      const auto input = vld3_u8(
+          reinterpret_cast<const std::uint8_t *>(value.data() + block * 3));
+      const auto a = input.val[0], b = input.val[1], c = input.val[2];
+      const auto mask = vdup_n_u8(63);
+      uint8x8x4_t encoded;
+      encoded.val[0] = vqtbl4_u8(table, vshr_n_u8(a, 2));
+      encoded.val[1] = vqtbl4_u8(table, vand_u8(mask, vsli_n_u8(vshr_n_u8(b, 4), a, 4)));
+      encoded.val[2] = vqtbl4_u8(table, vand_u8(mask, vsli_n_u8(vshr_n_u8(c, 6), b, 2)));
+      encoded.val[3] = vqtbl4_u8(table, vand_u8(mask, c));
+      vst4_u8(reinterpret_cast<std::uint8_t *>(output + block * 4), encoded);
+    };
+    half(0);
+    if (value.size() > 24) half(value.size() / 3 - 8);
+    return;
   }
 #else
   // Arithmetic translation lets the compiler vectorize independent triples
@@ -1828,18 +2151,16 @@ void base64_encode_blocks(std::string_view value, char *output) noexcept {
 }
 
 std::string base64_encode(std::string_view value) {
-  std::string output;
   const auto groups = value.size() / 3 + (value.size() % 3 != 0);
-  if (groups > output.max_size() / 4)
+  if (groups > std::string{}.max_size() / 4)
     throw std::length_error("Base64 output exceeds the string size limit");
-  output.resize(groups * 4);
+  std::string output(groups * 4, '\0');
   const auto complete = value.size() - value.size() % 3;
   base64_encode_blocks(value.substr(0, complete), output.data());
   if (complete != value.size()) {
     std::array<char, 3> tail{};
     std::memcpy(tail.data(), value.data() + complete, value.size() - complete);
-    base64_encode_blocks(std::string_view(tail.data(), tail.size()),
-                          output.data() + complete / 3 * 4);
+    base64_encode_triple(tail.data(), output.data() + complete / 3 * 4);
     output.back() = '=';
     if (value.size() - complete == 1) output[output.size() - 2] = '=';
   }
@@ -1912,38 +2233,43 @@ Result<std::string> decode_base64_blocks(std::string_view value) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
   if (value.size() >= 64) {
     const auto bulk_size = value.size() - (value.back() == '=' ? 4 : 0);
-    // Two table lookups cover the ASCII interval from '+' through 'z'.
-    // Out-of-range bytes keep the invalid sentinel. The scalar path locates
-    // the first bad character and decodes the final padded quartet.
+    // Two independent lookups cover ASCII '+' through 'z'. A bad byte
+    // leaves a zero and the scalar path reports its precise error.
     constexpr unsigned first = '+';
     constexpr unsigned second = first + 64;
-    const auto low = vld1q_u8_x4(decode.data() + first);
-    const auto high = vld1q_u8(decode.data() + second);
+    // Bit 7 marks a valid sextet. Shift/insert discards it from the result.
+    static constexpr auto alphabet = [] {
+      std::array<std::uint8_t, 80> table{};
+      for (std::size_t i = 0; i < base64_alphabet.size(); ++i)
+        table[base64_alphabet[i] - first] = static_cast<std::uint8_t>(0x80 | i);
+      return table;
+    }();
+    const auto low = vld1q_u8_x4(alphabet.data());
+    const auto high = vld1q_u8(alphabet.data() + 64);
     const auto lookup = [&](uint8x16_t bytes) {
-      const auto low_result = vqtbx4q_u8(vdupq_n_u8(0xff), low,
-                                         vsubq_u8(bytes, vdupq_n_u8(first)));
-      return vqtbx1q_u8(low_result, high, vsubq_u8(bytes, vdupq_n_u8(second)));
+      return vorrq_u8(vqtbl4q_u8(low, vsubq_u8(bytes, vdupq_n_u8(first))),
+                      vqtbl1q_u8(high, vsubq_u8(bytes, vdupq_n_u8(second))));
     };
     const auto decode_block = [&](std::size_t start) {
       const auto chars = vld4q_u8(
           reinterpret_cast<const std::uint8_t *>(value.data() + start));
       const auto a = lookup(chars.val[0]), b = lookup(chars.val[1]);
       const auto c = lookup(chars.val[2]), d = lookup(chars.val[3]);
-      if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) >= 64) return false;
+      if (vminvq_u8(vandq_u8(vandq_u8(a, b), vandq_u8(c, d))) < 0x80) return false;
       uint8x16x3_t result;
-      result.val[0] = vorrq_u8(vshlq_n_u8(a, 2), vshrq_n_u8(b, 4));
-      result.val[1] = vorrq_u8(vshlq_n_u8(b, 4), vshrq_n_u8(c, 2));
-      result.val[2] = vorrq_u8(vshlq_n_u8(c, 6), d);
+      result.val[0] = vsliq_n_u8(vshrq_n_u8(b, 4), a, 2);
+      result.val[1] = vsliq_n_u8(vshrq_n_u8(c, 2), b, 4);
+      result.val[2] = vsliq_n_u8(d, c, 6);
       vst3q_u8(reinterpret_cast<std::uint8_t *>(output.data() + start / 4 * 3), result);
       return true;
     };
     for (; bulk_size - offset >= 64; offset += 64) {
       if (!decode_block(offset)) break;
     }
-    // Repeat only validated quartets to cover a long suffix. Keep the
+    // Overlap only validated quartets to cover a suffix. Keep the
     // scalar error and padding checks at the first unprocessed quartet.
     const auto tail = bulk_size - offset;
-    if (offset && tail >= 24 && tail < 64 && decode_block(bulk_size - 64))
+    if (offset && tail >= 8 && tail < 64 && decode_block(bulk_size - 64))
       offset = bulk_size;
     out += offset / 4 * 3;
   }

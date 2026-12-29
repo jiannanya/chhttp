@@ -488,9 +488,11 @@ class ServerRequestBodySource final : public RequestBodyStream::Source {
 public:
   ServerRequestBodySource(std::shared_ptr<detail::Connection> connection,
                           detail::RequestBodyState state,
-                          detail::HttpReadOptions options, Request *request)
-      : connection_(std::move(connection)),
-        state_(std::move(state)), options_(std::move(options)),
+                          const detail::HttpReadLimits &limits,
+                          std::optional<std::chrono::steady_clock::time_point> deadline,
+                          Request *request)
+      : connection_(std::move(connection)), state_(std::move(state)),
+        limits_(limits), options_{.limits = limits_, .deadline = deadline},
         request_(request) {
     if (!state_.chunked && state_.content_length.value_or(0) == 0) {
       complete_ = true;
@@ -508,13 +510,13 @@ public:
     if (cancelled_)
       co_return ErrorInfo{Error::cancelled, "Request body stream cancelled"};
     if (state_.content_length &&
-        *state_.content_length > options_.max_body_size) {
+        *state_.content_length > limits_.max_body_size) {
       error_ = {Error::body_too_large,
                 "Request body exceeds the stream route limit"};
       co_return error_;
     }
     options_.cancelled = [this] { return cancelled_.load(); };
-    options_.on_data_async =
+    options_.on_data =
         [this, consumer = std::move(consumer)](
             std::string_view data) mutable -> Task<bool> {
       if (cancelled_) co_return false;
@@ -554,6 +556,7 @@ public:
 private:
   std::shared_ptr<detail::Connection> connection_;
   detail::RequestBodyState state_;
+  const detail::HttpReadLimits limits_;
   detail::HttpReadOptions options_;
   Request *request_{nullptr};
   std::atomic_uint64_t received_{0};
@@ -730,7 +733,7 @@ public:
   std::shared_ptr<ServerRequestBodySource> make_body_source(
       const std::shared_ptr<detail::Connection> &connection, Request &request,
       detail::RequestBodyState &body, const StreamRoute &entry, std::size_t body_limit) {
-    detail::HttpReadOptions read_options{
+    const detail::HttpReadLimits limits{
         .max_header_size = options.max_header_size,
         .max_body_size = body_limit,
         .read_timeout = options.request_timeout,
@@ -738,11 +741,49 @@ public:
         .idle_timeout = entry.options.idle_timeout,
         .auto_decompress = options.auto_decompress_request &&
                            entry.options.auto_decompress};
+    std::optional<std::chrono::steady_clock::time_point> deadline;
     if (entry.options.total_timeout)
-      read_options.deadline = std::chrono::steady_clock::now() +
-                              *entry.options.total_timeout;
+      deadline = std::chrono::steady_clock::now() + *entry.options.total_timeout;
     return std::make_shared<ServerRequestBodySource>(
-        connection, std::move(body), std::move(read_options), &request);
+        connection, std::move(body), limits, deadline, &request);
+  }
+
+  static std::string select_protocol(const WsRoute &entry, const Request &request) {
+    std::vector<std::string> offered;
+    for (const auto &value :
+         request.headers.get_all("Sec-WebSocket-Protocol")) {
+      auto protocols = detail::split_tokens(value, ',');
+      offered.insert(offered.end(), protocols.begin(), protocols.end());
+    }
+    std::string selected = entry.selector ? entry.selector(offered) : "";
+    if (!selected.empty() &&
+        (!detail::valid_header_name(selected) ||
+         std::ranges::find(offered, selected) == offered.end())) {
+      selected.clear();
+    }
+    return selected;
+  }
+
+  std::shared_ptr<WebSocket::Channel> open_websocket(
+      const std::shared_ptr<detail::Connection> &connection, std::string &&selected) {
+    return detail::make_websocket_channel(connection, std::move(connection->http_input),
+                                          false, std::move(selected), options.request_timeout);
+  }
+
+  static void parse_form(Request &request) {
+    // Borrowed lookup: the common non-multipart body path must not allocate a
+    // Content-Type copy just to compare a prefix.
+    const auto *content_type =
+        detail::find_header(request.headers, "Content-Type");
+    if (content_type &&
+        detail::istarts_with(*content_type, "multipart/form-data")) {
+      auto files = parse_multipart(request.body, *content_type);
+      if (files) request.files = std::move(*files);
+    }
+  }
+
+  Task<void> try_mount(Request &request, Response &response, bool &served) {
+    return detail::run_file_io([&] { served = serve_static(request, response); });
   }
 
   Task<void> serve(std::shared_ptr<detail::Connection> connection) {
@@ -767,16 +808,14 @@ public:
       const auto timeout = request_count == 0 ? options.request_timeout
                                               : options.keep_alive_timeout;
       if (request_count) connection->schedule_http_cleanup();
-      // Keep the scan cursor in this session while waiting for the next
-      // request. The server only needs a socket timeout for header reads.
-      std::size_t start = 0;
-      // A partial scan needs only the cursor across a read. Keep each poll
-      // result local, and retain just the error code for a possible rejection.
+      detail::HeadInput incoming;
+      // Only the cursor survives a partial read. Keep the poll result
+      // local and retain just the error code for a possible rejection.
       std::string_view input;
       Error header_error = Error::none;
       for (;;) {
         {
-          auto bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
+          auto bytes = incoming.poll(buffer, options.max_header_size);
           if (!bytes) {
             header_error = bytes.error().code;
             break;
@@ -786,32 +825,23 @@ public:
             break;
           }
         }
-        if (connection->secure()) {
-          auto chunk = co_await connection->start_read(timeout, /*short_lived=*/true);
-          if (!chunk || chunk->eof) {
-            header_error = chunk ? Error::protocol : chunk.error().code;
-            break;
-          }
-          buffer.append_view(chunk->view());
-        } else {
-          auto read = co_await connection->read_into(buffer, timeout);
-          if (!read || !*read) {
-            header_error = read ? Error::protocol : read.error().code;
-            break;
-          }
+        auto pending = co_await detail::Connection::read_input(
+            connection, timeout, /*short_lived=*/true);
+        auto chunk = co_await pending;
+        if (!chunk || chunk->eof) {
+          header_error = chunk ? Error::protocol : chunk.error().code;
+          break;
         }
+        incoming.receive(buffer, std::move(*chunk));
       }
+      detail::RequestHeadResult parsed;
+      if (header_error == Error::none)
+        header_error = detail::parse_request_head_into(
+            parsed, buffer, input, false, &spare_headers).code;
       if (header_error != Error::none) {
+        incoming.release();
         if (header_error == Error::body_too_large || header_error == Error::protocol)
           co_await reject_head(connection, header_error);
-        break;
-      }
-      auto parsed = detail::parse_request_head(buffer, input, false);
-      if (!parsed) {
-        if (parsed.error().code == Error::body_too_large ||
-            parsed.error().code == Error::protocol) {
-          co_await reject_head(connection, parsed.error().code);
-        }
         break;
       }
       connection->in_request_ = true;
@@ -819,36 +849,131 @@ public:
       // object: it is only ever touched while `parsed` is alive, and a duplicate
       // would be reserved in this frame (which stays resident while the session
       // waits for its next request) for no benefit.
-      Request &request = parsed->request;
+      Request &request = parsed.request;
       request.remote_address = connection->remote_address();
       request.remote_port = connection->remote_port();
-      if (const auto route = find_stream_route(request)) {
-        auto &entry = stream_routes[*route];
-        // Stream handlers observe the fields before the body is consumed.
-        request.headers = parsed->body.headers;
-        const auto body_limit = entry.options.max_body_size == 0
-                                    ? options.max_body_size
-                                    : entry.options.max_body_size;
-        if (parsed->body.content_length &&
-            *parsed->body.content_length > body_limit) {
-          // Name the discarded result in each rejection branch so its storage
-          // can be reused by the rest of the session.
-          Response response;
-          response.status = 413;
-          response.keep_alive = false;
-          response.set_content(status_reason(response.status));
-          [[maybe_unused]] auto error = co_await detail::write_response(
-              connection, request, response, options.request_timeout);
-          break;
-        }
-        auto source = make_body_source(connection, request, parsed->body, entry, body_limit);
-        RequestBodyStream body(source);
+      {
+        const auto stream = find_stream_route(request);
+        std::shared_ptr<ServerRequestBodySource> source;
+        RequestBodyStream body;
         Response response;
+        if (stream) {
+          incoming.keep_tail(buffer);
+          auto &entry = stream_routes[*stream];
+          // Stream handlers observe the fields before the body is consumed.
+          request.headers = parsed.body.headers;
+          const auto body_limit = entry.options.max_body_size == 0
+                                      ? options.max_body_size
+                                      : entry.options.max_body_size;
+          if (parsed.body.content_length &&
+              *parsed.body.content_length > body_limit) {
+            // Name the discarded result in each rejection branch so its storage
+            // can be reused by the rest of the session.
+            response.status = 413;
+            response.keep_alive = false;
+            response.set_content(status_reason(response.status));
+            [[maybe_unused]] auto error = co_await detail::write_response(
+                connection, request, response, options.request_timeout);
+            break;
+          }
+          source = make_body_source(connection, request, parsed.body, entry, body_limit);
+          body = RequestBodyStream(source);
+        } else {
+          // A request that declares no body needs no body reader at all. Skipping
+          // the call avoids a coroutine frame, its shared state and the header
+          // round-trip through the body reader for the most common request shape.
+          const bool has_body = parsed.body.chunked ||
+                                parsed.body.content_length.value_or(0) != 0 ||
+                                parsed.body.expect_continue;
+          if (has_body) {
+            const auto &state = parsed.body;
+            const bool fixed = !state.expect_continue && !state.chunked &&
+                (!options.auto_decompress_request ||
+                 !detail::find_header(state.headers, "Content-Encoding"));
+            if (!fixed) incoming.keep_tail(buffer);
+            bool ok;
+            {
+              auto request_body = !fixed
+                ? co_await detail::read_request_body(connection, buffer, parsed.body, body_options)
+                : state.content_length.value_or(0) <= incoming.tail(buffer).size()
+                    ? incoming.read_body(buffer, state.content_length, body_options)
+                    : co_await detail::read_fixed_request_body(connection, buffer, parsed.body,
+                                                                body_options, incoming);
+              ok = static_cast<bool>(request_body);
+              if (ok) {
+                request.body = std::move(*request_body);
+              } else {
+                response.status = request_body.error().code == Error::body_too_large
+                                      ? 413
+                                      : request_body.error().code == Error::timeout ? 408
+                                                                                    : 400;
+                response.keep_alive = false;
+                response.set_content(request_body.error().message);
+              }
+            }
+            if (!ok) {
+              [[maybe_unused]] auto error = co_await detail::write_response(
+                  connection, request, response, options.request_timeout);
+              break;
+            }
+          } else {
+            incoming.keep_tail(buffer);
+          }
+          request.headers = std::move(parsed.body.headers);
+          parse_form(request);
+          if (detail::is_websocket_upgrade(request)) {
+            const auto route = find_ws_route(request);
+            if (!route) {
+              response.status = 404;
+              response.keep_alive = false;
+              default_error_handler(request, response);
+              [[maybe_unused]] auto error = co_await detail::write_response(
+                  connection, request, response, options.request_timeout);
+              break;
+            }
+            auto &entry = websocket_routes[*route];
+            auto selected = select_protocol(entry, request);
+            auto handshake = co_await detail::websocket_server_handshake(
+                connection, request, selected, options.request_timeout);
+            if (handshake) break;
+            auto channel = open_websocket(connection, std::move(selected));
+            WebSocket socket(channel);
+            bool handler_failed = false;
+            try {
+              co_await entry.handler(request, socket);
+            } catch (...) {
+              handler_failed = true;
+            }
+            if (socket.open())
+              co_await socket.close(handler_failed ? 1011 : 1000,
+                                    handler_failed ? "Handler error" : "");
+            session_finished(*connection);
+            co_return;
+          }
+        }
+
         response.version = request.version;
         response.keep_alive = request.keep_alive;
         try {
           if (!pre_routing || !pre_routing(request, response)) {
-            co_await entry.handler(request, body, response);
+            if (stream) {
+              co_await stream_routes[*stream].handler(request, body, response);
+            } else if (const auto route = find_route(request)) {
+              auto &entry = routes[*route];
+              if (entry.async)
+                co_await entry.async(request, response);
+              else
+                co_await workers->execute(
+                    [&entry, &request, &response] { entry.sync(request, response); });
+            } else {
+              bool served = false;
+              if (!mounts.empty())
+                co_await try_mount(request, response, served);
+              if (!served) {
+                response.status = 404;
+                (error_handler ? error_handler : default_error_handler)(request, response);
+              }
+            }
             if (post_routing) post_routing(request, response);
           }
         } catch (...) {
@@ -856,23 +981,27 @@ public:
               request, response, std::current_exception());
         }
         if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
-        source->detach_request();
+        if (source) source->detach_request();
         if (!connection->open()) break;
-        request.headers = source->headers();
-        if (source->error() && response.status == 200 && response.body.empty() &&
-            !response.is_streaming()) {
-          response.status = source->error().code == Error::body_too_large
-                                ? 413
-                                : source->error().code == Error::timeout ? 408
-                                                                         : 400;
-          response.set_content(source->error().message);
+        if (source) {
+          request.headers = source->headers();
+          if (source->error() && response.status == 200 && response.body.empty() &&
+              !response.is_streaming()) {
+            response.status = source->error().code == Error::body_too_large
+                                  ? 413
+                                  : source->error().code == Error::timeout ? 408
+                                                                           : 400;
+            response.set_content(source->error().message);
+          }
+          if (!source->complete()) response.keep_alive = false;
         }
-        if (!source->complete()) response.keep_alive = false;
         if (request_count + 1 >= options.keep_alive_max_requests || stopping)
           response.keep_alive = false;
         auto error = co_await send_response(connection, request, response);
+        // A close-delimited stream or a failed file open can disable keep-alive
+        // while generating the response. Send EOF as soon as the write finishes.
         const bool reusable = response.keep_alive && request.keep_alive &&
-                              source->complete();
+                              (!source || source->complete());
         if (logger) {
           try {
             logger(request, response);
@@ -882,138 +1011,8 @@ public:
         ++request_count;
         connection->in_request_ = false;
         if (error || !reusable) break;
-        continue;
       }
-
-      // A request that declares no body needs no body reader at all. Skipping
-      // the call avoids a coroutine frame, its shared state and the header
-      // round-trip through the body reader for the most common request shape.
-      const bool has_body = parsed->body.chunked ||
-                            parsed->body.content_length.value_or(0) != 0 ||
-                            parsed->body.expect_continue;
-      if (has_body) {
-        const auto &state = parsed->body;
-        const bool buffered = !state.expect_continue && !state.chunked &&
-            state.content_length.value_or(0) <= buffer.size() &&
-            (!options.auto_decompress_request ||
-             !detail::find_header(state.headers, "Content-Encoding"));
-        auto request_body = buffered
-            ? detail::read_buffered_body(buffer, state.content_length, body_options)
-            : co_await detail::read_request_body(connection, buffer, parsed->body,
-                                                 body_options);
-        if (!request_body) {
-          Response response;
-          response.status = request_body.error().code == Error::body_too_large
-                                ? 413
-                                : request_body.error().code == Error::timeout ? 408
-                                                                              : 400;
-          response.keep_alive = false;
-          response.set_content(request_body.error().message);
-          [[maybe_unused]] auto error = co_await detail::write_response(
-              connection, request, response, options.request_timeout);
-          break;
-        }
-        request.body = std::move(*request_body);
-      }
-      request.headers = std::move(parsed->body.headers);
-      // Borrowed lookup: the common non-multipart body path must not allocate a
-      // Content-Type copy just to compare a prefix.
-      const auto *content_type =
-          detail::find_header(request.headers, "Content-Type");
-      if (content_type &&
-          detail::istarts_with(*content_type, "multipart/form-data")) {
-        auto files = parse_multipart(request.body, *content_type);
-        if (files) request.files = std::move(*files);
-      }
-
-      if (detail::is_websocket_upgrade(request)) {
-        const auto route = find_ws_route(request);
-        if (!route) {
-          Response response;
-          response.status = 404;
-          response.keep_alive = false;
-          default_error_handler(request, response);
-          [[maybe_unused]] auto error = co_await detail::write_response(
-              connection, request, response, options.request_timeout);
-          break;
-        }
-        auto &entry = websocket_routes[*route];
-        std::vector<std::string> offered;
-        for (const auto &value :
-             request.headers.get_all("Sec-WebSocket-Protocol")) {
-          auto protocols = detail::split_tokens(value, ',');
-          offered.insert(offered.end(), protocols.begin(), protocols.end());
-        }
-        std::string selected = entry.selector ? entry.selector(offered) : "";
-        if (!selected.empty() &&
-            (!detail::valid_header_name(selected) ||
-             std::ranges::find(offered, selected) == offered.end())) {
-          selected.clear();
-        }
-        auto handshake = co_await detail::websocket_server_handshake(
-            connection, request, selected, options.request_timeout);
-        if (handshake) break;
-        auto channel = detail::make_websocket_channel(
-            connection, std::move(buffer), false, selected,
-            options.request_timeout);
-        WebSocket socket(channel);
-        bool handler_failed = false;
-        try {
-          co_await entry.handler(request, socket);
-        } catch (...) {
-          handler_failed = true;
-        }
-        if (socket.open())
-          co_await socket.close(handler_failed ? 1011 : 1000,
-                                handler_failed ? "Handler error" : "");
-        session_finished(*connection);
-        co_return;
-      }
-
-      Response response;
-      response.version = request.version;
-      response.keep_alive = request.keep_alive;
-      try {
-        if (!pre_routing || !pre_routing(request, response)) {
-          if (const auto route = find_route(request)) {
-            auto &entry = routes[*route];
-            if (entry.async)
-              co_await entry.async(request, response);
-            else
-              co_await workers->execute(
-                  [&entry, &request, &response] { entry.sync(request, response); });
-          } else {
-            bool served = false;
-            if (!mounts.empty())
-              co_await detail::run_file_io([&] { served = serve_static(request, response); });
-            if (!served) {
-              response.status = 404;
-              (error_handler ? error_handler : default_error_handler)(request, response);
-            }
-          }
-          if (post_routing) post_routing(request, response);
-        }
-      } catch (...) {
-        (exception_handler ? exception_handler : default_exception_handler)(
-            request, response, std::current_exception());
-      }
-      if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
-      if (!connection->open()) break;
-      if (request_count + 1 >= options.keep_alive_max_requests || stopping)
-        response.keep_alive = false;
-      auto error = co_await send_response(connection, request, response);
-      // A close-delimited stream or a failed file open can disable keep-alive
-      // while generating the response. Send EOF as soon as the write finishes.
-      const bool reusable = response.keep_alive && request.keep_alive;
-      if (logger) {
-        try {
-          logger(request, response);
-        } catch (...) {
-        }
-      }
-      ++request_count;
-      connection->in_request_ = false;
-      if (error || !reusable) break;
+      ServerAccess::recycle(request.headers, spare_headers);
     }
     connection->close();
     session_finished(*connection);
@@ -1402,12 +1401,14 @@ public:
   }
 
   ServerOptions options;
+  Headers spare_headers;
   // Ordinary request bodies use the same immutable limits on every session.
-  const detail::HttpReadOptions body_options{
+  const detail::HttpReadLimits body_limits{
       .max_header_size = options.max_header_size,
       .max_body_size = options.max_body_size,
       .read_timeout = options.request_timeout,
       .auto_decompress = options.auto_decompress_request};
+  const detail::HttpReadOptions body_options{.limits = body_limits};
   std::shared_ptr<detail::Runtime> runtime;
   std::unique_ptr<WorkerPool> workers;
   std::shared_ptr<detail::Listener> listener;

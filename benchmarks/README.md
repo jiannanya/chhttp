@@ -89,6 +89,33 @@ build-bench/chhttp_benchmarks 1 memory-capacity
 build-bench/chhttp_benchmarks 1 memory-stream
 ```
 
+## HTTP request and connection memory
+
+Compared with `1d98dd2` on an Apple M4 Max using Apple Clang 17, Release,
+TLS and compression enabled, and LTO off. Run `chhttp_allocations` without
+arguments for TCP or with the test certificate directory for TLS. Each row
+shows the mean per warm loopback round trip across both endpoints. Bytes
+are cumulative ordinary C++ allocation requests. Peak and resident memory
+require separate measurements.
+
+| Operation | Calls before → after | Requested bytes before → after |
+|---|---:|---:|
+| HTTP GET, 4 B | 8.09 → 4.09 | 4,044 → 1,380 |
+| HTTP GET with timeouts, 4 B | 9.09 → 4.09 | 4,444 → 1,476 |
+| HTTP GET with awaited delivery, 4 B | 10.09 → 6.09 | 4,436 → 1,940 |
+| HTTPS GET, 4 B | 10.12 → 4.12 | 5,162 → 1,394 |
+| HTTP echo, 4 KiB | 17.09 → 13.09 | 16,741 → 14,029 |
+| HTTPS echo, 4 KiB | 19.12 → 13.12 | 17,986 → 14,170 |
+
+Four shared 32 KiB read blocks replace two, adding 64 KiB of static
+buffer space across the library. On this build, each client stores 96 B
+of shared timeout and read limits. A server retains at most one empty
+header array of up to 12 entries (576 B here). It destroys the field
+strings before reusing the array.
+
+Rebuild applications and libraries using the public header together.
+The coroutine promise layout for `Task` has changed.
+
 ## Response storage, chunked parsing, TLS and WebSockets
 
 The reference is `0d7766a`. Both builds used Apple Clang 17 on an M4 Max

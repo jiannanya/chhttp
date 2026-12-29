@@ -1,4 +1,5 @@
 #include "detail.hpp"
+#include "byte_scan.hpp"
 
 #include <array>
 #include <cerrno>
@@ -181,58 +182,6 @@ StreamHandler make_file_producer(std::filesystem::path path,
     if (exception) std::rethrow_exception(exception);
   };
 }
-std::string quote_parameter(std::string_view value) {
-  std::string output;
-  output.reserve(value.size());
-  for (char ch : value) {
-    if (ch == '\r' || ch == '\n') continue;
-    if (ch == '\\' || ch == '"') output.push_back('\\');
-    output.push_back(ch);
-  }
-  return output;
-}
-
-Result<MultipartPart> parse_part_head(std::string_view input) {
-  MultipartPart part;
-  if (!input.empty() && input.size() <= 4096)
-    part.headers.reserve(1 + static_cast<std::size_t>(std::count(input.begin(), input.end(), '\n')));
-  std::size_t dispositions = 0;
-  std::size_t content_types = 0;
-  std::size_t cursor = 0;
-  while (cursor < input.size()) {
-    const auto end = input.find("\r\n", cursor);
-    const auto line_end = end == std::string_view::npos ? input.size() : end;
-    const auto line = input.substr(cursor, line_end - cursor);
-    if (line.find('\n') != std::string_view::npos)
-      return ErrorInfo{Error::multipart, "Bare LF in multipart header"};
-    const auto colon = line.find(':');
-    if (colon == std::string_view::npos)
-      return ErrorInfo{Error::multipart, "Malformed multipart header"};
-    const auto name = detail::trim_whitespace(line.substr(0, colon));
-    const auto value = detail::trim_whitespace(line.substr(colon + 1));
-    if (!detail::valid_header_name(name) || !detail::valid_header_value(value))
-      return ErrorInfo{Error::multipart, "Invalid multipart header"};
-    part.headers.add(std::string(name), std::string(value));
-    if (detail::iequals(name, "Content-Type")) {
-      ++content_types;
-      part.content_type = value;
-    } else if (detail::iequals(name, "Content-Disposition")) {
-      ++dispositions;
-      if (auto error = detail::parse_multipart_disposition(value, part, true))
-        return error;
-    }
-    if (end == std::string_view::npos) break;
-    cursor = end + 2;
-  }
-  if (dispositions != 1)
-    return ErrorInfo{Error::multipart,
-                     "Multipart part requires one Content-Disposition"};
-  if (content_types > 1)
-    return ErrorInfo{Error::multipart,
-                     "Multipart part has ambiguous Content-Type headers"};
-  return part;
-}
-
 void validate_part_metadata(const MultipartPart &part) {
   if (part.name.empty() || part.name.find_first_of("\r\n") != std::string::npos)
     throw std::invalid_argument("Multipart part name is invalid");
@@ -247,82 +196,197 @@ void validate_part_metadata(const MultipartPart &part) {
   }
 }
 
-std::string serialize_part_head(const MultipartPart &part) {
-  std::string output = "Content-Disposition: form-data; name=\"" +
-                       quote_parameter(part.name) + "\"";
-  if (!part.filename.empty())
-    output += "; filename=\"" + quote_parameter(part.filename) + "\"";
-  output += "\r\n";
-  if (!part.content_type.empty())
-    output += "Content-Type: " + part.content_type + "\r\n";
-  for (const auto &[name, value] : part.headers) {
-    if (detail::iequals(name, "Content-Disposition") ||
-        detail::iequals(name, "Content-Type"))
-      continue;
-    if (detail::valid_header_name(name) && detail::valid_header_value(value))
-      output += name + ": " + value + "\r\n";
+constexpr auto json_unicode = [] {
+  constexpr char hex[] = "0123456789abcdef";
+  std::array<std::array<char, 6>, 32> table{};
+  for (unsigned i = 0; i < table.size(); ++i)
+    table[i] = {'\\', 'u', '0', '0', hex[i >> 4], hex[i & 15]};
+  return table;
+}();
+constexpr auto json_short_escape = [] {
+  std::array<char, 256> table{};
+  table['"'] = '"';
+  table['\\'] = '\\';
+  table['\b'] = 'b';
+  table['\f'] = 'f';
+  table['\n'] = 'n';
+  table['\r'] = 'r';
+  table['\t'] = 't';
+  return table;
+}();
+constexpr auto json_cost = [] {
+  std::array<unsigned char, 256> table{};
+  for (std::size_t ch = 0; ch < table.size(); ++ch)
+    table[ch] = json_short_escape[ch] ? 1 : ch < 0x20 ? 5 : 0;
+  return table;
+}();
+
+std::size_t json_escape_extra(std::string_view remaining) noexcept {
+  std::size_t extra = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (remaining.size() >= 16) {
+    const auto costs = vld1q_u8_x2(json_cost.data());
+    while (remaining.size() >= 16) {
+      // A control byte adds up to five bytes, so 51 vectors can be
+      // accumulated in byte lanes without an overflow.
+      const auto vectors = (std::min)(remaining.size() / 16, std::size_t{51});
+      auto counts = vdupq_n_u8(0);
+      const auto *input = reinterpret_cast<const std::uint8_t *>(remaining.data());
+      for (std::size_t i = 0; i < vectors; ++i) {
+        const auto bytes = vld1q_u8(input + 16 * i);
+        const auto quoted = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')),
+                                     vceqq_u8(bytes, vdupq_n_u8('\\')));
+        counts = vaddq_u8(counts, vsubq_u8(vqtbl2q_u8(costs, bytes), quoted));
+      }
+      extra += vaddlvq_u8(counts);
+      remaining.remove_prefix(vectors * 16);
+    }
   }
-  output += "\r\n";
-  return output;
+#else
+  // Pass whole words with no control, quote or backslash. Only the
+  // presence of a zero byte matters, not its position within the word.
+  constexpr std::uint64_t one = 0x0101010101010101ull;
+  constexpr std::uint64_t high = one * 0x80;
+  while (remaining.size() >= 8) {
+    std::uint64_t word;
+    std::memcpy(&word, remaining.data(), sizeof(word));
+    const auto control = ~(word | ((word & ~high) + 0x60 * one));
+    const auto quote = word ^ (one * '"');
+    const auto slash = word ^ (one * '\\');
+    if ((control | ((quote - one) & ~quote) | ((slash - one) & ~slash)) & high) break;
+    remaining.remove_prefix(8);
+  }
+#endif
+  for (const unsigned char ch : remaining) extra += json_cost[ch];
+  return extra;
 }
 
-std::string json_escape(std::string_view value) {
-  unsigned needs_escape = 0;
-  for (const unsigned char ch : value)
-    needs_escape |= ch < 0x20 || ch == '"' || ch == '\\';
-  if (!needs_escape) return std::string(value);
-  constexpr char hex[] = "0123456789abcdef";
-  static constexpr auto short_escape = [] {
-    std::array<char, 256> table{};
-    table['"'] = '"';
-    table['\\'] = '\\';
-    table['\b'] = 'b';
-    table['\f'] = 'f';
-    table['\n'] = 'n';
-    table['\r'] = 'r';
-    table['\t'] = 't';
+void write_json_byte(char *&out, unsigned char ch) noexcept {
+  if (const auto escaped = json_short_escape[ch]) {
+    *out++ = '\\';
+    *out++ = escaped;
+  } else if (ch < 0x20) {
+    std::memcpy(out, json_unicode[ch].data(), 6);
+    out += 6;
+  } else {
+    *out++ = static_cast<char>(ch);
+  }
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+void write_json_literals(char *&out, std::string_view &value) noexcept {
+  // Store a run of literals directly. At an escape only the prefix
+  // is committed and the store is overwritten from that point on.
+  while (value.size() >= 16) {
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const auto quoted = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')),
+                                 vceqq_u8(bytes, vdupq_n_u8('\\')));
+    const auto mask = detail::match_mask(vorrq_u8(quoted, vcltq_u8(bytes, vdupq_n_u8(32))));
+    vst1q_u8(reinterpret_cast<std::uint8_t *>(out), bytes);
+    if (!mask) {
+      out += 16;
+      value.remove_prefix(16);
+      continue;
+    }
+    const auto literals = std::countr_zero(mask) / 4;
+    out += literals;
+    value.remove_prefix(literals);
+    write_json_byte(out, static_cast<unsigned char>(value.front()));
+    value.remove_prefix(1);
+  }
+}
+
+void write_json_groups(char *&out, std::string_view &value) noexcept {
+  // Each position selects the prefix backslash (when needed) and
+  // the literal or escape code in the interleaved vector.
+  static constexpr auto shuffles = [] {
+    std::array<std::array<std::uint8_t, 8>, 16> table{};
+    for (unsigned m = 0; m < table.size(); ++m) {
+      unsigned j = 0;
+      for (unsigned i = 0; i < 4; ++i) {
+        if (m & (1u << i)) table[m][j++] = 2 * i;
+        table[m][j++] = 2 * i + 1;
+      }
+    }
     return table;
   }();
-  std::string output;
-  static constexpr auto escape_extra = [] {
-    std::array<unsigned char, 256> table{};
-    for (std::size_t ch = 0; ch < table.size(); ++ch)
-      table[ch] = short_escape[ch] ? 1 : ch < 0x20 ? 5 : 0;
-    return table;
-  }();
-  auto size = value.size();
-  if (size > output.max_size())
+  const auto codes = vld1q_u8_x2(reinterpret_cast<const std::uint8_t *>(json_short_escape.data()));
+  const uint8x8_t positions = {1, 2, 4, 8, 16, 32, 64, 128};
+  while (value.size() >= 16) {
+    const auto bytes = vld1_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const auto low = vclt_u8(bytes, vdup_n_u8(32));
+    const auto values = vbsl_u8(low, vqtbl2_u8(codes, bytes), bytes);
+    // A control with no short code needs a six-byte Unicode escape.
+    if (!vminv_u8(values)) break;
+    const auto quotes = vorr_u8(vceq_u8(bytes, vdup_n_u8('"')), vceq_u8(bytes, vdup_n_u8('\\')));
+    const auto flags = vorr_u8(quotes, low);
+    const auto selected = vaddv_u8(vand_u8(flags, positions));
+    const auto chars = vzip_u8(vdup_n_u8('\\'), values);
+    const auto low4 = vld1_u8(shuffles[selected & 15].data());
+    const auto high4 = vld1_u8(shuffles[selected >> 4].data());
+    // Each nibble holds the number of backslashes in its half.
+    const uint8x8_t weight = {1, 1, 1, 1, 16, 16, 16, 16};
+    const auto sizes = vaddv_u8(vand_u8(flags, weight));
+    // At least 16 bytes of output remain. The second store overwrites
+    // unused bytes of the first, and the tail covers the final padding.
+    auto *dst = reinterpret_cast<std::uint8_t *>(out);
+    vst1_u8(dst, vtbl1_u8(chars.val[0], low4));
+    vst1_u8(dst + 4 + (sizes & 15), vtbl1_u8(chars.val[1], high4));
+    out += 8 + (sizes & 15) + (sizes >> 4);
+    value.remove_prefix(8);
+  }
+}
+#endif
+
+std::string json_escape(std::string_view value, bool open_quote = false) {
+  const auto max_size = std::string{}.max_size();
+  if (value.size() > max_size - open_quote)
     throw std::length_error("Escaped JSON string exceeds the string size limit");
+  auto size = value.size() + open_quote;
   // Each byte adds at most five bytes. Accumulate a bounded block before
   // checking its total, including for an arbitrarily long Base64 prefix.
   for (auto rest = value; !rest.empty();) {
-    const auto block = rest.substr(0, output.max_size() / 6);
-    std::size_t extra = 0;
-    for (const unsigned char ch : block)
-      extra += escape_extra[ch];
-    if (extra > output.max_size() - size)
+    const auto block = rest.substr(0, max_size / 6);
+    const auto extra = json_escape_extra(block);
+    if (extra > max_size - size)
       throw std::length_error("Escaped JSON string exceeds the string size limit");
     size += extra;
     rest.remove_prefix(block.size());
   }
-  output.resize(size);
+  if (size == value.size() + open_quote) {
+    if (!open_quote) return std::string(value);
+    std::string quoted;
+    quoted.reserve(value.size() + 1);
+    quoted.push_back('"');
+    quoted.append(value);
+    return quoted;
+  }
+  std::string output(size, '\0');
   auto *out = output.data();
+  if (open_quote) *out++ = '"';
+  const auto extra = size - value.size() - open_quote;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if constexpr (std::endian::native == std::endian::little) {
+    if (extra < value.size() / 8) write_json_literals(out, value);
+  }
+  if (value.size() >= 16) write_json_groups(out, value);
+#endif
   // Mixed text can emit four one- or two-byte codes with independent
   // lookups. The next store overwrites each literal's padding byte. Leave
   // at least one input byte for the tail so even the last store fits.
   static constexpr auto pairs = [] {
     std::array<std::array<char, 2>, 256> table{};
     for (unsigned i = 0; i < table.size(); ++i)
-      table[i] = {short_escape[i] ? '\\' : static_cast<char>(i), short_escape[i]};
+      table[i] = {json_short_escape[i] ? '\\' : static_cast<char>(i), json_short_escape[i]};
     return table;
   }();
   // Heavily escaped text is cheaper in the scalar loop. It also handles
   // any remaining input once a six-byte Unicode escape is encountered.
-  if (size - value.size() < value.size()) {
+  if (extra < value.size()) {
     while (value.size() > 4) {
       const auto *p = reinterpret_cast<const unsigned char *>(value.data());
-      const auto a = escape_extra[p[0]], b = escape_extra[p[1]];
-      const auto c = escape_extra[p[2]], d = escape_extra[p[3]];
+      const auto a = json_cost[p[0]], b = json_cost[p[1]];
+      const auto c = json_cost[p[2]], d = json_cost[p[3]];
       if ((a | b | c | d) > 1) break;
       std::memcpy(out, pairs[p[0]].data(), 2);
       std::memcpy(out + 1 + a, pairs[p[1]].data(), 2);
@@ -332,19 +396,7 @@ std::string json_escape(std::string_view value) {
       value.remove_prefix(4);
     }
   }
-  for (const unsigned char ch : value) {
-    if (const auto escaped = short_escape[ch]) {
-      *out++ = '\\';
-      *out++ = escaped;
-    } else if (ch < 0x20) {
-      std::memcpy(out, "\\u00", 4);
-      out += 4;
-      *out++ = hex[ch >> 4];
-      *out++ = hex[ch & 15];
-    } else {
-      *out++ = static_cast<char>(ch);
-    }
-  }
+  for (const unsigned char ch : value) write_json_byte(out, ch);
   return output;
 }
 
@@ -762,8 +814,7 @@ public:
       error = {Error::multipart, "Invalid multipart boundary"};
       return;
     }
-    first_marker = "--" + *parsed;
-    delimiter = "\r\n" + first_marker;
+    delimiter = "\r\n--" + *parsed;
   }
 
   Result<std::vector<MultipartEvent>> feed(std::string_view input) {
@@ -778,7 +829,7 @@ public:
       const auto prefix = buffer.view();
       // In the body, a prefix without CR cannot start a delimiter across the
       // join. Emit it with the incoming payload and search the borrowed span.
-      if (prefix.empty() || (state == State::body && count >= 1024 &&
+      if (prefix.empty() || (state == State::body && count >= 512 &&
                              prefix.find('\r') == std::string_view::npos)) {
         if (auto failed = parse_available(bytes, events, prefix)) return failed;
         buffer.clear();
@@ -799,6 +850,7 @@ public:
                             std::string_view body_prefix = {}) {
     for (;;) {
       if (state == State::first_boundary) {
+        const auto first_marker = std::string_view(delimiter).substr(2);
         auto position = bytes.find(first_marker, search_from);
         while (position != std::string_view::npos && position != 0 &&
                (position < 2 || bytes.substr(position - 2, 2) != "\r\n"))
@@ -851,16 +903,20 @@ public:
         }
         if (end > options.max_header_size)
           return fail("Multipart part headers exceed configured limit");
-        auto parsed = parse_part_head(bytes.substr(0, end));
-        if (!parsed) return fail(parsed.error().message);
+        MultipartPart part;
+        if (auto failure = detail::parse_multipart_head(bytes.substr(0, end), part))
+          return fail(std::move(failure.message));
         if (part_count >= options.max_parts)
           return fail("Too many multipart parts");
-        current = std::move(*parsed);
+        current = std::move(part);
         current_size = 0;
-        events.push_back({MultipartEventType::part_begin, part_count,
-                          current, {}});
-        ++part_count;
         bytes.remove_prefix(end + 4);
+        if (events.empty() && bytes.size() >= delimiter.size() + 2) {
+          events.reserve(detail::multipart_reserve_hint(
+              bytes, delimiter, options.max_parts - part_count, true));
+        }
+        events.push_back({MultipartEventType::part_begin, part_count, current, {}});
+        ++part_count;
         search_from = 0;
         state = State::body;
       } else if (state == State::body) {
@@ -869,7 +925,7 @@ public:
           body_prefix = {};
           return true;
         };
-        auto position = bytes.find(delimiter);
+        const auto position = detail::find_multipart_delimiter(bytes, delimiter);
         if (position != std::string_view::npos) {
           const auto suffix = position + delimiter.size();
           if (bytes.size() < suffix + 2) {
@@ -884,8 +940,10 @@ public:
             continue;
           }
           if (!emit(position)) return error;
-          events.push_back({MultipartEventType::part_end, part_count - 1,
-                            std::move(current), {}});
+          auto &event = events.emplace_back();
+          event.type = MultipartEventType::part_end;
+          event.part_index = part_count - 1;
+          event.part = std::move(current);
           bytes.remove_prefix(suffix);
           state = State::boundary_suffix;
         } else {
@@ -942,15 +1000,15 @@ public:
       data.append(prefix);
       data.append(bytes);
     }
-    events.push_back({MultipartEventType::part_data, part_count - 1,
-                      {}, std::move(data)});
+    auto &event = events.emplace_back();
+    event.part_index = part_count - 1;
+    event.data = std::move(data);
     return true;
   }
 
   MultipartParserOptions options;
   ErrorInfo error;
   State state{State::first_boundary};
-  std::string first_marker;
   std::string delimiter;
   detail::ReadBuffer buffer;
   std::size_t search_from{0};
@@ -986,8 +1044,12 @@ Task<ErrorInfo> consume_multipart(RequestBodyStream &body,
                                   MultipartParserOptions options) {
   MultipartParser parser(std::move(content_type), options);
   ErrorInfo parser_error;
-  auto dispatch = [&](std::vector<MultipartEvent> events) -> Task<bool> {
-    for (auto &event : events) {
+  auto dispatch = [&](Result<std::vector<MultipartEvent>> events) -> Task<bool> {
+    if (!events) {
+      parser_error = events.error();
+      co_return false;
+    }
+    for (auto &event : *events) {
       bool accepted = true;
       if (event.type == MultipartEventType::part_begin &&
           callbacks.on_part_begin)
@@ -1003,19 +1065,12 @@ Task<ErrorInfo> consume_multipart(RequestBodyStream &body,
     co_return true;
   };
   auto consumed = co_await body.consume(
-      [&](std::string_view data) -> Task<bool> {
-        auto events = parser.feed(data);
-        if (!events) {
-          parser_error = events.error();
-          co_return false;
-        }
-        co_return co_await dispatch(std::move(*events));
-      });
+      [&](std::string_view data) { return dispatch(parser.feed(data)); });
   if (parser_error) co_return parser_error;
   if (consumed) co_return consumed;
   auto final_events = parser.finish();
   if (!final_events) co_return final_events.error();
-  if (!co_await dispatch(std::move(*final_events)))
+  if (!final_events->empty() && !co_await dispatch(std::move(final_events)))
     co_return ErrorInfo{Error::cancelled,
                         "Multipart consumer cancelled the transfer"};
   co_return ErrorInfo{};
@@ -1027,12 +1082,7 @@ public:
     MultipartPart metadata;
     StreamHandler producer;
     std::optional<std::uint64_t> size;
-    std::string data;
   };
-
-  std::string prefix(const Part &part) const {
-    return "--" + boundary + "\r\n" + serialize_part_head(part.metadata);
-  }
 
   std::string boundary;
   std::vector<Part> parts;
@@ -1052,7 +1102,7 @@ MultipartWriter &MultipartWriter::add_field(std::string name, std::string value,
   part.metadata.content_type = std::move(content_type);
   validate_part_metadata(part.metadata);
   part.size = value.size();
-  part.data = std::move(value);
+  part.metadata.content = std::move(value);
   impl_->parts.push_back(std::move(part));
   return *this;
 }
@@ -1115,7 +1165,8 @@ std::optional<std::uint64_t> MultipartWriter::content_length() const {
   };
   for (const auto &part : impl_->parts) {
     if (!part.size) return std::nullopt;
-    if (!add(impl_->prefix(part).size()) || !add(*part.size) || !add(2))
+    if (!add(detail::multipart_head_size(impl_->boundary.size(), part.metadata)) ||
+        !add(*part.size) || !add(2))
       return std::nullopt;
   }
   if (!add(impl_->boundary.size() + 6)) return std::nullopt;
@@ -1123,26 +1174,29 @@ std::optional<std::uint64_t> MultipartWriter::content_length() const {
 }
 
 Task<void> MultipartWriter::write(StreamWriter &writer) const {
+  std::string head;
   for (const auto &part : impl_->parts) {
-    if (!co_await writer.write(impl_->prefix(part))) co_return;
+    detail::format_multipart_head(head, impl_->boundary, part.metadata);
+    if (!co_await writer.write(head)) co_return;
+    if (head.capacity() > 64 * 1024) std::string{}.swap(head);
     if (part.producer) {
       co_await part.producer(writer);
       if (!writer.open()) co_return;
-    } else if (!part.data.empty() && !co_await writer.write(part.data)) {
+    } else if (!part.metadata.content.empty() &&
+               !co_await writer.write(part.metadata.content)) {
       co_return;
     }
     if (!co_await writer.write("\r\n")) co_return;
   }
-  co_await writer.write("--" + impl_->boundary + "--\r\n");
+  head.assign("--").append(impl_->boundary).append("--\r\n");
+  co_await writer.write(head);
 }
 
 void MultipartWriter::apply(Request &request) const {
   request.headers.set("Content-Type", content_type());
   auto self = *this;
   request.set_stream_body(
-      [self = std::move(self)](StreamWriter &writer) mutable -> Task<void> {
-        co_await self.write(writer);
-      },
+      [self = std::move(self)](StreamWriter &writer) { return self.write(writer); },
       content_length());
 }
 
@@ -1211,9 +1265,21 @@ std::string Base64Encoder::update(std::span<const std::byte> data) {
     if (pending_size_ == 2) pending_[1] = data[consumed + 1];
     return std::string(encoded, sizeof(encoded));
   }
-  if (groups > std::string{}.max_size() / 4)
-    throw std::length_error("Base64 output exceeds the string size limit");
-  std::string output(groups * 4, '\0');
+  // An incomplete trailing triple produces a final quartet. On large
+  // chunks allow it to be appended without growing the string again.
+  std::string output = [&] {
+    if (groups >= 64) {
+      const auto limit = std::string{}.max_size() / 4;
+      if (groups > limit)
+        throw std::length_error("Base64 output exceeds the string size limit");
+      if (groups < limit && data.size() + pending_size_ != groups * 3) {
+        std::string result(groups * 4 + 4, '\0');
+        result.resize(groups * 4);
+        return result;
+      }
+    }
+    return std::string(groups * 4, '\0');
+  }();
   char *destination = output.data();
   if (pending_size_ != 0) {
     // At least one triple is available. Fill only its missing one or two
@@ -1227,7 +1293,12 @@ std::string Base64Encoder::update(std::span<const std::byte> data) {
   }
   pending_size_ = data.size() % 3;
   const auto complete = data.size() - pending_size_;
-  if (complete < 3 * detail::base64_batch_triples) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  constexpr auto batch = detail::base64_batch_triples / 2;
+#else
+  constexpr auto batch = detail::base64_batch_triples;
+#endif
+  if (complete < 3 * batch) {
     const auto *bytes = reinterpret_cast<const char *>(data.data());
     for (std::size_t i = 0; i < complete; i += 3, destination += 4)
       detail::base64_encode_triple(bytes + i, destination);
@@ -1270,17 +1341,18 @@ base64_encoded_size(std::uint64_t input_size) noexcept {
   return groups * 4;
 }
 
+static Task<bool> failed_json_write(std::exception_ptr error = {}) {
+  if (error) std::rethrow_exception(error);
+  co_return false;
+}
+
 Task<bool> JsonStreamWriter::raw(std::string_view json) {
-  if (base64_string_open_) co_return false;
-  co_return co_await writer_.write(json);
+  if (base64_string_open_) return failed_json_write();
+  return writer_.write(json);
 }
 
 Task<bool> JsonStreamWriter::string(std::string_view value) {
-  static constexpr auto failed = [](std::exception_ptr error = {}) -> Task<bool> {
-    if (error) std::rethrow_exception(error);
-    co_return false;
-  };
-  if (base64_string_open_) return failed();
+  if (base64_string_open_) return failed_json_write();
   static constexpr auto block = [](StreamWriter &out, std::string_view &rest) {
     const auto bytes = rest.substr(0, 16 * 1024);
     rest.remove_prefix(bytes.size());
@@ -1300,35 +1372,66 @@ Task<bool> JsonStreamWriter::string(std::string_view value) {
     auto pending = writer_.write("\"");
     for (;;) {
       if (!pending.ready()) return resume(writer_, value, std::move(pending));
-      if (!pending.get()) return failed();
+      if (!pending.get()) return failed_json_write();
       if (value.empty()) return writer_.write("\"");
       pending = block(writer_, value);
     }
   } catch (...) {
-    return failed(std::current_exception());
+    return failed_json_write(std::current_exception());
   }
 }
 
 Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
-  if (base64_string_open_) co_return false;
+  if (base64_string_open_) return failed_json_write();
+  static constexpr auto start = [](JsonStreamWriter *writer,
+                                   Task<bool> pending) -> Task<bool> {
+    if (!co_await std::move(pending)) co_return false;
+    writer->base64_string_open_ = true;
+    co_return true;
+  };
   base64_.reset();
-  if (!co_await writer_.write_owned("\"" + json_escape(prefix))) co_return false;
-  base64_string_open_ = true;
-  co_return true;
+  try {
+    auto pending = writer_.write_owned(json_escape(prefix, true));
+    if (!pending.ready()) return start(this, std::move(pending));
+    if (!pending.get()) return failed_json_write();
+    base64_string_open_ = true;
+    return detail::CompletedWrite::success();
+  } catch (...) {
+    return failed_json_write(std::current_exception());
+  }
 }
 
 Task<bool> JsonStreamWriter::base64(std::span<const std::byte> data) {
-  if (!base64_string_open_) co_return false;
-  auto encoded = base64_.update(data);
-  co_return encoded.empty() || co_await writer_.write_owned(std::move(encoded));
+  if (!base64_string_open_) return failed_json_write();
+  try {
+    auto encoded = base64_.update(data);
+    if (encoded.empty()) return detail::CompletedWrite::success();
+    return writer_.write_owned(std::move(encoded));
+  } catch (...) {
+    return failed_json_write(std::current_exception());
+  }
 }
 
 Task<bool> JsonStreamWriter::end_base64_string() {
-  if (!base64_string_open_) co_return false;
-  auto tail = base64_.finish();
-  if (!tail.empty() && !co_await writer_.write(tail)) co_return false;
-  base64_string_open_ = false;
-  co_return co_await writer_.write("\"");
+  if (!base64_string_open_) return failed_json_write();
+  static constexpr auto finish = [](JsonStreamWriter *writer,
+                                    Task<bool> pending) -> Task<bool> {
+    if (!co_await std::move(pending)) co_return false;
+    writer->base64_string_open_ = false;
+    co_return co_await writer->writer_.write("\"");
+  };
+  try {
+    auto tail = base64_.finish();
+    if (!tail.empty()) {
+      auto pending = writer_.write(tail);
+      if (!pending.ready()) return finish(this, std::move(pending));
+      if (!pending.get()) return failed_json_write();
+    }
+    base64_string_open_ = false;
+    return writer_.write("\"");
+  } catch (...) {
+    return failed_json_write(std::current_exception());
+  }
 }
 
 bool JsonStreamWriter::open() const noexcept { return writer_.open(); }

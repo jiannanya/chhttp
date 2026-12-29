@@ -302,8 +302,9 @@ void benchmark_content_decode(std::size_t scale) {
                           "\r\n\r\n" + *encoded;
         const auto iterations = (size < 1024 ? 12000 : 1500) * scale;
         for (const std::string_view mode : {"buffered", "callback", "awaited"}) {
-          chhttp::detail::HttpReadOptions options;
-          options.auto_decompress = true;
+          chhttp::detail::HttpReadLimits read_limits;
+          chhttp::detail::HttpReadOptions options{.limits = read_limits};
+          read_limits.auto_decompress = true;
           std::size_t delivered = 0;
           const auto consume = [&](std::string_view bytes) {
             require(bytes.size() <= 32 * 1024 && bytes == std::string_view(input).substr(delivered, bytes.size()));
@@ -312,7 +313,7 @@ void benchmark_content_decode(std::size_t scale) {
           };
           if (mode == "callback") options.on_data = consume;
           if (mode == "awaited") {
-            options.on_data_async = [&](std::string_view bytes) -> chhttp::Task<bool> {
+            options.on_data = [&](std::string_view bytes) -> chhttp::Task<bool> {
               co_return consume(bytes);
             };
           }

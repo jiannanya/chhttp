@@ -51,6 +51,115 @@ TEST(pool_notification_survives_stop_token_cancellation) { check_pool_notificati
 TEST(pool_notification_survives_legacy_cancellation) { check_pool_notification_handoff(1); }
 TEST(pool_notification_survives_deadline_expiration) { check_pool_notification_handoff(2); }
 
+TEST(forwarded_request_owns_the_metadata_borrowed_by_its_producer) {
+  chhttp::Server server;
+  server.post("/", [](const auto &request, auto &response) { response.body = request.body; });
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+
+  // Both views refer to elements of vectors transferred with the request.
+  // Defer the first use until after the request parameter has been destroyed.
+  auto gate = std::make_shared<HandoffGate>();
+  chhttp::Request request;
+  request.method = "POST";
+  request.query.emplace_back("name", "field");
+  request.files.emplace_back().content.assign(4096, 'x');
+  const std::string_view field = request.query.front().second;
+  const std::string_view content = request.files.front().content;
+  request.set_stream_body([gate, field, content](auto &writer) -> chhttp::Task<void> {
+    co_await HandoffGateAwaiter{gate};
+    CHECK(co_await writer.write(field));
+    CHECK(co_await writer.write(content));
+  }, field.size() + content.size());
+  auto result = client.request(std::move(request));
+  gate->open();
+  auto response = result.get();
+  CHECK(response && response->body == "field" + std::string(4096, 'x'));
+}
+
+TEST(pool_rearms_after_the_earliest_waiter_is_cancelled) {
+  using namespace std::chrono_literals;
+  std::atomic_bool release{false};
+  chhttp::Server server, barrier;
+  server.get_async("/hold", [&](const auto &, auto &) -> chhttp::Task<void> {
+    while (!release) co_await chhttp::sleep_for(1ms);
+  });
+  server.get("/", [](const auto &, auto &response) { response.body = "ready"; });
+  barrier.get("/", [](const auto &, auto &) {});
+  CHECK(server.start("127.0.0.1", 0));
+  CHECK(barrier.start("127.0.0.1", 0));
+  chhttp::ClientOptions options;
+  options.max_connections_per_origin = 1;
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()), options);
+  auto active = client.get("/hold");
+  auto survivor = client.get("/", {}, {.total_timeout = 5s});
+  std::stop_source stop;
+  const auto deadline = std::chrono::steady_clock::now() + 300ms;
+  auto expired = client.get("/", {}, {.deadline = deadline});
+  auto cancelled = client.get("/", {}, {.stop_token = stop.get_token(),
+                                         .deadline = deadline - 100ms});
+  auto also_expired = client.get("/", {}, {.deadline = deadline});
+  // Complete a request on another origin after the waits have registered.
+  auto synchronized = client.get("http://127.0.0.1:" + std::to_string(barrier.port()) + "/").get();
+  stop.request_stop();
+  auto stopped = cancelled.get();
+  auto first = expired.get();
+  auto second = also_expired.get();
+  release = true;
+  CHECK(synchronized && active.get());
+  CHECK(!stopped && stopped.error().code == chhttp::Error::cancelled);
+  CHECK(!first && first.error().code == chhttp::Error::timeout);
+  CHECK(!second && second.error().code == chhttp::Error::timeout);
+  auto response = survivor.get();
+  CHECK(response && response->body == "ready");
+}
+
+TEST(pool_waiters_keep_fifo_order_across_a_shared_stop_and_multiple_drains) {
+  std::atomic_bool release{false};
+  std::atomic_int sequence{0};
+  chhttp::Server server, barrier;
+  server.get_async("/hold", [&](const auto &, auto &) -> chhttp::Task<void> {
+    while (!release) co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+  });
+  server.get_async("/", [&](const auto &, auto &response) -> chhttp::Task<void> {
+    response.body = std::to_string(++sequence);
+    co_return;
+  });
+  barrier.get_async("/", [](const auto &, auto &) -> chhttp::Task<void> { co_return; });
+  CHECK(server.start("127.0.0.1", 0));
+  CHECK(barrier.start("127.0.0.1", 0));
+  chhttp::ClientOptions options;
+  options.max_connections_per_origin = 1;
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()), options);
+  const auto fence = "http://127.0.0.1:" + std::to_string(barrier.port()) + "/";
+  int expected = 0;
+  for (int round = 0; round < 3; ++round) {
+    release = false;
+    auto active = client.get("/hold");
+    std::stop_source stop;
+    std::vector<chhttp::Task<chhttp::ResponseResult>> pending;
+    for (int i = 0; i < 32; ++i) {
+      chhttp::RequestOptions settings;
+      if (i % 3 == 0) settings.stop_token = stop.get_token();
+      if (i % 3 == 1) settings.total_timeout = std::chrono::seconds(5);
+      pending.push_back(client.get("/", {}, std::move(settings)));
+    }
+    // Synchronize with the client loop before cancelling nonadjacent nodes.
+    const auto registered = client.get(fence).get();
+    stop.request_stop();
+    const auto cancelled = client.get(fence).get();
+    release = true;
+    CHECK(registered && cancelled && active.get());
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+      auto result = pending[i].get();
+      if (i % 3 == 0)
+        CHECK(!result && result.error().code == chhttp::Error::cancelled);
+      else
+        CHECK(result && result->body == std::to_string(++expected));
+    }
+  }
+}
+
 TEST(streaming_body_modes_release_replaced_buffered_payloads) {
   constexpr std::size_t payload_size = 2 * 1024 * 1024;
   chhttp::Request request;

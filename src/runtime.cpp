@@ -15,6 +15,7 @@ namespace chhttp::detail {
 namespace {
 
 thread_local Runtime *active_runtime = nullptr;
+thread_local std::coroutine_handle<> *following_read{};
 
 // Keep scratch space bounded even when every client owns a separate loop.
 // Prefer the last successful slot to avoid moving hot buffers between cores.
@@ -23,7 +24,10 @@ struct ReadBlock {
   alignas(128) std::atomic_flag busy{};
   alignas(128) char data[read_block_size];
 };
-constinit ReadBlock read_blocks[2]{};
+// Concurrent loops may still be parsing a complete first read when
+// another socket becomes ready. Four zero-initialized blocks cover that
+// overlap without adding storage per runtime or per connection.
+constinit ReadBlock read_blocks[4]{};
 thread_local unsigned preferred_block = 0;
 
 std::uint64_t timeout_ms(std::chrono::milliseconds value) {
@@ -118,6 +122,12 @@ bool Runtime::on_loop_thread() const noexcept {
 }
 
 Runtime *current_runtime() noexcept { return active_runtime; }
+
+bool after_read(std::coroutine_handle<> continuation) noexcept {
+  if (!following_read || *following_read) return false;
+  *following_read = continuation;
+  return true;
+}
 
 void stop_runtime(std::shared_ptr<Runtime> runtime) noexcept {
   if (!runtime) return;
@@ -659,7 +669,13 @@ void Connection::read_callback(uv_stream_t *stream, ssize_t count,
   auto *connection = static_cast<Connection *>(stream->data);
   ReadChunk::Storage block(buffer->base);
   if (count > 0) {
+    // A newly available pool slot can start the next request once
+    // this read and all its continuations have fully unwound.
+    std::coroutine_handle<> next{};
+    auto *previous = std::exchange(following_read, &next);
     connection->finish_read(ReadChunk{std::move(block), static_cast<std::size_t>(count)});
+    following_read = previous;
+    if (next) next.resume();
     return;
   }
   if (count == UV_EOF) {
@@ -818,27 +834,56 @@ int read_tls_record(SSL *ssl, Connection::ReadChunk &chunk, bool short_lived) {
   return SSL_ERROR_NONE;
 }
 
+Result<bool> feed_tls(SSL *ssl, std::string_view input, Error phase) {
+  auto *bio = SSL_get_rbio(ssl);
+  if (input.size() >= tls_record_size) last_input.take(bio);
+  if (BIO_write(bio, input.data(), static_cast<int>(input.size())) <= 0)
+    return ErrorInfo{phase, phase == Error::tls_handshake
+                                ? "Unable to feed TLS handshake"
+                                : "Unable to feed TLS input"};
+  return true;
+}
+
 } // namespace
 
 auto Connection::read_tls_input(std::chrono::milliseconds timeout, Error phase) {
-  return read_immediate(timeout, [this, phase](std::string_view input) -> Result<bool> {
-    auto *bio = SSL_get_rbio(ssl_);
-    if (input.size() >= tls_record_size) last_input.take(bio);
-    if (BIO_write(bio, input.data(), static_cast<int>(input.size())) <= 0)
-      return ErrorInfo{phase, phase == Error::tls_handshake
-                                  ? "Unable to feed TLS handshake"
-                                  : "Unable to feed TLS input"};
-    return true;
+  return read_immediate(timeout, [this, phase](std::string_view input) {
+    return feed_tls(ssl_, input, phase);
   });
 }
 
 namespace {
 constexpr int unread_record = -1;
 
-Task<Result<Connection::ReadChunk>> cancelled_read() {
-  co_return ErrorInfo{Error::cancelled, "Request cancelled"};
+// A read may borrow the caller's socket wait once. Further waits (a
+// split record, TLS control traffic or a required flush) belong to read_next.
+template <class Attempt>
+Attempt read_record(Connection &socket, std::chrono::milliseconds timeout,
+                    bool short_lived, const std::function<bool()> *cancelled) {
+  Connection::ReadChunk chunk;
+  const int ssl_error = read_tls_record(socket.ssl_, chunk, short_lived);
+  const bool flush = BIO_ctrl_pending(SSL_get_wbio(socket.ssl_)) != 0;
+  if constexpr (std::is_same_v<Attempt, Connection::RecordInput>) {
+    if (ssl_error == SSL_ERROR_WANT_READ && !flush) {
+      // Ciphertext is consumed synchronously, even with an awaited consumer.
+      Connection::PendingRead input{socket.shared_from_this(), timeout, {}, nullptr, true};
+      input.retain_plaintext = !short_lived;
+      return input;
+    }
+  }
+  if (chunk.empty() || flush)
+    return socket.read_next(timeout, short_lived, cancelled, std::move(chunk), ssl_error);
+  if (cancelled && *cancelled && (*cancelled)())
+    return Connection::failed_read({Error::cancelled, "Request cancelled"});
+  return Connection::ReadAttempt(std::move(chunk));
 }
 } // namespace
+
+Connection::RecordInput Connection::read_encrypted(
+    std::chrono::milliseconds timeout, bool short_lived) {
+  if (!on_loop_thread()) return read(timeout, short_lived);
+  return read_record<RecordInput>(*this, timeout, short_lived, nullptr);
+}
 
 Task<Result<Connection::ReadChunk>> Connection::read_next(
     std::chrono::milliseconds timeout, bool short_lived,
@@ -879,7 +924,7 @@ Task<Result<Connection::ReadChunk>> Connection::read_next(
       ssl_error = read_tls_record(ssl_, chunk, short_lived);
     }
     // HTTP checks cancellation around a whole read, with timeouts taking
-    // precedence. Reads with a phase deadline still use checked_read.
+    // precedence over cancellation.
     if (cancelled && error.code == Error::timeout)
       error.message = "Socket read timed out";
     else if (stopped())
@@ -901,18 +946,36 @@ Task<Result<Connection::ReadChunk>> Connection::read(
   return raw_read(timeout, short_lived);
 }
 
+Task<Result<Connection::ReadChunk>> Connection::failed_read(ErrorInfo error) {
+  co_return error;
+}
+
+Connection::ReadAttempt Connection::RecordInput::await_resume() {
+  if (auto *result = std::get_if<ReadAttempt>(&state)) return std::move(*result);
+  auto &pending = std::get<PendingRead>(state);
+  auto bytes = pending.await_resume();
+  if (!bytes) return failed_read(bytes.error());
+#ifdef CHHTTP_HAS_TLS
+  if (!bytes->eof && pending.connection->ssl_) {
+    auto &socket = *pending.connection;
+    if (auto fed = feed_tls(socket.ssl_, bytes->view(), Error::read); !fed)
+      return failed_read(fed.error());
+    // Release the ciphertext block for reuse by the plaintext read.
+    *bytes = {};
+    return socket.start_read(pending.timeout, !pending.retain_plaintext);
+  }
+#endif
+  return std::move(*bytes);
+}
+
 Connection::ReadAttempt Connection::start_read(
     std::chrono::milliseconds timeout, bool short_lived,
     const std::function<bool()> *cancelled) {
 #ifdef CHHTTP_HAS_TLS
   if (on_loop_thread() && ssl_) {
-    if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
-    ReadChunk chunk;
-    const int ssl_error = read_tls_record(ssl_, chunk, short_lived);
-    if (chunk.empty() || BIO_ctrl_pending(SSL_get_wbio(ssl_)))
-      return read_next(timeout, short_lived, cancelled, std::move(chunk), ssl_error);
-    if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
-    return chunk;
+    if (cancelled && *cancelled && (*cancelled)())
+      return failed_read({Error::cancelled, "Request cancelled"});
+    return read_record<ReadAttempt>(*this, timeout, short_lived, cancelled);
   }
 #endif
   return read(timeout, short_lived, cancelled);

@@ -19,6 +19,7 @@
 #include <sstream>
 #include <thread>
 #include <typeinfo>
+#include <variant>
 
 namespace chhttp::detail {
 
@@ -198,14 +199,19 @@ std::string_view trim_whitespace(std::string_view value) noexcept;
 std::string trim(std::string_view value);
 Result<std::string> multipart_boundary_parameter(std::string_view content_type);
 bool valid_multipart_boundary(std::string_view boundary) noexcept;
-ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &part,
-                                      bool require_form_data);
+std::size_t find_multipart_delimiter(std::string_view bytes, std::string_view delimiter) noexcept;
+std::size_t multipart_reserve_hint(std::string_view bytes, std::string_view delimiter,
+                                    std::size_t limit, bool events) noexcept;
+ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart &part);
 // Borrows the stored value so internal callers do not materialize a std::string
 // for every header they merely inspect.
 const std::string *find_header(const Headers &headers,
                                std::string_view name) noexcept;
 std::vector<std::string> split_tokens(std::string_view value, char separator);
 std::string random_boundary();
+std::size_t multipart_head_size(std::size_t boundary_size, const MultipartPart &part);
+void format_multipart_head(std::string &output, std::string_view boundary,
+                           const MultipartPart &part);
 bool valid_header_name(std::string_view value) noexcept;
 bool valid_header_value(std::string_view value) noexcept;
 // Matches one token inside a comma-separated field value. Shared by has_token()
@@ -318,6 +324,7 @@ private:
 };
 
 Runtime *current_runtime() noexcept;
+bool after_read(std::coroutine_handle<> continuation) noexcept;
 void stop_runtime(std::shared_ptr<Runtime> runtime) noexcept;
 
 // Hands the current coroutine back to a runtime's loop. This is a plain awaiter
@@ -468,8 +475,6 @@ public:
     }
     ReadChunk ready;
   };
-  ReadAttempt start_read(std::chrono::milliseconds timeout, bool short_lived,
-                         const std::function<bool()> *cancelled = nullptr);
   Task<ErrorInfo> write(std::string data, std::chrono::milliseconds timeout);
   // Caller keeps the bytes alive and immutable until this task completes.
   Task<ErrorInfo> write_buffered(std::string_view data,
@@ -506,14 +511,43 @@ public: // Internal transport implementation; not exposed by the public API.
     std::coroutine_handle<> continuation;
     Result<ReadChunk> *completion{nullptr};
     bool short_lived{false};
-    int start_error{0};
     bool concurrent{false};
+    bool retain_plaintext{false}; // the consumer may keep decrypted bytes across a wait
+    int start_error{0};
 
     bool await_ready() const noexcept { return false; }
     bool await_suspend(std::coroutine_handle<> handle);
     bool start();
     Result<ReadChunk> await_resume();
   };
+
+  // The first await obtains any missing transport input. Its result is
+  // either ready plaintext or a task for a partial record or TLS flush.
+  struct RecordInput {
+    RecordInput(Task<Result<ReadChunk>> task)
+        : state(std::in_place_type<ReadAttempt>, std::move(task)) {}
+    RecordInput(ReadAttempt attempt) : state(std::move(attempt)) {}
+    RecordInput(PendingRead pending) : state(std::move(pending)) {}
+    std::variant<ReadAttempt, PendingRead> state;
+    bool await_ready() const noexcept { return std::holds_alternative<ReadAttempt>(state); }
+    bool await_suspend(std::coroutine_handle<> handle) {
+      return std::get<PendingRead>(state).await_suspend(handle);
+    }
+    ReadAttempt await_resume();
+  };
+
+  static RecordInput read_input(const std::shared_ptr<Connection> &socket,
+                                std::chrono::milliseconds timeout, bool short_lived) {
+#ifdef CHHTTP_HAS_TLS
+    if (socket->ssl_) return socket->read_encrypted(timeout, short_lived);
+#endif
+    return PendingRead{socket, timeout, {}, nullptr, short_lived};
+  }
+  ReadAttempt start_read(std::chrono::milliseconds timeout, bool short_lived,
+                         const std::function<bool()> *cancelled = nullptr);
+#ifdef CHHTTP_HAS_TLS
+  RecordInput read_encrypted(std::chrono::milliseconds timeout, bool short_lived);
+#endif
 
   // Synchronous consumers return their input block before resuming the caller.
   template <class Consumer> struct ImmediateRead : PendingRead {
@@ -526,7 +560,7 @@ public: // Internal transport implementation; not exposed by the public API.
       return PendingRead::await_suspend(handle);
     }
 
-    // Return false on EOF. Like checked_read, preserve a socket timeout
+    // Return false on EOF. Like HTTP reads, preserve a socket timeout
     // even if the request was cancelled while waiting for it.
     Result<bool> await_resume() {
       if (completion && !*completion && completion->error().code == Error::timeout)
@@ -558,6 +592,7 @@ public: // Internal transport implementation; not exposed by the public API.
 
   struct PendingConnect;
 
+  static Task<Result<ReadChunk>> failed_read(ErrorInfo error);
   Task<Result<ReadChunk>> raw_read(std::chrono::milliseconds timeout,
                                    bool short_lived = false);
   void close_on_loop();
@@ -703,22 +738,57 @@ private:
   bool closing_{false};
 };
 
-struct HttpReadOptions {
+// One exchange owns this observer, including a fresh byte count per redirect.
+// The reader needs an owning head snapshot only for a user callback.
+struct DownloadProgress {
+  ProgressHandler update;
+  decltype(RequestOptions::on_progress) legacy;
+};
+
+struct ResponseDelivery {
+  const decltype(RequestOptions::on_response_head) *head{};
+  std::uint64_t downloaded = 0;
+  bool started = false;
+  bool head_accepted = false;
+};
+
+struct HttpReadLimits {
   std::size_t max_header_size{64 * 1024};
   std::size_t max_body_size{128 * 1024 * 1024};
   std::chrono::milliseconds read_timeout{60s};
   std::optional<std::chrono::milliseconds> header_timeout;
   std::optional<std::chrono::milliseconds> first_body_byte_timeout;
   std::optional<std::chrono::milliseconds> idle_timeout;
-  std::optional<std::chrono::steady_clock::time_point> deadline;
   bool auto_decompress{false};
+};
+
+struct HttpReadOptions {
+  // The client or server owns the limits for the entire read, including
+  // callbacks and any nested reads of compressed wire data.
+  static constexpr HttpReadLimits defaults{};
+  const HttpReadLimits &limits{defaults};
+  std::optional<std::chrono::steady_clock::time_point> deadline;
   std::function<bool()> cancelled;
-  // The exchange always tracks receipt of the head. A user callback is the
-  // only observer that needs an owning snapshot of these fields.
-  std::function<bool(int, unsigned, const Headers &, bool)> on_response_head;
-  std::function<bool(std::string_view)> on_data;
-  std::function<Task<bool>(std::string_view)> on_data_async;
-  ProgressHandler on_progress;
+  ResponseDelivery *delivery{};
+  // Client validation only permits one delivery mode. The server and
+  // decoders also install at most one consumer for a body.
+  using Consumer = std::variant<std::monostate, BodyConsumer, AsyncBodyConsumer>;
+  Consumer on_data;
+  const DownloadProgress *progress{};
+
+  // Count decoded bytes even with no user callback. Report before
+  // checking its return value so cancellation preserves the count.
+  bool report(std::uint64_t bytes, std::optional<std::uint64_t> total) const {
+    if (delivery) delivery->downloaded = bytes;
+    if (!progress) return true;
+    if (progress->update) return progress->update({bytes, total});
+    return !progress->legacy || progress->legacy(bytes, total.value_or(0));
+  }
+
+  [[nodiscard]] bool streaming() const noexcept { return on_data.index() != 0; }
+  [[nodiscard]] bool awaited() const noexcept {
+    return std::holds_alternative<AsyncBodyConsumer>(on_data);
+  }
 };
 
 struct RequestBodyState {
@@ -736,8 +806,61 @@ struct RequestHeadResult {
 
 // An empty view requests more data. A complete head aliases the input
 // until it is consumed or modified. Keep the cursor across partial reads.
-Result<std::string_view> poll_head_bytes(const ReadBuffer &buffer,
+Result<std::string_view> poll_head_bytes(std::string_view bytes,
                                          std::size_t limit, std::size_t &start);
+inline Result<std::string_view> poll_head_bytes(const ReadBuffer &buffer,
+                                                std::size_t limit, std::size_t &start) {
+  return poll_head_bytes(buffer.view(), limit, start);
+}
+
+// Borrow a complete first read for synchronous parsing. A partial head
+// must move to the connection buffer before the next read. Once parsed,
+// keep only bytes not consumed by the head and its fixed-length body.
+class HeadInput {
+public:
+  void receive(ReadBuffer &buffer, Connection::ReadChunk chunk) {
+    if (buffer.empty()) block_ = std::move(chunk);
+    else buffer.append_view(chunk.view());
+  }
+
+  Result<std::string_view> poll(ReadBuffer &buffer, std::size_t limit) {
+    if (!direct()) return poll_head_bytes(buffer, limit, cursor_);
+    auto head = poll_head_bytes(block_.view(), limit, cursor_);
+    if (!head || head->empty()) restore(buffer);
+    else cursor_ = head->size() + 2;
+    return head;
+  }
+
+  [[nodiscard]] bool direct() const noexcept { return !block_.empty(); }
+  [[nodiscard]] std::string_view tail(const ReadBuffer &buffer) const {
+    return direct() ? block_.view().substr(cursor_) : buffer.view();
+  }
+
+  void release() noexcept { block_ = {}; }
+  void restore(ReadBuffer &buffer) { save(buffer, 0); }
+  void keep_tail(ReadBuffer &buffer, std::size_t body_bytes = 0) {
+    save(buffer, cursor_ + body_bytes);
+  }
+
+  // For a complete, fixed-length body with synchronous delivery.
+  Result<std::string> read_body(ReadBuffer &buffer, std::optional<std::uint64_t> length,
+                                const HttpReadOptions &options, std::string *storage = nullptr);
+
+private:
+  void save(ReadBuffer &buffer, std::size_t consumed) {
+    if (!direct()) return;
+    if (consumed < block_.size()) buffer.append_view(block_.view().substr(consumed));
+    release();
+  }
+
+  Connection::ReadChunk block_;
+  // Next scan position on a split, or the body offset on a direct read.
+  std::size_t cursor_ = 0;
+};
+
+ErrorInfo parse_request_head_into(RequestHeadResult &out, ReadBuffer &buffer,
+                                  std::string_view bytes, bool duplicate_headers,
+                                  Headers *spare = nullptr);
 Result<RequestHeadResult> parse_request_head(ReadBuffer &buffer,
                                             std::string_view bytes,
                                             bool duplicate_headers);
@@ -749,10 +872,11 @@ Task<Result<RequestHeadResult>>
 read_request_head(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, const HttpReadOptions &options,
                   bool duplicate_headers = true);
-// For a complete, fixed-length body with synchronous delivery.
-Result<std::string> read_buffered_body(ReadBuffer &buffer, std::optional<std::uint64_t> length,
-                                       const HttpReadOptions &options,
-                                       std::string *storage = nullptr);
+// Ordinary server uploads need neither decoding nor an interim response.
+Task<Result<std::string>>
+read_fixed_request_body(const std::shared_ptr<Connection> &connection,
+                        ReadBuffer &buffer, RequestBodyState &state,
+                        const HttpReadOptions &options, HeadInput &incoming);
 Task<Result<std::string>>
 read_request_body(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, RequestBodyState &state,
@@ -761,6 +885,69 @@ read_request_body(const std::shared_ptr<Connection> &connection,
 Task<Result<Request>> read_request(const std::shared_ptr<Connection> &connection,
                                    ReadBuffer &buffer,
                                    const HttpReadOptions &options);
+struct ParsedHead {
+  Headers headers;
+  std::optional<std::uint64_t> content_length;
+  bool chunked{false};
+  bool has_host{false};
+  bool duplicate_host{false};
+  bool invalid_host{false};
+  bool connection_close{false};
+  bool connection_keep_alive{false};
+  bool has_expect{false};
+  bool expect_continue{false};
+};
+
+// Carry only the cancellation check and the selected deadline's diagnostic
+// across the socket wait. The response coroutine already owns the read.
+struct TimedRead : Connection::RecordInput {
+  const HttpReadOptions *options;
+  const char *timeout_message;
+
+  struct Completion : Connection::ReadAttempt {
+    const HttpReadOptions *options;
+    const char *timeout_message;
+    Result<Connection::ReadChunk> await_resume();
+  };
+
+  Completion await_resume();
+};
+
+// The client and the standalone HTTP reader can drive the same parser
+// from their own coroutine. A complete first read needs no child task.
+class ResponseReader {
+  struct Reading {
+    ParsedHead head;
+    HeadInput incoming;
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    int status{};
+    unsigned version{};
+    bool head_only{};
+    bool tunnel{};
+    bool until_eof{};
+    bool reusable{};
+    bool decode{};
+  };
+
+public:
+  explicit ResponseReader(std::string_view method);
+  bool needs_input(ReadBuffer &buffer, const HttpReadOptions &options);
+  TimedRead read(const std::shared_ptr<Connection> &connection,
+                 const HttpReadOptions &options) const;
+  void receive(ReadBuffer &buffer, Result<Connection::ReadChunk> &&chunk);
+
+  bool has_body() const noexcept { return std::holds_alternative<Reading>(result); }
+  std::optional<Task<Result<std::string>>> start_body(
+      const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
+      const HttpReadOptions &options, std::string *upload);
+  void finish(Result<std::string> &&body, const HttpReadOptions &options);
+
+  std::variant<Reading, Response, ErrorInfo> result;
+
+private:
+  void complete(std::string &&payload);
+};
+
 // When supplied, upload belongs to the client exchange. The response
 // reader can take its storage after the final success head is accepted.
 Task<ResponseResult> read_response(
@@ -769,6 +956,18 @@ Task<ResponseResult> read_response(
     std::string *upload = nullptr);
 
 inline constexpr char accepted_encodings[] = "gzip, deflate, br, zstd";
+
+// An outbound request uses only the fields needed to serialize each
+// hop. Its target is already owned by the client's parsed URL.
+struct OutgoingRequest {
+  std::string method{"GET"};
+  unsigned version{11};
+  bool keep_alive{true};
+  Headers headers;
+  std::string body;
+  StreamHandler body_stream;
+  std::optional<std::uint64_t> body_stream_length;
+};
 
 // With no caller or policy fields, the writer can emit these directly
 // without first building an owning Headers container.
@@ -779,7 +978,7 @@ struct DefaultRequestHeaders {
 };
 
 Connection::BufferedWrite write_request(
-    const std::shared_ptr<Connection> &connection, const Request &request,
+    const std::shared_ptr<Connection> &connection, const OutgoingRequest &request,
     std::string_view wire_target, std::chrono::milliseconds timeout,
     ProgressHandler on_upload_progress = {}, DefaultRequestHeaders defaults = {});
 Connection::BufferedWrite write_response(
@@ -832,6 +1031,20 @@ std::shared_ptr<WebSocket::Channel> make_websocket_channel(
 
 namespace chhttp {
 struct ServerAccess {
+  // Keep at most one small array per server loop. Destroy the strings,
+  // including any large values, before releasing the request.
+  static void recycle(Headers &headers, Headers &spare) {
+    auto &fields = headers.values_;
+    if (fields.capacity() == 0 || fields.capacity() > 12) return;
+    fields.clear();
+    spare.values_.swap(fields);
+  }
+  static void reserve(Headers &headers, std::size_t count, Headers *spare) {
+    if (spare && spare->values_.capacity() == count)
+      headers.values_.swap(spare->values_);
+    else
+      headers.reserve(count);
+  }
   static std::optional<std::filesystem::path> &file(Response &response) {
     return response.file_path_;
   }

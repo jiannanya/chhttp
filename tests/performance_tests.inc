@@ -37,6 +37,29 @@ struct TransportPair {
   }
 };
 
+TEST(blocking_void_task_get_observes_completion_and_rethrows_after_handoff) {
+  const auto work = [](std::shared_ptr<HandoffGate> gate, int &value, bool fail)
+      -> chhttp::Task<void> {
+    co_await HandoffGateAwaiter{gate};
+    value = 42;
+    if (fail) throw std::runtime_error("worker failure");
+  };
+  for (int i = 0; i < 64; ++i) {
+    const bool fail = i % 2 != 0;
+    auto gate = std::make_shared<HandoffGate>();
+    int observed = 0;
+    auto task = work(gate, observed, fail);
+    std::jthread producer([gate] { gate->open(); });
+    bool caught = false;
+    try {
+      task.get();
+    } catch (const std::runtime_error &error) {
+      caught = std::string_view(error.what()) == "worker failure";
+    }
+    CHECK(observed == 42 && caught == fail);
+  }
+}
+
 TEST(connect_cancellation_before_and_after_start_preserves_loop_lifetime) {
   using chhttp::detail::Connection;
   auto runtime = std::make_shared<chhttp::detail::Runtime>();
@@ -95,8 +118,9 @@ TEST(decoded_blocks_keep_callback_boundaries_across_await_and_truncation) {
           for (bool awaited : {false, true}) {
             chhttp::detail::ReadBuffer input;
             input.append_view(wire);
-            chhttp::detail::HttpReadOptions options;
-            options.auto_decompress = true;
+            chhttp::detail::HttpReadLimits read_limits;
+            chhttp::detail::HttpReadOptions options{.limits = read_limits};
+            read_limits.auto_decompress = true;
             std::vector<std::size_t> blocks;
             std::size_t offset = 0;
             const auto append = [&](std::string_view part) {
@@ -107,7 +131,7 @@ TEST(decoded_blocks_keep_callback_boundaries_across_await_and_truncation) {
               return true;
             };
             if (awaited) {
-              options.on_data_async = [&](std::string_view part) -> chhttp::Task<bool> {
+              options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
                 if (!truncated && (size == 64 || size == 4096 || size == 65537))
                   co_await chhttp::sleep_for(std::chrono::milliseconds(1));
                 co_return append(part);
@@ -143,12 +167,16 @@ TEST(response_storage_reuse_preserves_replay_progress_and_pipeline) {
       chhttp::detail::ReadBuffer buffer;
       buffer.append("HTTP/1.1 100 Continue\r\n\r\n" + head(status) + content + "next");
       chhttp::detail::HttpReadOptions options;
-      options.on_response_head = [&](int code, unsigned, const auto &, bool) {
-        return code == status && upload == std::string(content.size(), 'u');
+      chhttp::RequestOptions request;
+      request.on_response_head = [&](const chhttp::ResponseHead &head) {
+        return head.status == status && upload == std::string(content.size(), 'u');
       };
+      chhttp::detail::ResponseDelivery delivery{&request.on_response_head};
+      options.delivery = &delivery;
       auto response = co_await chhttp::detail::read_response(
           pair.receiver, buffer, "POST", options, &upload);
       CHECK(response && response->body == content && buffer.view() == "next");
+      CHECK(delivery.started && delivery.head_accepted);
       if (status < 300) CHECK(upload.empty());
       else CHECK(upload == std::string(content.size(), 'u'));
     }
@@ -166,7 +194,9 @@ TEST(response_storage_reuse_preserves_replay_progress_and_pipeline) {
           return true;
         };
       }
-      options.on_progress = [&](const chhttp::TransferProgress &value) {
+      chhttp::detail::DownloadProgress download;
+      options.progress = &download;
+      download.update = [&](const chhttp::TransferProgress &value) {
         progress.push_back(value.transferred);
         return value.total == content.size();
       };
@@ -177,6 +207,59 @@ TEST(response_storage_reuse_preserves_replay_progress_and_pipeline) {
       auto response = co_await std::move(reading);
       CHECK(response && (streaming ? bytes : response->body) == content);
       CHECK(progress.back() == content.size());
+    }
+  };
+  run().get();
+}
+
+TEST(direct_http_reads_preserve_pipeline_bytes_and_rejected_prefixes) {
+  using chhttp::detail::Connection;
+  TransportPair pair;
+  pair.connect();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(pair.runtime);
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    const std::string next = "HTTP/1.1 204 No Content\r\n\r\n";
+    const auto send = [&](std::string_view data) {
+      CHECK(pair.receiver->pending_read_);
+      pair.receiver->finish_read(Connection::ReadChunk::copy_of(data));
+    };
+    for (std::size_t split = 0; split <= 4; ++split) {
+      chhttp::detail::ReadBuffer buffer;
+      chhttp::detail::HttpReadOptions options;
+      auto task = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+      const std::string payload = "body";
+      send(head + payload.substr(0, split) + (split == 4 ? next : ""));
+      if (split != 4) {
+        CHECK(!task.ready() && buffer.empty());
+        send(payload.substr(split) + next);
+      }
+      auto response = co_await std::move(task);
+      CHECK(response && response->body == payload && buffer.view() == next);
+      auto followup = co_await chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+      CHECK(followup && followup->status == 204 && buffer.empty());
+    }
+    for (const bool reject_head : {false, true}) {
+      for (const std::string prefix : {"bo", "body"}) {
+        chhttp::detail::ReadBuffer buffer;
+        chhttp::RequestOptions request;
+        chhttp::detail::ResponseDelivery delivery{&request.on_response_head};
+        chhttp::detail::HttpReadOptions options;
+        options.delivery = &delivery;
+        if (reject_head) request.on_response_head = [](const auto &) { return false; };
+        chhttp::detail::DownloadProgress download;
+        if (!reject_head) {
+          download.update = [](const auto &) { return false; };
+          options.progress = &download;
+        }
+        auto task = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+        send(head + prefix);
+        CHECK(task.ready());
+        auto result = co_await std::move(task);
+        CHECK(!result && result.error().code == chhttp::Error::cancelled);
+        CHECK(delivery.started && delivery.head_accepted == !reject_head);
+        CHECK(buffer.view() == prefix);
+      }
     }
   };
   run().get();
@@ -194,7 +277,7 @@ TEST(ready_and_suspended_body_callbacks_preserve_progress_and_failures) {
                       "3\r\none\r\n3\r\ntwo\r\n0\r\n\r\nnext");
         chhttp::detail::HttpReadOptions options;
         unsigned calls = 0, progress = 0;
-        options.on_data_async = [&](std::string_view part) -> chhttp::Task<bool> {
+        options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
           CHECK(connection->on_loop_thread());
           if (suspend) co_await chhttp::sleep_for(std::chrono::milliseconds(1));
           CHECK(part == (calls ? "two" : "one"));
@@ -202,7 +285,9 @@ TEST(ready_and_suspended_body_callbacks_preserve_progress_and_failures) {
           if (failure == 2) throw std::runtime_error("data");
           co_return failure != 1;
         };
-        options.on_progress = [&](const auto &value) {
+        chhttp::detail::DownloadProgress download;
+        options.progress = &download;
+        download.update = [&](const auto &value) {
           CHECK(connection->on_loop_thread());
           ++progress;
           CHECK(value.transferred == 3 * progress);
@@ -249,6 +334,44 @@ TEST(result_owns_errors_from_lvalues_and_suspended_tasks) {
   CHECK(result.error().transfer->uploaded == 41 && result.error().transfer->response_started);
   const chhttp::Result<void> moved = chhttp::ErrorInfo{chhttp::Error::write, message};
   CHECK(!moved && moved.error().message == message);
+}
+
+TEST(response_tasks_preserve_values_diagnostics_and_exceptions) {
+  using chhttp::ResponseResult;
+  const auto copy = [](const ResponseResult &result) -> chhttp::Task<ResponseResult> {
+    co_return result;
+  };
+  const auto forward = [](chhttp::Task<ResponseResult> child) -> chhttp::Task<ResponseResult> {
+    co_return co_await std::move(child);
+  };
+  const auto fail = []() -> chhttp::Task<ResponseResult> {
+    throw std::runtime_error("no response");
+    co_return chhttp::Response{};
+  };
+
+  chhttp::Response response;
+  response.set_content(std::string(2048, 'v'));
+  ResponseResult original(std::move(response));
+  auto result = forward(copy(original)).get();
+  CHECK(result && !result.error() && result->body == std::string(2048, 'v'));
+  result->body.clear();
+  CHECK(original->body.size() == 2048);
+
+  // The diagnostic is part of the returned Result even on success. An
+  // explicitly supplied ErrorInfo never contains a response, even for none.
+  const auto &diagnostic = result.error();
+  result = forward(copy(chhttp::ErrorInfo{})).get();
+  CHECK(!result && !result.error());
+  result = forward(copy(chhttp::ErrorInfo{chhttp::Error::read, std::string(256, 'e')})).get();
+  CHECK(!result && diagnostic.code == chhttp::Error::read);
+  CHECK(diagnostic.message == std::string(256, 'e'));
+  bool caught = false;
+  try {
+    (void)forward(fail()).get();
+  } catch (const std::runtime_error &error) {
+    caught = std::string_view(error.what()) == "no response";
+  }
+  CHECK(caught);
 }
 
 TEST(queued_worker_jobs_preserve_order_exceptions_and_middleware) {
@@ -327,8 +450,9 @@ TEST(http_head_terminator_preserves_pipelined_bytes_at_scan_boundaries) {
       const std::string incomplete = "GET / HTTP/1.1\r\nX-Pad: " + value + "\n\rxx";
       chhttp::detail::ReadBuffer partial;
       partial.append_view(incomplete);
-      chhttp::detail::HttpReadOptions options;
-      options.max_header_size = incomplete.size();
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
+      read_limits.max_header_size = incomplete.size();
       auto error = chhttp::detail::read_request_head({}, partial, options).get();
       CHECK(!error && error.error().message == "HTTP headers exceed configured limit");
     }
@@ -399,10 +523,11 @@ TEST(idle_request_head_preserves_socket_and_phase_timeout_errors) {
     auto run = [&]() -> chhttp::Task<void> {
       co_await chhttp::detail::resume_on(pair.runtime);
       chhttp::detail::ReadBuffer buffer;
-      chhttp::detail::HttpReadOptions options;
-      options.read_timeout = phase_timeout ? std::chrono::seconds(5)
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
+      read_limits.read_timeout = phase_timeout ? std::chrono::seconds(5)
                                            : std::chrono::milliseconds(20);
-      if (phase_timeout) options.header_timeout = std::chrono::milliseconds(20);
+      if (phase_timeout) read_limits.header_timeout = std::chrono::milliseconds(20);
       auto head = co_await chhttp::detail::read_request_head(pair.receiver, buffer, options);
       CHECK(!head && head.error().code == chhttp::Error::timeout);
       CHECK(head.error().system_code == UV_ETIMEDOUT);
@@ -421,12 +546,13 @@ TEST(timed_reads_distinguish_control_lines_and_awaited_body_storage) {
     constexpr auto timeout = std::chrono::seconds(5);
     chhttp::detail::ReadBuffer buffer;
     for (bool awaited : {false, true}) {
-      chhttp::detail::HttpReadOptions options;
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
       options.deadline = std::chrono::steady_clock::now() + timeout;
-      options.header_timeout = options.first_body_byte_timeout = options.idle_timeout = timeout;
+      read_limits.header_timeout = read_limits.first_body_byte_timeout = read_limits.idle_timeout = timeout;
       std::string delivered;
       if (awaited) {
-        options.on_data_async = [&](std::string_view data) -> chhttp::Task<bool> {
+        options.on_data = [&](std::string_view data) -> chhttp::Task<bool> {
           co_await chhttp::sleep_for(std::chrono::milliseconds(1));
           delivered.append(data);
           co_return true;
@@ -445,6 +571,52 @@ TEST(timed_reads_distinguish_control_lines_and_awaited_body_storage) {
       auto result = co_await std::move(response);
       CHECK(result && (awaited ? delivered : result->body) == "data");
       CHECK(buffer.empty());
+    }
+  };
+  run().get();
+}
+
+TEST(response_read_preserves_timeout_priority_and_phase_messages) {
+  TransportPair pair;
+  pair.connect();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(pair.runtime);
+    for (const auto phase : {"Request deadline exceeded", "Response header timed out",
+                             "First response body byte timed out", "Response body idle timed out",
+                             "Response trailer timed out"}) {
+      const std::string_view expected = phase;
+      chhttp::detail::ReadBuffer buffer;
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
+      const auto limit = std::chrono::seconds(5);
+      if (expected.starts_with("Request")) {
+        options.deadline = std::chrono::steady_clock::now() + limit;
+      } else if (expected.starts_with("Response header")) {
+        read_limits.header_timeout = limit;
+      } else if (expected.starts_with("Response trailer")) {
+        buffer.append("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n");
+        read_limits.idle_timeout = limit;
+      } else {
+        buffer.append("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
+        if (expected.starts_with("Response body")) buffer.append_view("x");
+        read_limits.first_body_byte_timeout = read_limits.idle_timeout = limit;
+      }
+      bool stop = false;
+      options.cancelled = [&] { return stop; };
+      auto reading = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+      CHECK(pair.receiver->pending_read_ && !reading.ready());
+      // Inject both conditions in the same loop turn, independent of scheduling.
+      stop = true;
+      pair.receiver->finish_read(chhttp::ErrorInfo{
+          chhttp::Error::timeout, "Socket read timed out", UV_ETIMEDOUT, 7});
+      auto result = co_await std::move(reading);
+      CHECK(!result && result.error().code == chhttp::Error::timeout);
+      CHECK(result.error().message == expected && result.error().system_code == UV_ETIMEDOUT);
+      CHECK(result.error().tls_code == 7 && !pair.receiver->pending_read_);
+      buffer.clear();
+      auto early = co_await chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+      CHECK(!early && early.error().code == chhttp::Error::cancelled);
+      CHECK(!pair.receiver->pending_read_);
     }
   };
   run().get();
@@ -547,7 +719,7 @@ TEST(immediate_read_preserves_awaited_body_across_another_read_on_the_loop) {
                                         timeout);
       std::string received;
       chhttp::detail::HttpReadOptions options;
-      options.on_data_async = [&](std::string_view part) -> chhttp::Task<bool> {
+      options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
         const std::string snapshot(part);
         // Read in the opposite direction on the same loop while the
         // original consumer is suspended.
@@ -648,6 +820,37 @@ TEST(buffered_post_respects_body_limit_and_pipeline_boundaries) {
   const auto rejected = raw_http_exchange(
       server.port(), prefix + "Content-Length: 5\r\nConnection: close\r\n\r\nextra");
   CHECK(rejected.starts_with("HTTP/1.1 413 "));
+}
+
+TEST(pipelined_fields_survive_response_cleanup_and_stay_isolated) {
+  std::atomic_bool released{false};
+  chhttp::Server server;
+  server.get_async("/first", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+    // The response producer can still refer to the request while its
+    // captures are destroyed, after the last byte has been written.
+    auto borrow = std::shared_ptr<const chhttp::Request>(
+        &request, [&](const auto *owner) { released = owner->has_header("X-First"); });
+    response.set_stream("text/plain", [borrow](auto &writer) -> chhttp::Task<void> {
+      co_await writer.write(borrow->get_header("X-First"));
+    });
+    co_return;
+  });
+  server.get_async("/next", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+    response.body = std::to_string(request.headers.size()) + "|" +
+                    (request.has_header("X-First") ? "old" : "new");
+    for (const auto &value : request.headers.get_all("X-Next"))
+      response.body += "|" + value;
+    co_return;
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  const auto replies = raw_http_exchange(
+      server.port(), "GET /first HTTP/1.1\r\nHost: localhost\r\nX-First: original\r\nX-Other: v\r\n\r\n"
+                     "GET /next HTTP/1.1\r\nHost: localhost\r\nX-Next: a\r\nx-next: b\r\n\r\n"
+                     "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+  const auto first = replies.find("original");
+  const auto second = replies.find("3|new|a|b");
+  const auto third = replies.find("2|new");
+  CHECK(released && first < second && second < third && third != std::string::npos);
 }
 
 TEST(server_sessions_survive_out_of_order_disconnects_and_restart) {
@@ -1144,11 +1347,13 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
     }
     CHECK(bytes == expected);
   };
-  chhttp::Request request;
+  chhttp::detail::OutgoingRequest request;
   request.method = "POST";
   request.headers.add("content-length", "0");
   request.headers.add("Transfer-Encoding", "chunked");
   request.headers.add("CONTENT-LENGTH", "123");
+  chhttp::Request peer;
+  peer.method = request.method;
   chhttp::Response response;
   for (auto size : {0u, 4u, 400u, 512u, 1023u, 1024u, 16384u, 49152u, 65536u, 65537u}) {
     const std::string pad(size == 400 ? 1024 : size == 49152 ? 18000 : 1, 'p');
@@ -1177,7 +1382,7 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
     } else CHECK(!error && callbacks == 0);
 
     pair.sender->immediate_writes_ = 64;
-    auto download = chhttp::detail::write_response(pair.sender, request, response, timeout);
+    auto download = chhttp::detail::write_response(pair.sender, peer, response, timeout);
     CHECK(pair.sender->pending_write_);
     co_await receive("HTTP/1.1 200 OK\r\nServer: chhttp/0.4\r\nConnection: keep-alive\r\n" +
                      length + "\r\n" + response.body);
@@ -1185,7 +1390,7 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
   }
   pair.sender->immediate_writes_ = 64;
   auto head = chhttp::detail::write_response_head(
-      pair.sender, request, response, true, std::nullopt, timeout);
+      pair.sender, peer, response, true, std::nullopt, timeout);
   CHECK(pair.sender->pending_write_);
   co_await receive("HTTP/1.1 200 OK\r\nServer: chhttp/0.4\r\nConnection: keep-alive\r\n"
                    "Transfer-Encoding: chunked\r\n\r\n");
@@ -1199,7 +1404,7 @@ TEST(http_writes_keep_queued_headers_body_and_progress_intact) {
     co_await chhttp::detail::resume_on(pair.runtime);
     pair.limit_buffers();
     co_await check_http_writes(pair);
-    chhttp::Request request;
+    chhttp::detail::OutgoingRequest request;
     constexpr auto timeout = std::chrono::seconds(5);
     request.headers.add("Transfer-Encoding", "bad\r\nvalue");
     const auto invalid = co_await chhttp::detail::write_request(pair.sender, request, "/", timeout);
@@ -1408,12 +1613,12 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     CHECK(received == partial);
     SSL_clear_mode(pair.sender->ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE);
 
-    // Hold the first three records across subsequent reads. Both shared
-    // blocks and the independent fallback must retain their original bytes.
+    // Hold more records than there are shared blocks. Both the pooled
+    // storage and the independent fallback must retain their original bytes.
     auto large = pair.sender->write_buffered(payload, timeout);
     std::vector<chhttp::detail::Connection::ReadChunk> held;
     std::size_t retained = 0;
-    while (held.size() < 3) {
+    while (held.size() < 5) {
       auto record = co_await pair.receiver->read(timeout, /*short_lived=*/true);
       CHECK(record && !record->eof && !record->empty());
       retained += record->size();
@@ -1510,6 +1715,34 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     auto last_record = co_await std::move(last_read);
     CHECK(last_record && last_record->view() == "three");
     CHECK(first_record->view() == "one");
+
+    // Split one TLS record inside its header, then inside the ciphertext.
+    // The callback keeps the plaintext while the transport can reuse its input.
+    {
+      chhttp::detail::ReadBuffer buffer;
+      buffer.append("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+      chhttp::detail::HttpReadOptions options;
+      std::string delivered;
+      options.on_data = [&](std::string_view bytes) -> chhttp::Task<bool> {
+        co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+        delivered.append(bytes);
+        co_return true;
+      };
+      auto response = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+      std::string_view text = "hello";
+      CHECK(pair.sender->submit_tls(text).error == SSL_ERROR_NONE && text.empty());
+      std::array<char, 1024> packet;
+      const int size = BIO_read(SSL_get_wbio(pair.sender->ssl_), packet.data(), packet.size());
+      CHECK(size > 8);
+      const std::string_view record(packet.data(), static_cast<std::size_t>(size));
+      for (auto part : {record.substr(0, 2), record.substr(2, 6), record.substr(8)}) {
+        CHECK(pair.receiver->pending_read_ && pair.receiver->pending_read_->short_lived);
+        pair.receiver->finish_read(chhttp::detail::Connection::ReadChunk::copy_of(part));
+      }
+      auto result = co_await std::move(response);
+      CHECK(result && delivered == "hello" && buffer.empty());
+      CHECK(first_record->view() == "one" && last_record->view() == "three");
+    }
 
     // Cancellation is tested around a whole TLS read, even when the record
     // arrives after the request is cancelled. A socket timeout still wins.
@@ -1888,8 +2121,9 @@ TEST(repeated_chunk_headers_preserve_callback_order_limits_and_buffer) {
         wire.append(line).append("c\r\n1;next\r\nd\r\n0\r\nX-End: yes\r\n\r\nNEXT");
         chhttp::detail::ReadBuffer input;
         input.append(std::move(wire));
-        chhttp::detail::HttpReadOptions options;
-        options.max_body_size = stop == Stop::limit ? 2 : 4;
+        chhttp::detail::HttpReadLimits read_limits;
+        chhttp::detail::HttpReadOptions options{.limits = read_limits};
+        read_limits.max_body_size = stop == Stop::limit ? 2 : 4;
         std::string received;
         std::uint64_t progress = 0;
         options.cancelled = [&] { return stop == Stop::cancelled && progress == 1; };
@@ -1897,7 +2131,9 @@ TEST(repeated_chunk_headers_preserve_callback_order_limits_and_buffer) {
           received += data;
           return stop != Stop::data || received.size() != 2;
         };
-        options.on_progress = [&](const chhttp::TransferProgress &update) {
+        chhttp::detail::DownloadProgress download;
+        options.progress = &download;
+        download.update = [&](const chhttp::TransferProgress &update) {
           CHECK(!update.total && update.transferred == progress + 1);
           progress = update.transferred;
           return stop != Stop::progress || progress != 2;
@@ -1975,7 +2211,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
         chhttp::detail::ReadBuffer input;
         input.append(wire + "0\r\n\r\nnext");
         auto response = co_await chhttp::detail::read_response(
-            pair.receiver, input, "GET", {.max_body_size = expected.size()});
+            pair.receiver, input, "GET", {.limits = {.max_body_size = expected.size()}});
         CHECK(response && response->body == expected && input.view() == "next");
       }
     }
@@ -1991,7 +2227,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
       chhttp::detail::ReadBuffer input;
       input.append(wire + "0\r\nX-End: yes\r\n\r\nnext");
       auto result = co_await chhttp::detail::read_response(
-          pair.receiver, input, "GET", {.max_body_size = expected.size()});
+          pair.receiver, input, "GET", {.limits = {.max_body_size = expected.size()}});
       CHECK(result && result->body == expected && input.view() == "next");
       CHECK(result->headers.get("X-End") == "yes");
     }
@@ -2005,7 +2241,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
       chhttp::detail::ReadBuffer input;
       input.append(head + "1\r\na\r\n2\r\nbc\r\n3\r\ndef\r\n0\r\n\r\n");
       auto result = co_await chhttp::detail::read_response(
-          pair.receiver, input, "GET", {.max_body_size = 5});
+          pair.receiver, input, "GET", {.limits = {.max_body_size = 5}});
       CHECK(!result && result.error().code == chhttp::Error::body_too_large);
       CHECK(input.view() == "def\r\n0\r\n\r\n");
     }
@@ -2024,7 +2260,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
         wire.append(line).append("\r\n").append(part).append("\r\n");
       input.append(wire + "0\r\nX-End: ok\r\n\r\nnext");
       auto result = co_await chhttp::detail::read_response(
-          pair.receiver, input, "GET", {.max_body_size = 9});
+          pair.receiver, input, "GET", {.limits = {.max_body_size = 9}});
       CHECK(result && result->body == "abcdefghi" && input.view() == "next");
       CHECK(result->headers.get("X-End") == "ok");
     }
@@ -2032,7 +2268,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
       chhttp::detail::ReadBuffer input;
       input.append(head + run + "3;x=z\r\njkl\r\n0\r\nX-End: ok\r\n\r\nnext");
       auto result = co_await chhttp::detail::read_response(
-          pair.receiver, input, "GET", {.max_body_size = 12});
+          pair.receiver, input, "GET", {.limits = {.max_body_size = 12}});
       CHECK(result && result->body == "abcdefghijkl" && input.view() == "next");
       CHECK(result->headers.get("X-End") == "ok");
     }
@@ -2040,7 +2276,7 @@ TEST(buffered_chunk_size_fast_path_preserves_limits_and_pipeline) {
       chhttp::detail::ReadBuffer input;
       input.append(head + run + "0\r\n\r\n");
       auto result = co_await chhttp::detail::read_response(
-          pair.receiver, input, "GET", {.max_body_size = 8});
+          pair.receiver, input, "GET", {.limits = {.max_body_size = 8}});
       CHECK(!result && result.error().code == chhttp::Error::body_too_large);
       CHECK(input.view() == "ghi\r\n0\r\n\r\n");
     }
@@ -2115,8 +2351,9 @@ TEST(buffered_http_headers_enforce_exact_limits_and_own_their_fields) {
     for (bool valid : {false, true}) {
       chhttp::detail::ReadBuffer buffer;
       buffer.append_view(head);
-      chhttp::detail::HttpReadOptions options;
-      options.max_header_size = head.size() - (valid ? 0 : 1);
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
+      read_limits.max_header_size = head.size() - (valid ? 0 : 1);
       if (request) {
         auto result = chhttp::detail::read_request_head({}, buffer, options).get();
         CHECK(static_cast<bool>(result) == valid);
@@ -2226,15 +2463,18 @@ TEST(buffered_body_growth_preserves_fragmented_bytes_limits_and_pipeline) {
           // exercises growth independently of how the OS splits read blocks.
           buffer.append(head + "Content-Length: " + std::to_string(size) + "\r\n\r\n" + payload.substr(0, 1));
           auto writing = pair.sender->write(payload.substr(1) + next, std::chrono::seconds(5));
-          chhttp::detail::HttpReadOptions options;
-          options.max_body_size = size;
+          chhttp::detail::HttpReadLimits read_limits;
+          chhttp::detail::HttpReadOptions options{.limits = read_limits};
+          read_limits.max_body_size = size;
           std::string delivered;
           if (streaming) options.on_data = [&](std::string_view data) {
             delivered.append(data);
             return true;
           };
           std::uint64_t progress = 0;
-          options.on_progress = [&](const chhttp::TransferProgress &value) {
+          chhttp::detail::DownloadProgress download;
+          options.progress = &download;
+          download.update = [&](const chhttp::TransferProgress &value) {
             CHECK(value.transferred > progress && value.transferred <= size);
             CHECK(value.total == size);
             progress = value.transferred;
@@ -2267,8 +2507,9 @@ TEST(buffered_body_growth_preserves_fragmented_bytes_limits_and_pipeline) {
     for (bool cancelled : {false, true}) {
       chhttp::detail::ReadBuffer buffer;
       buffer.append("HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\nx");
-      chhttp::detail::HttpReadOptions options;
-      options.max_body_size = cancelled ? 65537 : 65536;
+      chhttp::detail::HttpReadLimits read_limits;
+      chhttp::detail::HttpReadOptions options{.limits = read_limits};
+      read_limits.max_body_size = cancelled ? 65537 : 65536;
       options.cancelled = [cancelled] { return cancelled; };
       auto result = co_await chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
       CHECK(!result && result.error().code ==
@@ -2288,8 +2529,9 @@ TEST(fully_buffered_body_preserves_progress_rejection_and_pipeline) {
       for (bool accept : {true, false}) {
         chhttp::detail::ReadBuffer buffer;
         buffer.append_view("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbodyNEXT");
-        chhttp::detail::HttpReadOptions options;
-        options.max_body_size = 4;
+        chhttp::detail::HttpReadLimits read_limits;
+        chhttp::detail::HttpReadOptions options{.limits = read_limits};
+        read_limits.max_body_size = 4;
         unsigned delivered = 0;
         const auto consume = [&](std::string_view data) {
           CHECK(data == "body");
@@ -2297,14 +2539,16 @@ TEST(fully_buffered_body_preserves_progress_rejection_and_pipeline) {
           return true;
         };
         if (awaited) {
-          options.on_data_async = [&](std::string_view data) -> chhttp::Task<bool> {
+          options.on_data = [&](std::string_view data) -> chhttp::Task<bool> {
             co_await chhttp::sleep_for(std::chrono::milliseconds(1));
             co_return consume(data);
           };
         } else {
           options.on_data = consume;
         }
-        options.on_progress = [&](const chhttp::TransferProgress &progress) {
+        chhttp::detail::DownloadProgress download;
+        options.progress = &download;
+        download.update = [&](const chhttp::TransferProgress &progress) {
           CHECK(progress.total == 4 && progress.transferred == 4);
           return accept;
         };
@@ -2339,6 +2583,57 @@ TEST(ascii_case_comparison_preserves_all_byte_pairs) {
   CHECK(!chhttp::detail::iequals("a", "aa"));
   CHECK(!chhttp::detail::istarts_with("a", "aa"));
   CHECK(chhttp::detail::istarts_with("anything", ""));
+
+  // Exercise each lane and the overlapping tail with non-letters that
+  // differ by the ASCII case bit, including embedded NUL and high bytes.
+  for (const auto n : {7u, 8u, 9u, 15u, 16u, 17u, 23u, 24u, 25u, 33u}) {
+    std::string key(n, 'A'), query(n, 'a');
+    chhttp::Headers headers{{key, "value"}};
+    for (unsigned i = 0; i < n; ++i) {
+      for (unsigned byte = 0; byte < 256; ++byte) {
+        key[i] = static_cast<char>(byte);
+        query[i] = static_cast<char>(byte ^ 0x20);
+        headers.begin()->first[i] = key[i];
+        const bool expected = fold(byte) == fold(byte ^ 0x20);
+        CHECK(chhttp::detail::iequals(key, query) == expected);
+        CHECK(chhttp::detail::istarts_with(key + "tail", query) == expected);
+        CHECK(headers.contains(query) == expected);
+      }
+      key[i] = headers.begin()->first[i] = 'A';
+      query[i] = 'a';
+    }
+  }
+}
+
+TEST(header_lookup_and_removal_preserve_order_across_many_duplicates) {
+  chhttp::Headers fields;
+  std::vector<std::string> values;
+  for (int i = 0; i < 33; ++i) {
+    fields.add("X-Unrelated", std::to_string(i));
+    values.push_back("v" + std::to_string(i));
+    fields.add(i % 2 ? "Set-Cookie" : "SET-COOKIE", values.back());
+    CHECK(fields.get("set-cookie") == "v0");
+    CHECK(fields.get_all("sEt-CoOkIe") == values);
+  }
+  CHECK(fields.erase("SeT-cOoKiE"));
+  CHECK(fields.get("set-cookie", "fallback") == "fallback");
+  CHECK(fields.get_all("set-cookie").empty());
+  CHECK(fields.size() == values.size());
+  int index = 0;
+  for (const auto &[key, value] : fields)
+    CHECK(key == "X-Unrelated" && value == std::to_string(index++));
+
+  for (const auto length : {3u, 64u}) {
+    const std::string name(length, 'A'), folded(length, 'a');
+    for (bool from_value : {false, true}) {
+      chhttp::Headers aliases{{name, folded}, {"Keep", "one"},
+                              {folded, "two"}, {"Keep", "three"}};
+      const auto &field = *aliases.begin();
+      CHECK(aliases.erase(from_value ? field.second : field.first));
+      CHECK(aliases.size() == 2 && !aliases.contains(name));
+      CHECK(aliases.begin()->second == "one" && (aliases.begin() + 1)->second == "three");
+    }
+  }
 }
 
 TEST(websocket_forwarding_preserves_disconnected_and_throwing_channels) {
@@ -2460,6 +2755,30 @@ TEST(sse_format_preserves_multiline_binary_and_optional_fields) {
   CHECK(chhttp::format_sse({.data = "", .retry = std::chrono::milliseconds(0)}) ==
         "retry: 0\ndata: \n\n");
   CHECK(chhttp::format_sse({.data = std::string(10000, '\n')}).size() == 70008);
+  const auto retry = std::chrono::milliseconds::min();
+  const auto line = std::string(8191, 'x');
+  CHECK(chhttp::format_sse({.data = line + "\n\n" + line, .event = "tick",
+                            .id = "1", .retry = retry}) ==
+        "event: tick\nid: 1\nretry: " + std::to_string(retry.count()) +
+            "\ndata: " + line + "\ndata: \ndata: " + line + "\n\n");
+}
+
+TEST(sse_fragmented_data_survives_split_crlf_and_subsequent_events) {
+  const std::string line(65535, 'z');
+  for (auto split : {1u, 7u, 16u, 31u, 64u, 4096u}) {
+    chhttp::SseParser parser({.max_line_size = line.size() + 6});
+    std::vector<std::string> events;
+    parser.on_message([&](const auto &event) { events.push_back(event.data); });
+    CHECK(!parser.feed("data: "));
+    for (std::size_t i = 0; i < line.size(); i += split)
+      CHECK(!parser.feed(std::string_view(line).substr(i, split)));
+    CHECK(!parser.feed("\r"));
+    CHECK(!parser.feed("\n\r\ndata: a\n"));
+    CHECK(!parser.feed("data: " + line + "\n\ndata: \r"));
+    CHECK(!parser.feed("\n\r\ndata: incomplete"));
+    CHECK(!parser.finish());
+    CHECK(events == std::vector<std::string>({line, "a\n" + line, ""}));
+  }
 }
 
 TEST(stream_writer_forwarding_owns_data_and_preserves_task_errors) {
@@ -2506,6 +2825,10 @@ TEST(stream_writer_forwarding_owns_data_and_preserves_task_errors) {
     CHECK(pending.get() && sink->received == wire);
   }
   CHECK(sse.data("a\nb").get() && sink->received == "data: a\ndata: b\n\n");
+  std::string comment(4096, 'x');
+  auto commenting = sse.comment(comment);
+  comment.clear();
+  CHECK(commenting.get() && sink->received == ": " + std::string(4096, 'x') + "\n\n");
   chhttp::JsonStreamWriter json(writer);
   CHECK(writer.flush().get());
   for (int failure : {1, 2}) {
@@ -2521,7 +2844,17 @@ TEST(stream_writer_forwarding_owns_data_and_preserves_task_errors) {
     check_failure(writer.write("x"));
     check_failure(sse.send(event));
     check_failure(sse.data("x"));
+    check_failure(sse.comment("x"));
+    check_failure(json.raw("x"));
     check_failure(json.string("x"));
+    check_failure(json.begin_base64_string("prefix"));
+    sink->failure = 0;
+    chhttp::JsonStreamWriter binary(writer);
+    CHECK(binary.begin_base64_string().get());
+    sink->failure = failure;
+    const std::string input = "abcd";
+    check_failure(binary.base64(std::as_bytes(std::span(input))));
+    check_failure(binary.end_base64_string());
   }
 }
 
@@ -2564,6 +2897,37 @@ TEST(json_string_resumes_each_write_once_and_stops_on_failure) {
       CHECK(std::equal(sink->writes.begin(), sink->writes.end(), expected.begin()));
     }
   }
+  const std::vector<std::string> pieces{"[", "\"P\\n", "YWJj", "ZA==", "\"", "]"};
+  for (unsigned pause = 0; pause <= pieces.size(); ++pause) {
+    for (unsigned reject = 0; reject <= pieces.size(); ++reject) {
+      auto sink = std::make_shared<Sink>();
+      sink->pause = pause;
+      sink->reject = reject;
+      chhttp::StreamWriter out(sink);
+      chhttp::JsonStreamWriter json(out);
+      const std::string bytes = "abcd";
+      auto write = [&]() -> chhttp::Task<bool> {
+        if (!co_await json.raw("[")) co_return false;
+        if (!co_await json.begin_base64_string("P\n")) co_return false;
+        if (!co_await json.base64({})) co_return false;
+        if (!co_await json.base64(std::as_bytes(std::span(bytes)))) co_return false;
+        if (!co_await json.end_base64_string()) co_return false;
+        co_return co_await json.raw("]");
+      };
+      auto pending = write();
+      if (pause && (!reject || pause <= reject)) {
+        CHECK(!pending.ready() && sink->writes.size() == pause && sink->blocked);
+        std::exchange(sink->blocked, {}).resume();
+      }
+      CHECK(pending.ready() && pending.get() == !reject);
+      CHECK(sink->writes.size() == (reject ? reject : pieces.size()));
+      CHECK(std::equal(sink->writes.begin(), sink->writes.end(), pieces.begin()));
+      // A rejected body or tail leaves the string open. The final
+      // quote is sent only after leaving Base64 mode.
+      sink->pause = sink->reject = 0;
+      CHECK(json.raw("x").get() == (reject != 3 && reject != 4));
+    }
+  }
 }
 
 TEST(header_value_vector_validation_checks_all_bytes_and_tails) {
@@ -2578,6 +2942,49 @@ TEST(header_value_vector_validation_checks_all_bytes_and_tails) {
     }
   }
   CHECK(chhttp::detail::valid_header_value(""));
+}
+
+TEST(buffered_head_checks_names_and_values_across_word_boundaries) {
+  constexpr std::string_view token =
+      "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const std::string prefix = "GET / HTTP/1.1\r\nHost: local\r\n";
+  chhttp::detail::ReadBuffer input;
+  auto parse = [&](const std::string &line) {
+    input.clear();
+    input.append(prefix + line + "\r\n\r\nnext");
+    std::size_t cursor = 0;
+    auto head = chhttp::detail::poll_head_bytes(input, 65536, cursor);
+    CHECK(head && !head->empty());
+    return chhttp::detail::parse_request_head(input, *head, false);
+  };
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    const auto ch = static_cast<char>(byte);
+    for (unsigned offset : {1, 7, 8, 15, 16, 17, 31, 32, 63, 64, 79, 80}) {
+      const std::string field = std::string(offset, 'x') + ch + "end";
+      auto name = parse(field + ": value");
+      // The first colon terminates the name, including when it is the
+      // byte under test. Everything after it belongs to the value.
+      if (ch == ':') {
+        CHECK(name && name->body.headers.get(std::string(offset, 'x')) == "end: value");
+      } else if (token.find(ch) != std::string_view::npos) {
+        CHECK(name && name->body.headers.get(field) == "value");
+      } else {
+        CHECK(!name && name.error().code == chhttp::Error::protocol);
+      }
+      auto value = parse("X: \t" + field + " \t");
+      if (ch == '\t' || (byte >= 0x20 && byte != 0x7f)) {
+        CHECK(value && value->body.headers.get("X") == field && input.view() == "next");
+      } else {
+        CHECK(!value && value.error().code == chhttp::Error::protocol);
+      }
+    }
+  }
+  // Span multiple batches of counted bytes. Every fourth byte is an LF.
+  std::string lines;
+  for (unsigned i = 0; i < 4097; ++i) lines += "X:\r\n";
+  auto many = parse(lines + "Y: last");
+  CHECK(many && many->body.headers.size() == 4099);
+  CHECK(many->body.headers.get("Y") == "last" && input.view() == "next");
 }
 
 TEST(sse_word_scanner_preserves_delimiters_limits_and_fragments) {
@@ -2821,14 +3228,91 @@ TEST(multipart_metadata_retains_quoted_delimiters_and_owned_events) {
   CHECK((*events)[1].data == "payload");
 }
 
+TEST(multipart_streamed_size_matches_buffered_headers_and_owned_data) {
+  const std::string boundary(70, 'm');
+  const std::string filename = std::string(127, 'x') + "\\\".bin";
+  const std::string name = "a;\"\\b";
+  const std::string bytes("a\0\rb", 4);
+  const chhttp::Headers extra{{"X-Note", "abc"}, {"Content-TYPE", "ignored"},
+                              {"content-disposition", "ignored"}};
+  const chhttp::MultipartForm parts{
+      {.name = name, .filename = filename, .content_type = "application/octet-stream",
+       .headers = extra, .content = bytes},
+      {.name = "empty"}, {.name = "last", .content = "end"}};
+  const auto [type, wire] = chhttp::make_multipart(parts, boundary);
+  chhttp::MultipartWriter form(boundary);
+  form.add_stream(name, filename, "application/octet-stream",
+                  [&](chhttp::StreamWriter &out) -> chhttp::Task<void> {
+                    CHECK(co_await out.write(bytes));
+                  }, bytes.size(), extra);
+  form.add_field("empty", "").add_field("last", "end");
+  CHECK(form.content_type() == type);
+  auto sink = std::make_shared<MultipartCaptureSink>();
+  chhttp::StreamWriter writer(sink);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    sink->bytes.clear();
+    CHECK(form.content_length() == wire.size());
+    form.write(writer).get();
+    CHECK(sink->bytes == wire);
+  }
+  form.add_stream("overflow", "", "", [](chhttp::StreamWriter &) -> chhttp::Task<void> {
+    co_return;
+  }, std::numeric_limits<std::uint64_t>::max());
+  CHECK(!form.content_length());
+}
+
+TEST(multipart_batch_preserves_empty_parts_and_partial_boundary_matches) {
+  const std::string boundary = "parts-42";
+  chhttp::MultipartForm parts;
+  for (unsigned i = 0; i < 35; ++i) {
+    std::string data;
+    if (i % 3) {
+      data = "\r\n--parts-41" + std::string(64 + i, '\r') + "\r\n--pa42\r\n\r\n";
+    }
+    parts.push_back({.name = std::to_string(i), .content = std::move(data)});
+  }
+  const auto [type, wire] = chhttp::make_multipart(parts, boundary);
+  const auto parsed = chhttp::parse_multipart(wire, type, parts.size());
+  CHECK(parsed && parsed->size() == parts.size());
+  CHECK(!chhttp::parse_multipart(wire, type, parts.size() - 1));
+  for (std::size_t i = 0; i < parts.size(); ++i)
+    CHECK((*parsed)[i].content == parts[i].content);
+  for (const auto step : {1u, 63u, 64u, 65u, 1024u, 65536u}) {
+    chhttp::MultipartParser parser(type, {.max_parts = parts.size()});
+    std::size_t index = 0;
+    std::string payload;
+    std::string_view input(wire);
+    while (!input.empty()) {
+      const auto chunk = input.substr(0, step);
+      auto events = parser.feed(chunk);
+      CHECK(events);
+      for (const auto &event : *events) {
+        CHECK(index < parts.size() && event.part_index == index);
+        if (event.type == chhttp::MultipartEventType::part_data) {
+          payload += event.data;
+        } else {
+          CHECK(event.part.name == parts[index].name);
+          if (event.type == chhttp::MultipartEventType::part_end) {
+            CHECK(payload == parts[index].content);
+            payload.clear();
+            ++index;
+          }
+        }
+      }
+      input.remove_prefix(chunk.size());
+    }
+    CHECK(parser.finish() && index == parts.size());
+  }
+}
+
 TEST(json_string_mixed_escape_groups_and_tails) {
   auto sink = std::make_shared<MultipartCaptureSink>();
   chhttp::StreamWriter writer(sink);
   chhttp::JsonStreamWriter json(writer);
-  for (unsigned mask = 0; mask < 16; ++mask) {
+  for (unsigned mask = 0; mask < 256; ++mask) {
     for (unsigned tail = 0; tail <= 8; ++tail) {
       std::string input, expected = "\"";
-      for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned i = 0; i < 8; ++i) {
         const bool escape = (mask & (1u << i)) != 0;
         input += escape ? "\n" : "x";
         expected += escape ? "\\n" : "x";

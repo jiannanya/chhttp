@@ -6,6 +6,64 @@
 
 namespace chhttp {
 
+namespace {
+// For transport fragments use overlapping loads on a short tail. Large
+// batches commonly start with a short field, so check the first blocks
+// before scanning four at a time. Never load outside the borrowed bytes.
+std::size_t find_line_break(std::string_view bytes) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  std::size_t offset = 0;
+  if constexpr (std::endian::native == std::endian::little) {
+    const auto *input = reinterpret_cast<const std::uint8_t *>(bytes.data());
+    const auto matches = [](uint8x16_t chars) {
+      return vorrq_u8(vceqq_u8(chars, vdupq_n_u8('\r')),
+                      vceqq_u8(chars, vdupq_n_u8('\n')));
+    };
+    const auto mask = [&](uint8x16_t chars) {
+      // Narrow each matching byte to four bits, in input order.
+      const auto nibbles = vshrn_n_u16(vreinterpretq_u16_u8(matches(chars)), 4);
+      return vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+    };
+    if (bytes.size() >= 16) {
+      if (bytes.size() >= 128) {
+        while (offset < 48) {
+          const auto bits = mask(vld1q_u8(input + offset));
+          if (bits) return offset + std::countr_zero(bits) / 4;
+          offset += 16;
+        }
+        while (bytes.size() - offset >= 64) {
+          const auto *p = input + offset;
+          const auto lo = vorrq_u8(matches(vld1q_u8(p)), matches(vld1q_u8(p + 16)));
+          const auto hi = vorrq_u8(matches(vld1q_u8(p + 32)), matches(vld1q_u8(p + 48)));
+          if (vmaxvq_u8(vorrq_u8(lo, hi))) break;
+          offset += 64;
+        }
+      }
+      while (bytes.size() - offset >= 16) {
+        const auto bits = mask(vld1q_u8(input + offset));
+        if (bits) return offset + std::countr_zero(bits) / 4;
+        offset += 16;
+      }
+      // Overlap the last known nonmatching block to cover a short tail.
+      if (offset < bytes.size()) {
+        const auto last = bytes.size() - 16;
+        const auto bits = mask(vld1q_u8(input + last));
+        if (bits) return last + std::countr_zero(bits) / 4;
+      }
+      return std::string_view::npos;
+    }
+    if (bytes.size() >= 8) {
+      const auto bits = mask(vcombine_u8(vld1_u8(input), vld1_u8(input + bytes.size() - 8)));
+      if (!bits) return std::string_view::npos;
+      const auto pos = static_cast<std::size_t>(std::countr_zero(bits) / 4);
+      return pos < 8 ? pos : bytes.size() - (16 - pos);
+    }
+  }
+#endif
+  return detail::find_byte_pair<'\r', '\n'>(bytes);
+}
+} // namespace
+
 class SseParser::Impl {
 public:
   explicit Impl(SseParserOptions value_options)
@@ -30,18 +88,17 @@ public:
 
   void dispatch() {
     if (data.empty()) {
-      event_type.clear();
+      clear_buffer(event_type);
       event_retry.reset();
       return;
     }
-    if (data.back() == '\n') data.pop_back();
+    data.pop_back();
     SseEvent event{.data = std::move(data),
-                   .event = std::move(event_type),
+                   .event = event_type.empty() ? std::string("message") : std::move(event_type),
                    .id = last_id,
                    .retry = event_retry};
-    if (event.event.empty()) event.event = "message";
     data.clear();
-    event_type.clear();
+    clear_buffer(event_type);
     event_retry.reset();
     try {
       if (message_handler) message_handler(event);
@@ -68,7 +125,7 @@ public:
     }
   }
 
-  void process_line(std::string_view value) {
+  void process_line(std::string_view value, bool has_lf, bool last_field) {
     if (first_line) {
       first_line = false;
       if (value.starts_with("\xEF\xBB\xBF")) value.remove_prefix(3);
@@ -96,8 +153,19 @@ public:
         failed = {Error::body_too_large, "SSE event exceeds configured limit"};
         return;
       }
-      if (!field_value.empty()) data.append(field_value);
-      data.push_back('\n');
+      if (has_lf && !field_value.empty()) {
+        // A borrowed LF-terminated line already includes the separator.
+        data.append(field_value.data(), field_value.size() + 1);
+      } else if (last_field && data.empty() && field_value.size() > data.capacity()) {
+        // A fragmented single-field event owns the whole line. Reuse its
+        // storage only when the next line is known to be empty.
+        line.erase(0, line.size() - field_value.size());
+        data.swap(line);
+        data.push_back('\n');
+      } else {
+        if (!field_value.empty()) data.append(field_value);
+        data.push_back('\n');
+      }
       return;
     }
     const auto colon = value.find(':');
@@ -137,35 +205,52 @@ public:
 
   ErrorInfo feed(std::string_view bytes) {
     if (failed) return failed;
+    if (skip_lf && !bytes.empty()) {
+      skip_lf = false;
+      if (bytes.front() == '\n') bytes.remove_prefix(1);
+    }
+    if (bytes.size() == 1 && bytes.front() != '\r' && bytes.front() != '\n' &&
+        line.size() < options.max_line_size) {
+      line.push_back(bytes.front());
+      return {};
+    }
     while (!bytes.empty()) {
-      if (skip_lf) {
-        skip_lf = false;
-        if (bytes.front() == '\n') bytes.remove_prefix(1);
-        if (bytes.empty()) break;
+      std::size_t end = 0;
+      if (line.empty() && (bytes.front() == '\n' || bytes.front() == '\r')) {
+        first_line = false;
+        dispatch();
+      } else {
+        end = find_line_break(bytes);
+        const auto count = end == std::string_view::npos ? bytes.size() : end;
+        if (count > options.max_line_size ||
+            line.size() > options.max_line_size - count) {
+          failed = {Error::body_too_large, "SSE line exceeds configured limit"};
+          return failed;
+        }
+        if (end == std::string_view::npos) {
+          if (line.empty() && data.empty() && data.capacity() > line.capacity() &&
+              bytes.starts_with("data:"))
+            line.swap(data);
+          line.append(bytes);
+          break;
+        }
+        const auto segment = bytes.substr(0, count);
+        // Complete lines can be parsed directly from the caller's chunk.
+        if (line.empty()) {
+          process_line(segment, bytes[end] == '\n', false);
+        } else {
+          line.append(segment);
+          auto rest = bytes.substr(end + 1);
+          if (bytes[end] == '\r' && rest.starts_with('\n')) rest.remove_prefix(1);
+          process_line(line, false, rest.starts_with('\n') || rest.starts_with('\r'));
+        }
       }
-      const auto end = detail::find_byte_pair<'\r', '\n'>(bytes);
-      const auto count = end == std::string_view::npos ? bytes.size() : end;
-      if (count > options.max_line_size ||
-          line.size() > options.max_line_size - count) {
-        failed = {Error::body_too_large, "SSE line exceeds configured limit"};
-        return failed;
-      }
-      if (end == std::string_view::npos) {
-        line.append(bytes);
-        break;
-      }
-      const auto segment = bytes.substr(0, count);
-      // Complete lines can be parsed directly from the caller's chunk.
-      auto value = segment;
-      if (!line.empty()) {
-        line.append(segment);
-        value = line;
-      }
-      process_line(value);
       if (failed) return failed;
       if (!line.empty()) clear_buffer(line);
-      skip_lf = bytes[end] == '\r';
+      const bool cr = bytes[end] == '\r';
       bytes.remove_prefix(end + 1);
+      skip_lf = cr && bytes.empty();
+      if (cr && bytes.starts_with('\n')) bytes.remove_prefix(1);
     }
     return {};
   }

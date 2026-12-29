@@ -22,6 +22,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace chhttp {
@@ -35,6 +36,46 @@ namespace detail {
 struct CompletedWrite;
 struct CompletedMessage;
 template <class T> inline constexpr bool reusable_message = false;
+
+// A blocking get() lends a waiter to the producer. Its lifetime ends only
+// after notify() releases the mutex, even if completion wins the race with
+// cv.wait(). Observing the completion word alone would be too early.
+struct TaskWaiter {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool signalled{false};
+
+  void notify() noexcept {
+    std::lock_guard lock(mutex);
+    signalled = true;
+    cv.notify_one();
+  }
+
+  template <class State> void wait(State &state) noexcept {
+    // Only the single consumer can register a waiter. The release side of
+    // the CAS makes the pointer visible before publish() observes parked.
+    state.block = this;
+    auto expected = State::unclaimed;
+    if (state.handoff.compare_exchange_strong(expected, State::parked,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+      std::unique_lock lock(mutex);
+      cv.wait(lock, [this] { return signalled; });
+    } else {
+      while (expected != State::completed) {
+        std::this_thread::yield();
+        expected = state.handoff.load(std::memory_order_acquire);
+      }
+    }
+    state.block = nullptr;
+  }
+};
+
+template <class T> struct TaskOutcome;
+
+template <class T> struct TaskValue : std::optional<T> {
+  T &&take() { return std::move(**this); }
+};
 
 // Completion channel shared between a coroutine and its single consumer.
 //
@@ -61,23 +102,11 @@ template <class T> struct TaskState {
   static constexpr std::uintptr_t completed = 1;
   static constexpr std::uintptr_t parked = 2;
 
-  // A blocking waiter parks on this instead of on `handoff`. Created on first
-  // use, so the overwhelmingly common shape -- a coroutine whose result is
-  // consumed by another coroutine -- neither stores a mutex nor allocates one.
-  // std::atomic::wait is not a substitute: implementations poll with an
-  // exponential backoff before entering the kernel, which measured ~4.5 us of
-  // user CPU per short wait on macOS/libc++ against ~0.5 us for a condition
-  // variable, and every synchronous request pays for exactly one such wait.
-  struct Block {
-    std::mutex mutex;
-    std::condition_variable cv;
-  };
-
   std::atomic<std::uintptr_t> handoff{unclaimed};
   std::atomic<unsigned> references{2};
-  std::optional<T> value;
+  TaskValue<T> value;
   std::exception_ptr exception;
-  std::unique_ptr<Block> block;
+  TaskWaiter *block{nullptr};
 
   [[nodiscard]] bool done() const noexcept {
     return handoff.load(std::memory_order_acquire) == completed;
@@ -91,14 +120,7 @@ template <class T> struct TaskState {
           reinterpret_cast<void *>(previous)).resume();
       return;
     }
-    if (previous != parked) return;
-    // A blocking waiter owns the word, so `block` was allocated before it
-    // announced itself. Taking the mutex here closes the window in which the
-    // waiter has tested the predicate but not yet entered wait(); the coroutine
-    // still holds its own reference at this point, so the frame -- and with it
-    // this block -- cannot be destroyed under us.
-    std::lock_guard lock(block->mutex);
-    block->cv.notify_one();
+    if (previous == parked) block->notify();
   }
 
   // Registers `continuation` unless completion already happened, in which case
@@ -121,43 +143,8 @@ template <class T> struct TaskState {
     }
   }
 
-  // Parks the calling thread until completion.
   void wait() noexcept {
-    auto current = handoff.load(std::memory_order_acquire);
-    while (current != completed) {
-      if (current == unclaimed) {
-        // The block has to exist before `parked` becomes visible, because
-        // publish() dereferences it as soon as it observes that value. Creating
-        // it on this branch rather than on entry keeps the overwhelmingly
-        // common case -- get() on a coroutine that already finished -- free of
-        // an allocation, while still ordering it before the store that publishes
-        // `parked`.
-        if (!block) block = std::make_unique<Block>();
-        // Announce the imminent park so completion knows a thread must be woken.
-        handoff.compare_exchange_strong(current, parked,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire);
-        continue;
-      }
-      if (current == parked) {
-        // Only this thread can ever store `parked`, and it always allocates
-        // first, so the block exists here.
-        std::unique_lock lock(block->mutex);
-        // The predicate re-reads `handoff` under the mutex. publish() stores
-        // `completed` before it takes that mutex, so a completion racing with
-        // the transition above is either already visible here or blocks in
-        // publish() until this thread is inside wait(); neither order can drop
-        // the wake-up.
-        block->cv.wait(lock, [this] {
-          return handoff.load(std::memory_order_acquire) == completed;
-        });
-        return;
-      }
-      // An awaiting coroutine owns the word. It is resumed by publish(), which
-      // does not notify, so parking here could miss the wake-up entirely.
-      std::this_thread::yield();
-      current = handoff.load(std::memory_order_acquire);
-    }
+    if (!done()) TaskWaiter{}.wait(*this);
   }
 };
 
@@ -166,17 +153,10 @@ template <> struct TaskState<void> {
   static constexpr std::uintptr_t completed = 1;
   static constexpr std::uintptr_t parked = 2;
 
-  // See TaskState<T>: only a blocking consumer creates this, and only before
-  // it announces `parked`.
-  struct Block {
-    std::mutex mutex;
-    std::condition_variable cv;
-  };
-
   std::atomic<std::uintptr_t> handoff{unclaimed};
   std::atomic<unsigned> references{2};
   std::exception_ptr exception;
-  std::unique_ptr<Block> block;
+  TaskWaiter *block{nullptr};
 
   [[nodiscard]] bool done() const noexcept {
     return handoff.load(std::memory_order_acquire) == completed;
@@ -189,9 +169,7 @@ template <> struct TaskState<void> {
           reinterpret_cast<void *>(previous)).resume();
       return;
     }
-    if (previous != parked) return;
-    std::lock_guard lock(block->mutex);
-    block->cv.notify_one();
+    if (previous == parked) block->notify();
   }
 
   [[nodiscard]] bool suspend(std::coroutine_handle<> continuation) noexcept {
@@ -210,29 +188,7 @@ template <> struct TaskState<void> {
   }
 
   void wait() noexcept {
-    auto current = handoff.load(std::memory_order_acquire);
-    while (current != completed) {
-      if (current == unclaimed) {
-        // See TaskState<T>: the block must exist before `parked` becomes
-        // visible, and only this branch ever publishes that value.
-        if (!block) block = std::make_unique<Block>();
-        handoff.compare_exchange_strong(current, parked,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire);
-        continue;
-      }
-      if (current == parked) {
-        // Only this thread can ever store `parked`, and it always allocates
-        // first, so the block exists here.
-        std::unique_lock lock(block->mutex);
-        block->cv.wait(lock, [this] {
-          return handoff.load(std::memory_order_acquire) == completed;
-        });
-        return;
-      }
-      std::this_thread::yield();
-      current = handoff.load(std::memory_order_acquire);
-    }
+    if (!done()) TaskWaiter{}.wait(*this);
   }
 };
 
@@ -325,7 +281,7 @@ public:
       if (detail::release_task_state(state)) frame.destroy();
       std::rethrow_exception(failure);
     }
-    T result = std::move(*state.value);
+    T result = state.value.take();
     if (detail::release_task_state(state)) frame.destroy();
     return result;
   }
@@ -359,7 +315,7 @@ public:
         if (detail::release_task_state(state)) owner.destroy();
         std::rethrow_exception(failure);
       }
-      T result = std::move(*state.value);
+      T result = state.value.take();
       if (detail::release_task_state(state)) owner.destroy();
       return result;
     }
@@ -527,6 +483,7 @@ public:
   const_iterator cend() const noexcept { return values_.cend(); }
 
 private:
+  friend struct ServerAccess;
   container_type values_;
 };
 
@@ -626,6 +583,8 @@ public:
   [[nodiscard]] const ErrorInfo &error() const noexcept { return error_; }
 
 private:
+  friend struct detail::TaskOutcome<T>;
+  Result(std::in_place_t, T &&value) : value_(std::move(value)) {}
   std::optional<T> value_;
   ErrorInfo error_;
 };
@@ -647,6 +606,34 @@ public:
 private:
   ErrorInfo error_;
 };
+
+namespace detail {
+
+// A pending operation needs just one eventual outcome. Materialize the
+// public Result, with its independently addressable error, at consumption.
+template <class T> struct TaskOutcome {
+  std::variant<std::monostate, T, ErrorInfo> data;
+
+  void emplace(T &&value) { data.template emplace<T>(std::move(value)); }
+  void emplace(ErrorInfo &&error) { data.template emplace<ErrorInfo>(std::move(error)); }
+  void emplace(Result<T> &&result) {
+    if (result) emplace(std::move(*result));
+    else emplace(std::move(result.error_));
+  }
+  template <class U> void emplace(U &&input) {
+    emplace(Result<T>(std::forward<U>(input)));
+  }
+  void reset() { data.template emplace<0>(); }
+  Result<T> take() {
+    if (auto *value = std::get_if<T>(&data))
+      return Result<T>(std::in_place, std::move(*value));
+    return std::move(std::get<ErrorInfo>(data));
+  }
+};
+
+template <> struct TaskValue<Result<std::string>> : TaskOutcome<std::string> {};
+
+} // namespace detail
 
 class StreamWriter;
 using StreamHandler = std::function<Task<void>(StreamWriter &)>;
@@ -938,6 +925,10 @@ private:
   StreamHandler stream_handler_;
 };
 
+namespace detail {
+template <> struct TaskValue<Result<Response>> : TaskOutcome<Response> {};
+} // namespace detail
+
 using ResponseResult = Result<Response>;
 
 // Immutable response metadata delivered before any response body bytes. The
@@ -1029,6 +1020,8 @@ private:
 };
 
 namespace detail {
+template <> struct TaskValue<Result<WebSocket::Message>>
+    : TaskOutcome<WebSocket::Message> {};
 template <> inline constexpr bool reusable_message<Result<WebSocket::Message>> = true;
 } // namespace detail
 
