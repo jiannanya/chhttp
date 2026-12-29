@@ -184,7 +184,11 @@ bool Connection::PendingRead::start() {
 }
 
 struct Connection::PendingConnect {
-  uv_getaddrinfo_t resolver{};
+  struct Lookup {
+    uv_getaddrinfo_t request{};
+    std::string service;
+  };
+  Lookup *lookup{nullptr};
   uv_connect_t connector{};
   std::shared_ptr<PendingConnect> self_keep;
   std::shared_ptr<Connection> connection;
@@ -192,15 +196,16 @@ struct Connection::PendingConnect {
   Result<std::shared_ptr<Connection>> result{
       ErrorInfo{Error::internal, "Connect not completed"}};
   std::string host;
-  std::string service;
   // Resolved candidates stay alive while the caller walks the list. libuv binds
   // a socket to one address family on first use, so each candidate is attempted
   // on its own connection instead of reusing a handle across families.
-  std::shared_ptr<addrinfo> addresses;
-  addrinfo *candidate{nullptr};
+  struct FreeAddresses {
+    void operator()(addrinfo *value) const noexcept { uv_freeaddrinfo(value); }
+  };
+  std::unique_ptr<addrinfo, FreeAddresses> addresses;
+  const sockaddr *address{nullptr};
   addrinfo *next{nullptr};
   bool completed{false};
-  bool resolving{true};
 };
 
 Connection::Connection(std::shared_ptr<Runtime> runtime)
@@ -214,33 +219,51 @@ Connection::~Connection() {
 
 namespace {
 
-// uv_freeaddrinfo runs from whichever thread observes the last owner, keeping a
-// resolved candidate list valid across the whole fallback walk.
-void release_addrinfo(addrinfo *value) noexcept {
-  if (value) uv_freeaddrinfo(value);
+// Keep the selected address or the resolver request in the same allocation
+// as its owner. A late callback may outlive the connect coroutine.
+template <typename Address>
+auto literal_connect(const Address &value) {
+  struct Direct : Connection::PendingConnect { Address storage; };
+  auto pending = std::make_shared<Direct>();
+  pending->storage = value;
+  pending->address = reinterpret_cast<const sockaddr *>(&pending->storage);
+  return pending;
 }
-using AddrinfoList = std::shared_ptr<addrinfo>;
 
-std::string describe_address(const addrinfo *address) {
-  char text[INET6_ADDRSTRLEN]{};
-  if (address && address->ai_addr) {
-    if (address->ai_addr->sa_family == AF_INET)
-      uv_ip4_name(reinterpret_cast<const sockaddr_in *>(address->ai_addr), text,
-                  sizeof(text));
-    else if (address->ai_addr->sa_family == AF_INET6)
-      uv_ip6_name(reinterpret_cast<const sockaddr_in6 *>(address->ai_addr), text,
-                  sizeof(text));
+std::shared_ptr<Connection::PendingConnect> prepare_connect(
+    const std::string &host, std::uint16_t port) {
+  // Let the system resolver handle scoped IPv6 and noncanonical forms.
+  if (host.find(':') != std::string::npos) {
+    sockaddr_in6 address{};
+    if (host.find('%') == std::string::npos &&
+        uv_ip6_addr(host.c_str(), port, &address) == 0)
+      return literal_connect(address);
+  } else if (!host.empty() && host.front() >= '0' && host.front() <= '9') {
+    sockaddr_in address{};
+    if (uv_ip4_addr(host.c_str(), port, &address) == 0)
+      return literal_connect(address);
   }
+  struct Resolving : Connection::PendingConnect { Lookup dns; };
+  auto pending = std::make_shared<Resolving>();
+  pending->dns.service = std::to_string(port);
+  pending->lookup = &pending->dns;
+  return pending;
+}
+
+std::string describe_address(const sockaddr *address) {
+  char text[INET6_ADDRSTRLEN]{};
+  if (address && address->sa_family == AF_INET)
+    uv_ip4_name(reinterpret_cast<const sockaddr_in *>(address), text, sizeof(text));
+  else if (address && address->sa_family == AF_INET6)
+    uv_ip6_name(reinterpret_cast<const sockaddr_in6 *>(address), text, sizeof(text));
   return text;
 }
 
 void start_tcp_connect(Connection::PendingConnect *pending) {
-  auto *candidate = pending->candidate;
   auto connection = pending->connection;
-  pending->next = candidate->ai_next;
   pending->connector.data = pending;
   const int status = uv_tcp_connect(
-      &pending->connector, &connection->tcp_, candidate->ai_addr,
+      &pending->connector, &connection->tcp_, pending->address,
       [](uv_connect_t *request, int status) {
         auto *pending = static_cast<Connection::PendingConnect *>(request->data);
         auto self = pending->self_keep;
@@ -252,7 +275,7 @@ void start_tcp_connect(Connection::PendingConnect *pending) {
             connection->finish_connect(ErrorInfo{
                 Error::connect,
                 "Unable to connect to " + pending->host + " (" +
-                    describe_address(pending->candidate) + "): " +
+                    describe_address(pending->address) + "): " +
                     uv_message(status),
                 status});
         }
@@ -262,109 +285,108 @@ void start_tcp_connect(Connection::PendingConnect *pending) {
     connection->finish_connect(ErrorInfo{
         Error::connect,
         "Unable to start connection to " + pending->host + " (" +
-            describe_address(candidate) + "): " + uv_message(status),
+            describe_address(pending->address) + "): " + uv_message(status),
         status});
     pending->self_keep.reset();
   }
 }
 
 struct ConnectAwaiter {
-  std::shared_ptr<Connection> connection;
-  std::shared_ptr<Connection::PendingConnect> pending;
+  const std::shared_ptr<Connection::PendingConnect> &pending;
   std::chrono::milliseconds timeout;
-  std::function<void(const std::shared_ptr<Connection> &)> on_created;
+  const std::function<void(const std::shared_ptr<Connection> &)> &observer;
 
   bool await_ready() const noexcept { return false; }
-  void await_suspend(std::coroutine_handle<> continuation) {
+  bool await_suspend(std::coroutine_handle<> continuation) {
+    // connect() has already switched to the owning loop. An observer may
+    // close the socket synchronously, before there is anything to await.
+    start();
+    if (pending->completed) return false;
     pending->continuation = continuation;
-    auto connection_copy = connection;
-    auto pending_copy = pending;
-    auto observer = on_created;
-    connection->runtime()->post([connection_copy, pending_copy,
-                                 timeout = timeout,
-                                 observer = std::move(observer)] {
-      auto *connection = connection_copy.get();
-      connection->self_keep_ = connection_copy;
-      int status = uv_tcp_init(connection->runtime_->loop(), &connection->tcp_);
-      if (status == 0) {
-        connection->tcp_initialized_ = true;
-        connection->tcp_.data = connection;
-        status = uv_timer_init(connection->runtime_->loop(),
-                               &connection->read_timer_);
-      }
-      if (status == 0) {
-        connection->read_timer_initialized_ = true;
-        connection->read_timer_.data = connection;
-        status = uv_timer_init(connection->runtime_->loop(),
-                               &connection->write_timer_);
-      }
-      if (status == 0) {
-        connection->write_timer_initialized_ = true;
-        connection->write_timer_.data = connection;
-      }
-      if (status != 0) {
-        connection->pending_connect_ = pending_copy;
-        connection->finish_connect(ErrorInfo{Error::connect,
-                                              "Unable to initialize TCP: " +
-                                                  uv_message(status),
-                                              status});
-        return;
-      }
-      connection->pending_connect_ = pending_copy;
-      pending_copy->self_keep = pending_copy;
-      if (observer) observer(connection_copy);
-      if (pending_copy->completed) {
-        pending_copy->self_keep.reset();
-        return;
-      }
-      uv_timer_start(&connection->read_timer_, &Connection::read_timeout,
-                     timeout_ms(timeout), 0);
+    return true;
+  }
 
-      if (pending_copy->candidate) {
-        start_tcp_connect(pending_copy.get());
-        return;
-      }
+  void start() {
+    auto *connection = pending->connection.get();
+    connection->self_keep_ = pending->connection;
+    int status = uv_tcp_init(connection->runtime_->loop(), &connection->tcp_);
+    if (status == 0) {
+      connection->tcp_initialized_ = true;
+      connection->tcp_.data = connection;
+      status = uv_timer_init(connection->runtime_->loop(),
+                             &connection->read_timer_);
+    }
+    if (status == 0) {
+      connection->read_timer_initialized_ = true;
+      connection->read_timer_.data = connection;
+      status = uv_timer_init(connection->runtime_->loop(),
+                             &connection->write_timer_);
+    }
+    if (status == 0) {
+      connection->write_timer_initialized_ = true;
+      connection->write_timer_.data = connection;
+    }
+    if (status != 0) {
+      connection->pending_connect_ = pending;
+      connection->finish_connect(ErrorInfo{Error::connect,
+                                            "Unable to initialize TCP: " +
+                                                uv_message(status),
+                                            status});
+      return;
+    }
+    connection->pending_connect_ = pending;
+    pending->self_keep = pending;
+    if (observer) observer(pending->connection);
+    if (pending->completed) {
+      pending->self_keep.reset();
+      return;
+    }
+    uv_timer_start(&connection->read_timer_, &Connection::read_timeout,
+                   timeout_ms(timeout), 0);
 
-      pending_copy->resolver.data = pending_copy.get();
-      addrinfo hints{};
-      hints.ai_family = AF_UNSPEC;
-      hints.ai_socktype = SOCK_STREAM;
-      hints.ai_protocol = IPPROTO_TCP;
-      const int resolve_status = uv_getaddrinfo(
-          connection->runtime_->loop(), &pending_copy->resolver,
-          [](uv_getaddrinfo_t *request, int resolve_status, addrinfo *addresses) {
-            auto *pending = static_cast<Connection::PendingConnect *>(request->data);
-            auto self = pending->self_keep;
-            auto connection = pending->connection;
-            pending->resolving = false;
-            if (pending->completed) {
-              release_addrinfo(addresses);
-              pending->self_keep.reset();
-              return;
-            }
-            if (resolve_status != 0 || !addresses) {
-              release_addrinfo(addresses);
-              connection->finish_connect(ErrorInfo{
-                  Error::resolve,
-                  "Unable to resolve " + pending->host + ": " +
-                      uv_message(resolve_status),
-                  resolve_status});
-              pending->self_keep.reset();
-              return;
-            }
-            pending->addresses = AddrinfoList(addresses, release_addrinfo);
-            pending->candidate = addresses;
-            start_tcp_connect(pending);
-          },
-          pending_copy->host.c_str(), pending_copy->service.c_str(), &hints);
-      if (resolve_status != 0) {
-        connection->finish_connect(ErrorInfo{
-            Error::resolve,
-            "Unable to start DNS resolution: " + uv_message(resolve_status),
-            resolve_status});
-        pending_copy->self_keep.reset();
-      }
-    });
+    if (!pending->lookup) {
+      start_tcp_connect(pending.get());
+      return;
+    }
+
+    pending->lookup->request.data = pending.get();
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const int resolve_status = uv_getaddrinfo(
+        connection->runtime_->loop(), &pending->lookup->request,
+        [](uv_getaddrinfo_t *request, int resolve_status, addrinfo *addresses) {
+          auto *pending = static_cast<Connection::PendingConnect *>(request->data);
+          auto self = pending->self_keep;
+          auto connection = pending->connection;
+          pending->lookup = nullptr;
+          pending->addresses.reset(addresses);
+          if (pending->completed) {
+            pending->self_keep.reset();
+            return;
+          }
+          if (resolve_status != 0 || !addresses) {
+            connection->finish_connect(ErrorInfo{
+                Error::resolve,
+                "Unable to resolve " + pending->host + ": " +
+                    uv_message(resolve_status),
+                resolve_status});
+            pending->self_keep.reset();
+            return;
+          }
+          pending->address = addresses->ai_addr;
+          pending->next = addresses->ai_next;
+          start_tcp_connect(pending);
+        },
+        pending->host.c_str(), pending->lookup->service.c_str(), &hints);
+    if (resolve_status != 0) {
+      connection->finish_connect(ErrorInfo{
+          Error::resolve,
+          "Unable to start DNS resolution: " + uv_message(resolve_status),
+          resolve_status});
+      pending->self_keep.reset();
+    }
   }
   Result<std::shared_ptr<Connection>> await_resume() {
     return std::move(pending->result);
@@ -386,33 +408,26 @@ Connection::connect(std::shared_ptr<Runtime> runtime, std::string host,
   // the remaining attempts the remaining share of the caller's budget.
   const auto deadline = std::chrono::steady_clock::now() +
                         std::max(timeout, std::chrono::milliseconds(1));
-  const std::string service = std::to_string(port);
-  AddrinfoList addresses;
-  addrinfo *candidate = nullptr;
+  auto pending = prepare_connect(host, port);
+  pending->host = std::move(host);
   for (;;) {
     const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (remaining <= std::chrono::milliseconds::zero())
       co_return ErrorInfo{Error::timeout, "Connection attempt timed out"};
-    auto connection = std::make_shared<Connection>(runtime);
-    auto pending = std::make_shared<PendingConnect>();
-    pending->connection = connection;
-    pending->host = host;
-    pending->service = service;
-    pending->addresses = addresses;
-    pending->candidate = candidate;
-    auto attempt = co_await ConnectAwaiter{
-        connection, pending, std::max(remaining, std::chrono::milliseconds(1)),
-        on_created};
-    if (attempt) co_return attempt;
-    const ErrorInfo failure = attempt.error();
-    // Cancellation and deadline expiry belong to the caller, not to the
-    // address list, so they must not trigger another attempt.
-    if (failure.code == Error::cancelled || failure.code == Error::timeout)
-      co_return failure;
-    addresses = pending->addresses;
-    if (!addresses || pending->next == nullptr) co_return failure;
-    candidate = pending->next;
+    pending->connection = std::make_shared<Connection>(runtime);
+    auto attempt = co_await ConnectAwaiter{pending, remaining, on_created};
+    // A cancellation or timeout belongs to the caller, not the address.
+    if (attempt || !pending->next || attempt.error().code == Error::cancelled ||
+        attempt.error().code == Error::timeout)
+      co_return attempt;
+
+    auto next = std::make_shared<PendingConnect>();
+    next->host = std::move(pending->host);
+    next->addresses = std::move(pending->addresses);
+    next->address = pending->next->ai_addr;
+    next->next = pending->next->ai_next;
+    pending = std::move(next);
   }
 }
 
@@ -427,7 +442,7 @@ void Connection::finish_connect(Result<std::shared_ptr<Connection>> result) {
     open_.store(true, std::memory_order_release);
   else
     close_on_loop();
-  continuation.resume();
+  if (continuation) continuation.resume();
 }
 
 std::shared_ptr<Connection>
@@ -711,7 +726,8 @@ void Connection::read_timeout(uv_timer_t *timer) {
   auto *connection = static_cast<Connection *>(timer->data);
   if (connection->pending_connect_) {
     auto pending = connection->pending_connect_;
-    if (pending->resolving) uv_cancel(reinterpret_cast<uv_req_t *>(&pending->resolver));
+    if (pending->lookup)
+      uv_cancel(reinterpret_cast<uv_req_t *>(&pending->lookup->request));
     connection->finish_connect(
         ErrorInfo{Error::timeout, "Connection attempt timed out", UV_ETIMEDOUT});
   } else {
@@ -824,19 +840,6 @@ Task<Result<Connection::ReadChunk>> cancelled_read() {
 }
 } // namespace
 
-std::optional<Task<Result<Connection::ReadChunk>>> Connection::read_buffered_tls(
-    ReadBuffer &buffer, std::chrono::milliseconds timeout,
-    const std::function<bool()> *cancelled) {
-  if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
-  ReadChunk chunk;
-  const int ssl_error = read_tls_record(ssl_, chunk, true);
-  if (chunk.empty() || BIO_ctrl_pending(SSL_get_wbio(ssl_)))
-    return read_next(timeout, true, cancelled, std::move(chunk), ssl_error);
-  if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
-  buffer.append_view(chunk.view());
-  return std::nullopt;
-}
-
 Task<Result<Connection::ReadChunk>> Connection::read_next(
     std::chrono::milliseconds timeout, bool short_lived,
     const std::function<bool()> *cancelled, ReadChunk chunk, int ssl_error) {
@@ -898,6 +901,23 @@ Task<Result<Connection::ReadChunk>> Connection::read(
   return raw_read(timeout, short_lived);
 }
 
+Connection::ReadAttempt Connection::start_read(
+    std::chrono::milliseconds timeout, bool short_lived,
+    const std::function<bool()> *cancelled) {
+#ifdef CHHTTP_HAS_TLS
+  if (on_loop_thread() && ssl_) {
+    if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
+    ReadChunk chunk;
+    const int ssl_error = read_tls_record(ssl_, chunk, short_lived);
+    if (chunk.empty() || BIO_ctrl_pending(SSL_get_wbio(ssl_)))
+      return read_next(timeout, short_lived, cancelled, std::move(chunk), ssl_error);
+    if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
+    return chunk;
+  }
+#endif
+  return read(timeout, short_lived, cancelled);
+}
+
 Task<ErrorInfo> Connection::write(std::string data,
                                   std::chrono::milliseconds timeout) {
   return write_impl(std::move(data), timeout);
@@ -924,20 +944,30 @@ Connection::TlsWriteResult Connection::submit_tls(std::string_view &input) {
   return {error, static_cast<long>(code)};
 }
 
+Connection::BufferedWrite Connection::stage_tls_record(
+    std::string_view data, std::chrono::milliseconds timeout) {
+  const auto step = submit_tls(data);
+  if (step.error == SSL_ERROR_NONE && data.empty()) return {};
+  return write_impl(std::string(data), timeout, step);
+}
+
 namespace {
 Task<ErrorInfo> failed_write(ErrorInfo error) { co_return error; }
 } // namespace
 #endif
 
 Connection::BufferedWrite Connection::start_write(
-    std::string_view data, std::chrono::milliseconds timeout) {
+    std::string_view data, std::chrono::milliseconds timeout, Lifetime lifetime) {
 #ifdef CHHTTP_HAS_TLS
   if (on_loop_thread() && ssl_ && !data.empty() && data.size() <= 64 * 1024) {
     const auto step = submit_tls(data);
-    // A retry must use the original address and length. The caller owns
-    // the plaintext throughout, including a suspended WANT_READ.
-    if (step.error != SSL_ERROR_NONE || !data.empty())
+    if (step.error != SSL_ERROR_NONE || !data.empty()) {
+      // An unsuccessful submit leaves the entire offered range intact.
+      // After a partial success only the unconsumed suffix is needed.
+      if (lifetime == Lifetime::transient)
+        return write_impl(std::string(data), timeout, step);
       return write_impl(data, timeout, step);
+    }
     ErrorInfo error;
     bool skip_probe = false;
     if (!try_flush_tls(error, skip_probe)) return flush_tls(timeout, skip_probe);
@@ -945,6 +975,7 @@ Connection::BufferedWrite Connection::start_write(
     return {};
   }
 #endif
+  if (lifetime == Lifetime::transient) return write(std::string(data), timeout);
   return write_buffered(data, timeout);
 }
 
@@ -1005,6 +1036,9 @@ ErrorInfo Connection::enable_tls(SSL_CTX *context, bool server,
   if (!ssl_)
     return ErrorInfo{Error::tls_configuration, "Unable to allocate TLS state",
                      0, static_cast<long>(ERR_get_error())};
+  // A transient TLS write may need a private copy on WANT_READ/WRITE.
+  // Retries still supply exactly the same bytes and length.
+  SSL_set_mode(ssl_, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
   BIO *input = BIO_new(BIO_s_mem());
   BIO *output = BIO_new(BIO_s_mem());
   if (!input || !output) {
@@ -1079,13 +1113,17 @@ Task<ErrorInfo> Connection::flush_tls(std::chrono::milliseconds timeout,
                                      bool skip_probe) {
   BIO *output = SSL_get_wbio(ssl_);
   std::string ciphertext;
+  std::unique_ptr<uv_write_t> request;
   while (const auto pending = BIO_ctrl_pending(output)) {
     const auto size = std::min<std::size_t>(pending, tls_scratch_size);
     if (ciphertext.size() < size) ciphertext.resize(size);
     const int count = BIO_read(output, ciphertext.data(), static_cast<int>(size));
     if (count <= 0) break;
     const std::string_view bytes(ciphertext.data(), static_cast<std::size_t>(count));
-    auto error = co_await WriteAwaiter{this, bytes, timeout, skip_probe};
+    WriteAwaiter write{this, bytes, timeout, skip_probe};
+    write.request.swap(request);
+    auto error = co_await write;
+    write.request.swap(request);
     if (error) co_return error;
     skip_probe = false;
   }

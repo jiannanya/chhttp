@@ -12,26 +12,6 @@
 #include <shared_mutex>
 
 namespace chhttp {
-namespace detail {
-
-struct CompletedWrite {
-  static Task<bool> success() {
-    // One immutable, already published result per loop thread. Only lend
-    // it to a single consumer at a time. A caller can move its task to
-    // another thread or keep it past loop shutdown.
-    static thread_local const auto ready = complete();
-    auto &refs = ready.frame_.promise().state.references;
-    unsigned idle = 1;
-    if (!refs.compare_exchange_strong(idle, 2, std::memory_order_acq_rel))
-      return complete();
-    return Task<bool>{ready.frame_};
-  }
-
-private:
-  static Task<bool> complete() { co_return true; }
-};
-
-} // namespace detail
 namespace {
 
 // A compiled route pattern is matched by a small hand-written matcher whenever
@@ -419,30 +399,16 @@ public:
   Task<bool> write_small(std::string_view data) override {
     if (!open_) return completed(false);
     if (!connection_->on_loop_thread()) return write_async(std::string(data));
+    std::array<char, limit + 9> frame;
+    if (chunked_) data = frame_chunk(frame.data(), data);
 #ifdef CHHTTP_HAS_TLS
     if (connection_->secure()) {
-      // Only a completed write can return the block to the loop. A pending
-      // SSL retry requires the same address even if another stream writes.
-      const auto needed = data.size() + (chunked_ ? 9 : 0);
-      auto buffer = std::move(tls_spare());
-      if (!buffer.bytes || buffer.capacity < needed)
-        buffer = {std::make_unique_for_overwrite<char[]>(needed), needed};
-      if (chunked_) data = frame_chunk(buffer.bytes.get(), data);
-      else {
-        std::memcpy(buffer.bytes.get(), data.data(), data.size());
-        data = {buffer.bytes.get(), data.size()};
-      }
-      auto write = connection_->start_write(data, timeout_);
-      if (!write.frame) {
-        tls_spare() = std::move(buffer);
-        return detail::CompletedWrite::success();
-      }
-      return finish_tls_write(std::move(buffer.bytes), std::move(write));
+      auto write = connection_->start_write(data, timeout_, detail::Connection::Lifetime::transient);
+      if (!write.frame) return detail::CompletedWrite::success();
+      return finish_tls_write(std::move(write));
     }
 #endif
     // If the synchronous TCP probe short-writes, copy only the unsent suffix.
-    std::array<char, limit + 9> frame;
-    if (chunked_) data = frame_chunk(frame.data(), data);
     if (const auto sent = connection_->try_stream_write(data)) {
       if (*sent == data.size()) return detail::CompletedWrite::success();
       return queue_write(std::string(data.substr(*sent)), 0, false);
@@ -455,12 +421,7 @@ public:
   bool open() const noexcept override {
     return open_ && connection_ && connection_->open();
   }
-  void close() noexcept {
-    open_ = false;
-#ifdef CHHTTP_HAS_TLS
-    if (connection_->on_loop_thread() && connection_->secure()) tls_spare() = {};
-#endif
-  }
+  void close() noexcept { open_ = false; }
 
 private:
   static Task<bool> completed(bool success) { co_return success; }
@@ -477,21 +438,9 @@ private:
   }
 
 #ifdef CHHTTP_HAS_TLS
-  struct TlsBuffer {
-    std::unique_ptr<char[]> bytes;
-    std::size_t capacity{};
-  };
-
-  static TlsBuffer &tls_spare() {
-    static thread_local TlsBuffer spare;
-    return spare;
-  }
-
-  Task<bool> finish_tls_write(std::unique_ptr<char[]> bytes,
-                              detail::Connection::BufferedWrite write) {
+  Task<bool> finish_tls_write(detail::Connection::BufferedWrite write) {
     auto keep_alive = shared_from_this();
     const bool success = !(co_await std::move(write));
-    bytes.reset();
     if (!success) open_ = false;
     co_return success;
   }
@@ -838,7 +787,7 @@ public:
           }
         }
         if (connection->secure()) {
-          auto chunk = co_await connection->read(timeout, /*short_lived=*/true);
+          auto chunk = co_await connection->start_read(timeout, /*short_lived=*/true);
           if (!chunk || chunk->eof) {
             header_error = chunk ? Error::protocol : chunk.error().code;
             break;

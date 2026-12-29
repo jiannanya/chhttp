@@ -214,6 +214,10 @@ Task<bool> send_websocket_message(WebSocket::Channel *channel,
                                   std::string_view bytes, bool binary) {
   try {
     if (!channel) return failed_stream_operation();
+#ifdef __cpp_rtti
+    if (auto *direct = dynamic_cast<detail::WebSocketDataChannel *>(channel))
+      return direct->send_view(bytes, binary);
+#endif
     // The channel owns the bytes before its task can suspend.
     return channel->send(std::string(bytes), binary);
   } catch (...) {
@@ -2068,7 +2072,13 @@ static Result<std::string> zlib_transform(std::string_view input, bool encode,
   do {
     stream.next_out = reinterpret_cast<Bytef *>(buffer.data());
     stream.avail_out = static_cast<uInt>(buffer.size());
-    result = encode ? deflate(&stream, Z_FINISH) : inflate(&stream, Z_NO_FLUSH);
+    const auto available = stream.avail_in;
+    result = encode ? deflate(&stream, Z_FINISH) : inflate(&stream, Z_FINISH);
+    // Z_FINISH avoids creating an inflate window for a complete block.
+    // When the stream is incomplete, continue only if inflate made progress.
+    if (!encode && result == Z_BUF_ERROR &&
+        (available != stream.avail_in || stream.avail_out != buffer.size()))
+      result = Z_OK;
     if (result != Z_OK && result != Z_STREAM_END &&
         !(encode && result == Z_BUF_ERROR)) {
       return ErrorInfo{Error::compression, stream.msg ? stream.msg : "zlib failure"};

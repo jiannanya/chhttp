@@ -89,6 +89,160 @@ build-bench/chhttp_benchmarks 1 memory-capacity
 build-bench/chhttp_benchmarks 1 memory-stream
 ```
 
+## Response storage, chunked parsing, TLS and WebSockets
+
+The reference is `0d7766a`. Both builds used Apple Clang 17 on an M4 Max
+with the same Release flags, TLS and compression enabled, and LTO off.
+Build the allocation counter explicitly in each tree with
+`cmake --build build-bench --target chhttp_allocations`. Run it once
+without arguments for TCP and once with the local certificate directory
+for TLS.
+
+### Allocation volume
+
+These are medians of six alternating pairs on loopback. Calls and bytes
+cover ordinary C++ allocation requests across the client and server per
+round trip. Bytes are cumulative, excluding stack space, allocator overhead
+and direct C allocations such as those inside the codecs.
+
+| Operation | Calls before → after | Bytes before → after | Bytes saved |
+|---|---:|---:|---:|
+| Warm HTTP GET, 4 B | 8.09 → 8.09 | 4,052 → 4,044 | 0.2% |
+| HTTP GET with awaited delivery, 4 B | 11.09 → 10.09 | 4,676 → 4,436 | 5.1% |
+| Warm HTTPS GET, 4 B | 12.12 → 10.12 | 5,406 → 5,162 | 4.5% |
+| HTTP echo, 4 KiB | 18.09 → 17.09 | 20,853 → 16,741 | 19.7% |
+| HTTP echo, 512 KiB | 32.00 → 28.00 | 3,024,002 → 2,040,714 | 32.5% |
+| HTTPS echo, 4 KiB | 22.12 → 19.12 | 30,569 → 17,986 | 41.2% |
+| HTTPS echo, 64 KiB | 37.56 → 26.60 | 410,820 → 209,750 | 48.9% |
+| HTTPS echo, 512 KiB | 101.82 → 75.21 | 3,077,585 → 2,082,412 | 32.3% |
+| WebSocket over TCP, 32 B | 12.03 → 8.06 | 2,726 → 1,540 | 43.5% |
+| WebSocket over TCP, 4 KiB | 12.03 → 8.06 | 18,966 → 13,769 | 27.4% |
+| WebSocket over TLS, 64 KiB | 30.56 → 17.57 | 471,007 → 269,864 | 42.7% |
+| WebSocket over TLS, 65,537 B | 31.64 → 23.55 | 341,272 → 337,538 | 1.1% |
+
+A separate buffered response check averaged four decodes per input.
+For 64 B delivered to an awaited callback, gzip, deflate, Brotli and Zstd
+each went from 35,056 to 2,552 requested bytes with five calls in both
+builds. For the 64 KiB patterned payload, each went from 35,112 to 34,984
+bytes. The decoder can use a smaller frame when the actual output fits.
+Larger blocks retain the 32 KiB callback boundary. Size hints never raise
+the output limit. The zlib path checks progress on incomplete input under
+the [inflate return rules](https://zlib.net/manual.html).
+
+After a successful response head, a buffered reply can take over a closely
+sized upload allocation. Redirects and authentication challenges retain
+the upload for replay. TLS writes stage a record at a time and keep the
+same bytes and length across retries, following the
+[OpenSSL write contract](https://docs.openssl.org/3.0/man3/SSL_write/).
+WebSocket sends take ownership of any bytes still needed on suspension.
+A ready read can reuse one completed task per thread. Holding that task
+forces an independent frame for the next read.
+
+### Throughput and live memory
+
+Each timing round rotates two reference runs and one candidate. Change
+is the median relative to the mean of the two controls in each round.
+Spread is the median absolute difference between the controls divided
+by that mean. It measures run-to-run variation. Buffered cases exclude
+socket waits. Loopback includes both endpoints and kernel scheduling.
+
+| Workload | Throughput change | Control spread |
+|---|---:|---:|
+| Buffered 8 B chunks, repeated size line | +99.6% | 1.8% |
+| Buffered 8 B chunks, repeated extension | +41.1% | 2.4% |
+| Buffered masked WebSocket frame, 256 B | +47.5% | 1.1% |
+| Buffered WebSocket message, 16 binary fragments | +4.2% | 1.1% |
+| Buffered HTTP gzip, 64 B, awaited callback | +103.3% | 1.4% |
+| Buffered HTTP gzip, 64 KiB, awaited callback | +1.3% | 1.3% |
+| Buffered alternating 7 B and 9 B chunks | +0.4% | 1.5% |
+| Fresh HTTP GET, IPv4 literal | +11.4% | 4.6% |
+| Fresh HTTP GET, IPv6 literal | +12.5% | 1.6% |
+| Fresh HTTP GET, localhost | −0.5% | 1.1% |
+| Warm HTTP GET, 4 B | +1.5% | 4.2% |
+| Warm HTTPS GET, 4 B | −1.2% | 2.1% |
+| HTTP echo, 512 KiB | +4.0% | 1.0% |
+| HTTPS echo, 64 KiB | +5.7% | 1.9% |
+| HTTPS echo, 512 KiB | +0.04% | 1.0% |
+
+The parsing and decoding rows use 9–12 rounds. Fresh and warm loopback
+runs use 15 and 18 rounds respectively across three process groups.
+Repeated short chunk separators can be checked with two bounded,
+overlapping comparisons. The benefit is much smaller for alternating
+sizes. Varying extensions used 2.3% more instructions per chunk even as
+throughput rose 5.1%. For a highly repetitive 32 KiB deflate payload, the
+small-block probe cost 2.5% more instructions with an awaited callback.
+These results do not imply a uniform speedup.
+
+The client uses [libuv address conversion](https://docs.libuv.org/en/v1.x/misc.html#c.uv_ip4_addr)
+for numeric IPv4 and unscoped IPv6 addresses. Hostnames and scoped
+addresses still go through the resolver.
+
+Six separate-process memory rounds measured the extra live heap and
+resident set per idle connection after a small GET, with both endpoints
+in the same process. At 64 HTTP connections, live heap went from 3.44 to
+3.30 KiB per connection and resident memory from 25.9 to 22.0 KiB.
+At 256 connections those figures were 3.245 to 3.200 KiB and 14.825 to
+13.500 KiB. HTTPS live heap at 256 connections changed little, from 82.87
+to 82.84 KiB. After a 24 KiB HTTP echo at that concurrency the paired
+RSS change was +0.3% against 3.1% control spread. During concurrent
+streamed uploads the process used 3.33 MiB of live heap, down from
+3.40 MiB.
+
+Across 18 paired rounds of 4 B GETs, the HTTP and HTTPS p99 latency
+changes were −1.0% and −9.6% with control spreads of 3.1% and 23.7%.
+Neither establishes a reliable tail latency improvement.
+
+### Follow-up measurements
+
+With LTO enabled in both builds, six rounds of the project benchmark
+measured +108.0% for repeated 8 B chunks and +41.8% with extensions.
+The 64 B gzip case with awaited delivery gained 109.3%. In the ordinary
+Release build, 30 additional rounds of 64 KiB HTTP reads with an awaited
+consumer measured +0.6% throughput with 1.0% control spread, after a
+noisier first batch measured −9.3% with 8.4% spread.
+
+The short TLS stream allocation check was sensitive to socket scheduling.
+For 22 B blocks the initial four pairs showed 12.0% more requested bytes.
+Twelve rounds with two controls showed 1.1% fewer bytes with 2.3% spread.
+For 4 B blocks the latter check showed 2.5% more bytes with 3.0% spread.
+
+The first 12 rounds of 4 B HTTP stream writes measured −2.5% throughput
+with 1.6% control spread. Another 30 rounds measured −2.3% with 2.8%
+spread. Tripling the run length for 36 further rounds gave −1.1% with
+2.3% spread and 6.2% lower user CPU. A small wall-time loss remains
+possible. For 4 KiB WebSocket echoes, six fresh-process comparisons
+measured −8.7% with 6.7% spread. The longer 36-round check on persistent
+connections measured +1.4% with 3.1% spread.
+
+The nine-round Release cross-check with the project benchmark showed
+lower throughput for multipart boundary generation (−3.6%, spread 2.3%)
+and Base64 decoding at 51 B (−4.1%, spread 1.5%) and 96 B (−5.7%, spread
+4.9%). In a separate 12-round check rotating 32 input offsets, those
+decodes measured +0.5% and −0.02%, with spreads of 2.7% and 4.2%.
+Twelve longer Release rounds still measured −2.5% for multipart boundary
+generation with 2.1% spread and −1.9% for SSE formatting with 3.4%
+spread. With LTO, those two changes were +0.2% and −4.5%, with spreads
+of 3.2% and 2.0%. The fixed-size and build-dependent losses remain
+open. The measurements cannot establish performance parity on all paths.
+
+The arm64 benchmark and allocation executables each gained 16 KiB in
+the page-aligned `__TEXT` segment. Their `__DATA` segment sizes did not
+change. The static library grew from 2,145,488 to 2,167,264 bytes.
+
+### Correctness checks
+
+Release, LTO, AddressSanitizer with UndefinedBehaviorSanitizer, and
+ThreadSanitizer each passed 314 tests. Two builds with TLS and compression
+disabled passed 293 tests each, one with the scalar path and one without
+RTTI. A separately built consumer ran against the installed package.
+The additional checks covered split and coalesced frames, partial TLS
+writes, retained tasks, cross-thread consumption, cancelled transfers,
+callback ordering, trailer limits and replay after redirects. Bytewise
+comparisons against the reference matched for two 50,000-case chunked response
+suites covering synchronous and awaited callbacks, and 26,496 decoder
+records. A further 36,000 coalesced WebSocket messages and 4,096 TLS
+echoes matched the expected payloads.
+
 ## Suspended requests, worker dispatch and small TLS writes
 
 This round starts with the **updated** tree from the next section, including

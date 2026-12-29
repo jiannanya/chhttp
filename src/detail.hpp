@@ -355,6 +355,33 @@ SSL_CTX *create_server_tls_context(const TlsServerOptions &options,
                                    ErrorInfo &error);
 #endif
 
+struct CompletedWrite {
+  static Task<bool> success() {
+    // One immutable, already published result per loop thread. Only lend
+    // it to a single consumer at a time. A caller can move its task to
+    // another thread or keep it past loop shutdown.
+    static thread_local const auto ready = complete();
+    auto &refs = ready.frame_.promise().state.references;
+    unsigned idle = 1;
+    if (!refs.compare_exchange_strong(idle, 2, std::memory_order_acq_rel))
+      return complete();
+    return Task<bool>{ready.frame_};
+  }
+
+private:
+  static Task<bool> complete() { co_return true; }
+};
+
+// An empty awaiter represents a completed, successful operation.
+struct ErrorAwaiter : Task<ErrorInfo>::Awaiter {
+  ErrorAwaiter() = default;
+  ErrorAwaiter(Task<ErrorInfo> pending)
+      : Awaiter(std::move(pending).operator co_await()) {}
+  ErrorInfo await_resume() {
+    return frame ? Awaiter::await_resume() : ErrorInfo{};
+  }
+};
+
 struct WriteAwaiter;
 
 class Connection : public std::enable_shared_from_this<Connection> {
@@ -428,23 +455,33 @@ public:
   Task<Result<ReadChunk>> read(std::chrono::milliseconds timeout,
                                bool short_lived = false,
                                const std::function<bool()> *cancelled = nullptr);
+  // A complete TLS record already in the input BIO can be returned in
+  // place. A read that needs I/O keeps its Task, including any record
+  // that must wait for an outgoing TLS flush before delivery.
+  struct ReadAttempt : Task<Result<ReadChunk>>::Awaiter {
+    ReadAttempt(Task<Result<ReadChunk>> pending)
+        : Awaiter(std::move(pending).operator co_await()) {}
+    ReadAttempt(ReadChunk chunk) : ready(std::move(chunk)) {}
+    Result<ReadChunk> await_resume() {
+      if (frame) return Awaiter::await_resume();
+      return std::move(ready);
+    }
+    ReadChunk ready;
+  };
+  ReadAttempt start_read(std::chrono::milliseconds timeout, bool short_lived,
+                         const std::function<bool()> *cancelled = nullptr);
   Task<ErrorInfo> write(std::string data, std::chrono::milliseconds timeout);
   // Caller keeps the bytes alive and immutable until this task completes.
   Task<ErrorInfo> write_buffered(std::string_view data,
                                  std::chrono::milliseconds timeout);
-  // An empty awaiter represents a completed, successful transport write.
-  // Borrow the caller's bytes through await_resume, including on retries.
-  struct BufferedWrite : Task<ErrorInfo>::Awaiter {
-    BufferedWrite() = default;
-    BufferedWrite(Task<ErrorInfo> pending)
-        : Awaiter(std::move(pending).operator co_await()) {}
-    ErrorInfo await_resume() {
-      return frame ? Awaiter::await_resume() : ErrorInfo{};
-    }
-  };
+  using BufferedWrite = ErrorAwaiter;
   // On-loop plain TCP only. Return the sent prefix, or no value on error.
   std::optional<std::size_t> try_stream_write(std::string_view data);
-  BufferedWrite start_write(std::string_view data, std::chrono::milliseconds timeout);
+  // Normally the caller owns the plaintext until await_resume. A transient
+  // buffer needs to stay valid only until start_write returns.
+  enum class Lifetime { borrowed, transient };
+  BufferedWrite start_write(std::string_view data, std::chrono::milliseconds timeout,
+                            Lifetime lifetime = Lifetime::borrowed);
   struct TlsWriteResult {
     int error;
     long code;
@@ -570,16 +607,14 @@ public: // Internal transport implementation; not exposed by the public API.
 #ifdef CHHTTP_HAS_TLS
   static constexpr std::size_t tls_scratch_size = tls_record_size;
   SSL *ssl_{nullptr};
-  // On the loop, append a complete, buffered record immediately or hand
-  // its exact state to the usual transport read.
-  std::optional<Task<Result<ReadChunk>>> read_buffered_tls(
-      ReadBuffer &buffer, std::chrono::milliseconds timeout,
-      const std::function<bool()> *cancelled);
   Task<Result<ReadChunk>> read_next(std::chrono::milliseconds timeout, bool short_lived,
                                     const std::function<bool()> *cancelled,
                                     ReadChunk chunk, int ssl_error);
   auto read_tls_input(std::chrono::milliseconds timeout, Error phase);
   TlsWriteResult submit_tls(std::string_view &input);
+  // On complete submission the caller must immediately continue the
+  // message with start_write. A partial submission owns its own retry.
+  BufferedWrite stage_tls_record(std::string_view data, std::chrono::milliseconds timeout);
   bool try_flush_tls(ErrorInfo &error, bool &skip_probe);
   Task<ErrorInfo> flush_tls(std::chrono::milliseconds timeout,
                             bool skip_probe = false);
@@ -716,7 +751,8 @@ read_request_head(const std::shared_ptr<Connection> &connection,
                   bool duplicate_headers = true);
 // For a complete, fixed-length body with synchronous delivery.
 Result<std::string> read_buffered_body(ReadBuffer &buffer, std::optional<std::uint64_t> length,
-                                       const HttpReadOptions &options);
+                                       const HttpReadOptions &options,
+                                       std::string *storage = nullptr);
 Task<Result<std::string>>
 read_request_body(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, RequestBodyState &state,
@@ -725,9 +761,12 @@ read_request_body(const std::shared_ptr<Connection> &connection,
 Task<Result<Request>> read_request(const std::shared_ptr<Connection> &connection,
                                    ReadBuffer &buffer,
                                    const HttpReadOptions &options);
+// When supplied, upload belongs to the client exchange. The response
+// reader can take its storage after the final success head is accepted.
 Task<ResponseResult> read_response(
     const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
-    std::string_view request_method, const HttpReadOptions &options);
+    std::string_view request_method, const HttpReadOptions &options,
+    std::string *upload = nullptr);
 
 inline constexpr char accepted_encodings[] = "gzip, deflate, br, zstd";
 
@@ -771,6 +810,11 @@ Task<ErrorInfo> write_stream_chunk(const std::shared_ptr<Connection> &connection
 Task<ErrorInfo> write_last_chunk(
     const std::shared_ptr<Connection> &connection,
     std::chrono::milliseconds timeout);
+
+// Only the built-in channel can use this view, and only until it returns.
+struct WebSocketDataChannel : WebSocket::Channel {
+  virtual Task<bool> send_view(std::string_view bytes, bool binary) = 0;
+};
 
 bool is_websocket_upgrade(const Request &request);
 Task<ErrorInfo> websocket_server_handshake(

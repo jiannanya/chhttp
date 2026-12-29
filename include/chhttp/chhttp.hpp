@@ -33,6 +33,8 @@ template <class T> class Task;
 namespace detail {
 
 struct CompletedWrite;
+struct CompletedMessage;
+template <class T> inline constexpr bool reusable_message = false;
 
 // Completion channel shared between a coroutine and its single consumer.
 //
@@ -366,8 +368,7 @@ public:
     void release() noexcept {
       if (!frame) return;
       const auto owner = std::exchange(frame, {});
-      if (detail::release_task_state(owner.promise().state))
-        owner.destroy();
+      Task::discard(owner);
     }
   };
 
@@ -377,14 +378,22 @@ public:
 
 private:
   friend struct detail::CompletedWrite;
+  friend struct detail::CompletedMessage;
   explicit Task(std::coroutine_handle<promise_type> frame) noexcept
       : frame_(frame) {}
 
+  // Dropping a ready read without consuming it must release its payload,
+  // even when a second reference keeps the empty frame for reuse.
+  static void discard(std::coroutine_handle<promise_type> frame) noexcept {
+    auto &state = frame.promise().state;
+    if constexpr (detail::reusable_message<T>) {
+      if (state.done()) state.value.reset();
+    }
+    if (detail::release_task_state(state)) frame.destroy();
+  }
+
   void release() noexcept {
-    if (!frame_) return;
-    const auto frame = std::exchange(frame_, {});
-    if (detail::release_task_state(frame.promise().state))
-      frame.destroy();
+    if (frame_) discard(std::exchange(frame_, {}));
   }
 
   std::coroutine_handle<promise_type> frame_{};
@@ -1018,6 +1027,10 @@ public:
 private:
   std::shared_ptr<Channel> channel_;
 };
+
+namespace detail {
+template <> inline constexpr bool reusable_message<Result<WebSocket::Message>> = true;
+} // namespace detail
 
 using WebSocketHandler = std::function<Task<void>(const Request &, WebSocket &)>;
 using SubprotocolSelector =

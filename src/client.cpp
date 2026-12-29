@@ -912,7 +912,8 @@ public:
                                                    progress.total.value_or(0));
               }};
       auto response = co_await detail::read_response(
-          lease.connection, lease.connection->http_input, request.method, read_options);
+          lease.connection, lease.connection->http_input, request.method, read_options,
+          &request.body);
       if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
       if (!response) {
         const bool retry = !delivery.started && lease.reused && !retried &&
