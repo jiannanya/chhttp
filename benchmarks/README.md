@@ -62,7 +62,7 @@ runs.
 | `keep-alive`, `1-conn`, `8-conn`, `64-conn` | TCP request round trips |
 | `static`, `echo`, `routing` | Files, buffered bodies, route-table lookup |
 | `memory-idle`, `memory-body` | Idle HTTP connections after a small GET or a 24 KiB POST with a matching response |
-| `memory-tls` | Idle HTTPS connections, with a certificate directory as the third argument |
+| `memory-tls`, `memory-tls-body` | Idle HTTPS connections after a small GET or a 24 KiB POST with a matching response, with a certificate directory as the third argument |
 | `memory-capacity` | Returned body string capacities for 64–1,152 KiB responses |
 | `memory-stream` | Memory during concurrent 4 MiB streamed uploads |
 
@@ -84,9 +84,423 @@ selected explicitly.
 build-bench/chhttp_benchmarks 4 memory-idle
 build-bench/chhttp_benchmarks 4 memory-body
 build-bench/chhttp_benchmarks 4 memory-tls /path/to/test-certificate
+build-bench/chhttp_benchmarks 4 memory-tls-body /path/to/test-certificate
 build-bench/chhttp_benchmarks 1 memory-capacity
 build-bench/chhttp_benchmarks 1 memory-stream
 ```
+
+## Suspended requests, worker dispatch and small TLS writes
+
+This round starts with the **updated** tree from the next section, including
+its changes on top of `1b0d5d7`. The starting patch has SHA-256 prefix
+`4dd5da339bd2742f`. Both builds used Apple Clang 17 on the same M4 Max,
+in Release mode with matching headers. The allocation table gives medians
+from six alternating pairs. Counts cover ordinary C++ allocations across
+both endpoints. Bytes are the sum requested per operation, excluding
+allocator overhead, stack space and direct C allocations.
+
+| Operation | Calls before → after | Bytes before → after | Bytes saved |
+|---|---:|---:|---:|
+| Warm HTTP GET, 4 B | 9.09 → 8.09 | 5,573 → 4,052 | 27.3% |
+| HTTP GET with timeouts | 10.09 → 9.09 | 5,980 → 4,460 | 25.4% |
+| HTTP GET with awaited delivery | 12.09 → 11.09 | 6,196 → 4,676 | 24.5% |
+| Warm HTTPS GET, 4 B | 13.12 → 12.12 | 6,927 → 5,406 | 22.0% |
+| HTTP echo, 4 KiB | 19.09 → 18.09 | 22,373 → 20,853 | 6.8% |
+| Fresh HTTP GET | 21 → 20 | 12,913 → 9,497 | 26.5% |
+| Fresh HTTPS GET | 36 → 35 | 21,843 → 18,427 | 15.6% |
+| WebSocket connect and close | 60 → 57 | 17,441 → 15,769 | 9.6% |
+| Secure WebSocket connect and close | 76 → 73 | 26,426 → 24,754 | 6.3% |
+| HTTPS stream, per 64 B block of 2,048 | 1.59 → 0.61 | 521 → 450 | 13.7% |
+
+The server queues the suspended worker awaiter directly and handles routes
+in the session coroutine. The client keeps URL, proxy and redirect temporaries
+only where needed. Errors still own their messages and transfer context.
+The allocation sites in optimized LLVM IR show how this affects suspended
+operations. Frame sizes depend on the compiler and build options.
+
+| Coroutine | Before (B) | After (B) |
+|---|---:|---:|
+| Server session | 1,728 | 1,224 |
+| Route dispatch, ordinary / streamed request | 168 / 104 | In session |
+| Client request | 1,928 | 1,568 |
+| Client exchange | 1,848 | 1,032 |
+| Opening a reserved connection | 2,424 | 1,208 |
+| Reading the response | 880 | 704 |
+| Incremental body reader | 1,880 | 1,192 |
+| WebSocket upgrade, client / server | 2,352 / 608 | 1,952 / 400 |
+
+With 256 HTTP requests paused in their handlers, live heap per connection
+pair went from 9,447 to 7,593 B and resident memory from 16,560 to
+13,248 B. After release, live heap was 3,789 → 3,277 B per idle pair.
+With 256 requests sharing one socket, live heap per request went from
+2,798 to 2,508 B while queued and 2,264 to 2,007 B while holding completed
+tasks. These are six-round medians with two reference runs per round.
+The standalone `memory-idle`, `memory-body` and `memory-tls` cases at scale
+4 saved about 0.5 KiB of live heap per pair. The small GET over TLS and
+16 simultaneous 4 MiB uploads showed no clear change in resident memory.
+
+With RTTI enabled, the built-in response writer accepts nonempty views
+through 1,024 B. Each loop can reuse one plaintext buffer of up to 1,033 B
+including framing. An unfinished TLS write takes exclusive ownership until
+completion. Closing the stream on the loop clears the spare. In four pairs
+of 256-block responses, 18 B blocks went from 1.13 to 0.14 allocations per
+block on HTTP and 2.68 to 0.72 on HTTPS. HTTPS allocation volume fell by
+42.9% at 22 B and 29.8% at 1,024 B.
+
+TCP read boundaries can change large WebSocket allocation totals. The
+513 KiB case requested 0.25% more bytes in the six pairs above and 0.17%
+more in twelve longer pairs. At 65,537 B the changes were −0.20% and
+−0.49%. These small differences varied with the number of socket reads.
+
+### Idle HTTPS after large requests
+
+The new `memory-tls-body` case sends a 24 KiB POST and matching response
+on each socket, waits 350 ms, samples both endpoints and verifies the same
+ports on reuse. A separate sweep varied the payload size. Each row gives
+the medians of six runs with two controls each, in KiB per connection pair.
+
+| Payload | Pairs | Live heap before → after | Resident before → after |
+|---|---:|---:|---:|
+| 24 KiB | 64 | 264.1 → 76.0 | 508.2 → 381.0 |
+| 64 KiB | 64 | 327.4 → 77.0 | 691.7 → 545.2 |
+| 64 KiB | 256 | 325.4 → 72.6 | 669.9 → 473.6 |
+| 256 KiB | 64 | 329.9 → 79.3 | 1,057.8 → 895.5 |
+
+Large encrypted transfers can grow the [OpenSSL memory BIOs](https://docs.openssl.org/3.0/man3/BIO_s_mem/)
+on both endpoints. Each loop now remembers the most recent large input
+and output BIO. When a different connection needs at least one record of
+space, it can take the previous allocation if both BIOs are empty and the
+new one has less than a record of capacity. The previous BIO receives an
+empty replacement first. Connections keep their own BIOs and retry settings.
+Repeated writes on the same connection skip the transfer. The savings
+depend on how many sockets share a loop and whether their buffers drain.
+
+Releasing large allocations on the idle timer instead raised resident memory
+by 13% after 24 KiB exchanges and increased median latency by 8% on the
+next 64 KiB exchange. That implementation was discarded. With the final
+code, 12 rounds on 32 sockets measured paired p50 changes of +0.3%, −1.6%
+and −1.9% for 4 B, 24 KiB and 64 KiB requests after a 64 KiB exchange
+and a 360 ms pause. The respective control spreads were 2.6%, 2.5% and
+2.6%. A separate test with four client lifetimes verified 4,096 HTTPS
+echoes with varying content, including reuse after an idle interval,
+with 229,106,005 payload bytes.
+
+### CPU and throughput
+
+Each round rotates the new executable and two copies of the reference.
+The table gives median paired changes relative to the mean of those two
+controls. Spread is their median absolute percentage difference in throughput.
+
+| Workload | Rounds | Instructions/op | Throughput | Spread |
+|---|---:|---:|---:|---:|
+| 8 B chunks, progress callbacks | 9 | −38.0% | +42.5% | 6.1% |
+| Same with a repeated extension | 9 | −51.1% | +73.8% | 0.8% |
+| Alternating 7/9 B chunks, progress | 12 | −4.5% | −0.7% | 3.3% |
+| Changing extensions, progress | 12 | −3.4% | +2.3% | 3.0% |
+| Resolve `/v1/items/42?view=full` | 12 | −11.6% | +14.2% | 2.0% |
+| Resolve `../items/42?view=full` | 12 | −2.5% | +2.1% | 1.8% |
+| Resolve an absolute HTTPS URL | 12 | −9.7% | +8.6% | 1.3% |
+| WebSocket mixed UTF-8, 13 B pattern | 9 | −24.3% | +53.3% | 0.9% |
+| HTTP GET, warm socket | 12 | −0.5% | −1.0% | 1.5% |
+| HTTPS GET, warm socket | 12 | −0.4% | −1.2% | 3.1% |
+| HTTPS stream, 64 B blocks | 12 | −1.0% | +0.04% | 2.5% |
+| HTTPS echo, 64 KiB | 12 | +0.02% | +0.6% | 1.4% |
+| HTTPS echo, 512 KiB | 12 | −0.04% | +0.7% | 1.9% |
+
+The chunk reader reuses a verified size line only while it matches byte
+for byte in the current buffer. It checks each payload, runs callbacks in
+order and returns to ordinary parsing when the line changes. The gains
+above apply to synchronous delivery with progress enabled. The append-only
+parser was already batching chunks. The WebSocket text gains come from
+carrying UTF-8 validation across adjacent ARM64 NEON vectors. For some
+sparse text patterns this costs more instructions but fewer CPU cycles.
+
+An intermediate build slowed origin-form and relative URL resolution by
+4.5% and 2.8% in 12 rounds. The final parser reuses the scheme boundary,
+starts the search for `/.` next to the first dot in the path and avoids
+copying an absolute path before dot removal. It keeps the query out of
+that search. Scanning the query in an earlier trial cost 23% throughput
+with a long slash-filled value. The final version measured +2.4% on that
+input with a 1.4% spread.
+
+Across 15 warm loopback rounds, paired p95 latency changed by −1.51%
+for HTTP, +0.55% for HTTPS and +0.35% for gzip over HTTPS. The respective
+control spreads were 2.93%, 3.09% and 1.88%. The p99 changes also stayed
+within the control spread. A 21-round follow-up measured throughput changes
+of +0.00% and +0.42% for the two 4 B GET cases. The 16 KiB HTTPS download
+measured −1.00% with a 1.76% spread, after −1.80% in nine rounds.
+
+One pair of executables consistently decoded 51 B of Base64 output more
+slowly. Over 12 rounds the difference was −4.70% with a fixed input and
+−5.94% across 32 input offsets. With a single reusable output allocation
+in the test harness, the differences were +0.30% and +1.15% over 15 rounds.
+We also linked each build 24 times, verifying identical text sections
+within each build. Running each pair with the default allocator gave
++1.85% and +0.92% with spreads of 3.46% and 4.85%. The slowdown depends
+on the executable. This round leaves the decoder unchanged.
+
+In the initial ThinLTO binaries, the buffered 1 KiB binary WebSocket test
+measured −3.5% over six rounds and −3.2% over 18 longer rounds. A clean
+rebuild measured −0.8% with a 1.9% spread over 12 rounds. A separate
+15-round ThinLTO parser benchmark measured +0.36% with a 1.35% spread.
+Over 18 warm round-trip comparisons with the same payload size, TCP
+throughput changed by +0.44% and TLS by −1.70%, with spreads of 3.72%
+and 2.33%. The initial slowdown may still affect individual builds.
+
+Release, LTO, ASan with UBSan, and TSan each passed 308 tests. Two builds
+without TLS and compression passed 288 tests each, one disabling NEON and
+the other disabling RTTI. An installed-package consumer also passed.
+Separate checks compared 100,000 fragmented WebSocket messages with a
+scalar UTF-8 validator, 50,000 chunked responses with the starting reader
+and 100,000 mutated inputs through four URL entry points. All matched.
+
+## HTTP writes, buffered chunks, TLS records and WebSocket frame boundaries
+
+The baseline is `1b0d5d7`. Both libraries used Apple Clang 17 in Release
+mode on the same M4 Max. The same `chhttp_allocations` driver ran six
+alternating pairs on warm loopback connections. Each entry is the median
+cumulative allocation per round trip across both endpoints, or per output
+block in a 2,048-block response. The counter covers ordinary C++ `new` and
+`new[]`. It excludes direct C allocations, allocator overhead and stack
+space. Resident memory is measured separately.
+
+| Workload | Allocation calls | Reference bytes | Updated bytes | Change |
+|---|---:|---:|---:|---:|
+| HTTP GET, 4 B | 16.03 → 9.09 | 7,345 | 5,573 | −24.1% |
+| HTTP GET with total and phase timeouts | 17.03 → 10.09 | 7,752 | 5,980 | −22.9% |
+| HTTP GET with awaited delivery | 19.03 → 12.09 | 7,968 | 6,196 | −22.2% |
+| HTTPS GET, 4 B | 18.09 → 13.12 | 8,467 | 6,927 | −18.2% |
+| HTTP echo, 4 KiB | 24.03 → 19.09 | 24,072 | 22,373 | −7.1% |
+| HTTP echo, 64 KiB | 29.00 → 28.00 | 274,450 | 274,131 | −0.1% |
+| HTTP stream, 64 B blocks | 0.050 → 0.046 | 155.3 | 154.2 | −0.7% |
+| HTTPS stream, 64 B blocks | 3.066 → 1.618 | 1,017.6 | 534.2 | −47.5% |
+| WebSocket, 65,535 B | 18.00 → 16.00 | 331,360 | 265,808 | −19.8% |
+| WebSocket, 65,536 B | 18.00 → 16.00 | 331,392 | 265,840 | −19.8% |
+| WebSocket, 65,537 B | 22.03 → 20.55 | 335,164 | 286,793 | −14.4% |
+| WebSocket, 80 KiB | 24.00 → 22.02 | 530,202 | 416,392 | −21.5% |
+| WebSocket, 300 KiB | 28.00 → 26.02 | 2,217,985 | 1,776,478 | −19.9% |
+| WebSocket, 513 KiB | 30.00 → 28.00 | 4,139,300 | 3,092,304 | −25.3% |
+| Secure WebSocket, 513 KiB | 100.87 → 98.87 | 4,226,783 | 3,178,671 | −24.8% |
+
+Small HTTP writes can finish without allocating a writer coroutine. A
+plain TCP write can use 512 bytes of local scratch space. A queued write
+keeps the generated bytes and the offset already sent, including offsets
+inside a gathered body. TLS writes keep the plaintext at a stable address
+through retries. The client groups progress state so the response callback
+fits in the inline storage of the tested standard library.
+
+For a request without explicit or default headers, a proxy or authentication,
+the serializer can write Host and the optional Accept-Encoding directly.
+It validates the generated fields, updates Host on a redirect and preserves
+the original field order on each hop. A loopback test checks these cases
+on two different ports. Content-Length uses a local decimal buffer. The
+proxy target and upload callback no longer need space in the client
+coroutine while it waits for the reply.
+
+An HTTPS stream can send a small block in one allocation and consume a
+complete TLS record already present in the input BIO without suspending.
+The saving depends on how many records arrive together. Partial records,
+pending TLS output, cancellation and phase deadlines still go through
+the corresponding transport checks. A separate sweep of 29 POST sizes
+and 15 stream block sizes on each transport found no increase in median
+allocation count or requested bytes over four alternating pairs. Across
+the two probes, both medians fell in 118 of 122 comparisons. Both were
+unchanged for the four small WebSocket cases.
+
+When a complete chunked body is already in memory and no callbacks or
+timers need servicing, the parser can validate and size it before copying.
+The existing path for identical size lines now also has a fallback for
+single-digit hexadecimal lengths with a common line width. The lengths and
+extension values can vary. For short chunks, each copy can write 16
+bytes while both input and output have at least 16 bytes left. Subsequent
+payloads overwrite any copied delimiters. The tail uses exact-length
+copies. Invalid or incomplete runs leave the input untouched for normal
+processing. A separate check used 10,000 generated bodies at their exact
+limit and one byte over the limit. All 20,000 results matched the reference,
+including the amount of input left over.
+Allocation calls and requested bytes fell in 5,388 cases. Neither metric
+nor the returned body capacity increased in any case.
+
+The first implementation lost 5.1% throughput for uniform 8-byte chunks
+under LTO. After the fixed-width copy change, 24 rounds at four times the
+usual iteration count showed +37.0% throughput for uniform 8-byte chunks
+and +51.1% for uniform chunks with extensions. Control spreads were 1.0%
+and 1.6%. These measurements cover buffered parsing only.
+
+The WebSocket reader plans its first large allocation only after receiving
+a full block of data. A length field alone cannot trigger it. A local
+storage probe compared 9,856 fixed cases, 50,000 randomized splits and
+100,000 splits near powers of two. It verified message and trailing bytes
+in every case. One early trial needed an extra doubling for a masked
+131,105-byte payload. Halving the header allowance along with the target
+size removed that case. Across all three sets, no case increased allocation
+count, total requested bytes, peak live bytes or combined storage retained
+by the message and receive buffer. In 11,996 cases the returned string alone
+had up to 16 extra bytes of capacity after taking ownership of the frame.
+Combined retained storage fell in every one of those cases.
+
+With 256 simultaneous GETs paused in their handlers, the two builds used
+9,613 and 9,445 live heap bytes per connection across both endpoints. Each
+active request held about 3 fewer heap blocks. After the replies, live heap
+measured 3,796 and 3,789 bytes per connection. Median resident bytes per
+connection measured 16,960 and 16,320 while active and 17,728 and 16,960
+after completion. With 256 idle HTTPS connections, live heap measured 83.380
+and 83.370 KiB per connection. The paired resident memory change was +0.55%
+against a 1.34% control spread. With 16 simultaneous 4 MiB streams,
+in-flight heap changed by −0.94% and resident memory by −0.75%, with control
+spreads of 1.02% and 1.13%. Buffered response capacity matched at all nine
+sizes from 64 KiB through 1,152 KiB.
+
+Timing runs rotated two copies of the reference and one updated build.
+The following percentages are median changes from each round's mean
+reference. The spread is the median absolute difference between the two
+references divided by that mean. A second driver measured WebSocket
+messages on warmed connections to check the length boundaries separately.
+The warm GET throughput probe used a high connection reuse limit and
+disabled automatic decompression. The chunk parsing rows measure input
+already buffered in memory.
+
+| Workload | Rounds | Instructions per operation | User CPU per operation | Throughput | Throughput spread |
+|---|---:|---:|---:|---:|---:|
+| Warm HTTP GET, 4 B | 12 | −4.1% | −7.4% | +1.4% | 0.7% |
+| Warm HTTPS GET, 4 B | 12 | −2.8% | −3.8% | +1.4% | 0.1% |
+| HTTP over 8 connections | 3 | −4.4% | −10.7% | +0.8% | 0.5% |
+| HTTP over 64 connections | 3 | −4.1% | −12.7% | −1.0% | 1.7% |
+| HTTP GET with 16 mixed query fields | 4 | −3.5% | −3.5% | −0.6% | 1.3% |
+| HTTP routing across 193 routes | 4 | −3.5% | −7.1% | +1.9% | 1.0% |
+| HTTP echo, 512 KiB | 4 | −0.3% | −0.2% | +0.6% | 2.8% |
+| HTTP stream, 32 B | 4 | 0.0% | −2.6% | −1.8% | 2.3% |
+| Warm HTTP stream, 64 B | 15 | −0.4% | −1.2% | 0.0% | 0.5% |
+| Warm HTTPS stream, 64 B | 15 | −3.4% | −5.0% | +2.1% | 0.6% |
+| Warm binary WebSocket, 125 B | 12 | −0.1% | 0.0% | −0.6% | 0.5% |
+| Warm binary WebSocket, 126 B | 12 | 0.0% | −0.4% | −0.3% | 0.4% |
+| Warm binary WebSocket, 1,024 B | 12 | 0.0% | −1.0% | −0.2% | 0.6% |
+| WebSocket, 65,535 B | 9 | −5.0% | −10.6% | +5.0% | 1.4% |
+| WebSocket, 65,536 B | 9 | −5.0% | −10.8% | +4.5% | 1.1% |
+| WebSocket, 65,537 B | 9 | −3.8% | −7.8% | +4.3% | 1.2% |
+| Warm WebSocket, 65,536 B | 12 | −5.1% | −10.6% | +5.2% | 0.4% |
+| Warm secure WebSocket, 65,536 B | 12 | −0.4% | −1.1% | +0.9% | 0.2% |
+| Uniform 8-byte chunks | 6 | −28.8% | −30.9% | +43.6% | 3.0% |
+| Uniform chunks with extensions | 6 | −26.7% | −35.1% | +52.4% | 4.3% |
+| Alternating 7- and 9-byte chunks | 24 | −77.7% | −43.2% | +74.7% | 2.8% |
+| Chunks with varying extensions | 24 | −66.7% | −74.0% | +281.0% | 1.3% |
+| Build 16 query fields | 12 | −45.4% | −40.6% | +68.3% | 1.7% |
+| 16 plain query fields | 12 | −5.7% | −6.7% | +7.1% | 0.5% |
+| 16 mixed query fields | 12 | −4.4% | −5.5% | +5.8% | 0.6% |
+| 16 escaped query fields | 12 | −1.9% | −6.0% | +6.4% | 1.0% |
+| URL with an absolute path | 12 | −7.0% | −12.1% | +13.7% | 1.7% |
+| URL with a relative path | 12 | −4.3% | −8.0% | +8.6% | 1.5% |
+| Absolute HTTPS URL with a port | 12 | −7.0% | −9.2% | +10.1% | 0.6% |
+| Parse empty SSE data, LF batches | 9 | −14.6% | −19.4% | +23.5% | 3.3% |
+| Parse 32-byte SSE data, LF batches | 9 | −11.9% | −13.6% | +15.0% | 1.9% |
+| Parse 256-byte SSE data, CRLF batches | 9 | −10.4% | −9.2% | +10.3% | 2.1% |
+| SSE data, empty | 18 | −4.9% | −4.7% | +4.9% | 4.1% |
+| SSE data, 32 B | 18 | −11.7% | −13.4% | +16.1% | 4.4% |
+| JSON string, 32 B | 18 | −11.2% | −13.5% | +15.8% | 1.6% |
+| Escaped JSON string, 32 B | 18 | −9.6% | −11.3% | +12.8% | 1.4% |
+
+A separate asynchronous client sent batches of 8, 64 and 256 GETs, waiting
+for the entire batch before starting the next one. Over four rounds, user
+CPU per request changed by −13.45%, −15.70% and −13.91%. Combined user and
+system CPU changed by −6.39%, −6.16% and −4.61%. Throughput changed by
++4.96%, +7.03% and +5.80%, with control spreads of 0.36%, 1.11% and 1.61%.
+
+Two independent sets of 15 rounds measured latency after warming up.
+Each cell lists the paired changes from the first and second sets.
+The default limit of 1,000 requests per connection allowed reconnections.
+Each small GET run used 3,000 requests. The HTTPS gzip runs used 1,200.
+
+| Workload | p50 | p95 | p99 | p99 control spread |
+|---|---:|---:|---:|---:|
+| HTTP, 4 B | −2.27% / −1.33% | +1.85% / +2.33% | +0.05% / +0.54% | 0.97% / 1.14% |
+| HTTPS, 4 B | +1.51% / +1.11% | −0.54% / +0.05% | −6.67% / +0.09% | 5.08% / 1.14% |
+| HTTPS with gzip, 64 KiB | −0.01% / −0.02% | −0.48% / −0.04% | +0.54% / −0.52% | 1.91% / 0.76% |
+
+HTTP p95 rose in both sets, from 39.44 to 40.25 µs and from 39.81 to
+40.42 µs. HTTPS p50 rose from 35.85 to 36.38 µs and from 35.61 to
+35.96 µs. These are medians of the control means and of the updated
+samples, so their ratios can differ from the paired changes above.
+
+Another 20 rounds used separate client and server processes on the same
+machine, rotating two references, two mixed-version pairs and the updated
+pair. The HTTP p95 increase persisted. With only the client updated it
+measured −1.28%, with only the server updated +1.85%, and with both
+updated +3.09% (40.76 to 42.00 µs, control spread 1.39%). The HTTPS p50
+change depended on the setup. With both endpoints updated, it measured
+−1.10% with default negotiation and +1.07% with automatic decompression
+disabled. The respective spreads were 0.66% and 0.62%. These remain
+trade-offs for latency-sensitive users.
+
+A small synchronous stream write now checks the sent prefix before
+constructing the state for a queued write. The SSE writer can assemble
+a single data line of up to 1,024 bytes directly. The SSE reader now
+records errors in the parser state without constructing a temporary
+error result for every successful line. It uses the shared CR/LF scanner
+without looking for a data field at the start of each fragment. Tests
+cover nested callbacks, an exception after a nested error, reset and
+fragmented delimiters.
+
+The JSON writer starts a continuation only if the opening quote or a
+body write suspends. With a synchronous checking sink, both 32-byte samples
+needed four allocations instead of five. The plain string requested 280
+bytes, down from 432. The escaped string requested 288 bytes, down from
+440. Pausing at each write in turn kept the same sequence of writes. The
+opening and intermediate pauses matched baseline allocation counts and
+sizes. A pause on the closing quote still saved one allocation.
+
+The URL parser matches the four supported schemes case-insensitively and
+stores their canonical spelling. On ARM64 with NEON, the query parser
+uses the existing vector search to locate the first equals sign of a
+field in a query longer than 32 bytes. Query construction uses up to 768
+bytes of temporary stack space to encode a prefix of whole fields in
+one pass. Only the remaining fields need an exact size pass. A 1,536-byte
+trial used twice as much scratch space for similar throughput. In 12,288
+round trips with generated query fields, allocation count stayed the
+same. Requested bytes and result capacity fell in 691 cases and matched
+in the rest.
+
+### Repeat measurements and limitations
+
+The comparison covered 50 timing groups with 24,267 samples across 437
+workload names. Repeats used different iteration counts, input sizes or
+driver executables. The spread describes variation between controls on
+this host. It is not a confidence interval.
+
+* A buffered, masked WebSocket text frame with 128 two-byte UTF-8 characters
+  lost 2.9% and 3.2% throughput in two drivers. Two other runs measured
+  −1.5% and −1.3% with spreads of 5.3% and 3.6%. On warmed sockets, 15
+  rounds of the same 256-byte echo measured +0.04% over TCP and −0.58%
+  over TLS with 0.59% and 0.70% spreads. The in-memory dip remains a risk.
+* With LTO, TCP streaming in 32-byte blocks measured −1.5% and −1.2%
+  throughput with 2.0% and 1.5% spreads. Larger blocks and the buffered
+  parser have different costs.
+* An early SSE reader lost about 6.6% on 16- and 17-byte fragments.
+  After removing the extra scan, 12 rounds measured +0.14% and +0.40%.
+  A separate 7-byte result of −9.3% measured +0.3% over 24 longer rounds.
+  A 16 KiB SSE write measured −6.1% in a mixed writer test, +2.9% in a
+  smaller driver and +1.5% when run first with 20 times as many iterations.
+  The adjacent 16,383 and 16,385 byte cases stayed within control spread.
+
+A trial that kept the socket subscribed across reads showed no reliable
+gain and increased user CPU on small plain HTTP chunks. Two TLS read
+variants increased requested bytes per record on other workloads.
+Those changes were dropped.
+
+A close-delimited HTTP/1.0 response now ends when the last write finishes.
+The server previously decided whether to reuse the socket before streaming
+disabled keep-alive. An independent loopback check used a 2 s idle timeout,
+three runs of GET and streamed POST, both with and without TLS. The 12
+HTTP/1.0 requests took 2,001–2,003 ms each on the reference and 0.07–1.35 ms
+each on the updated build. The driver checked the body, close header and
+HTTP/1.1 chunked responses.
+
+Release, LTO, ASan with UBSan and TSan each passed 304 tests. The scalar
+and no-RTTI configurations with TLS and compression disabled each passed
+284. The installed package also passed a separate consumer build and run.
+The Release static library grew by 24,328 bytes (1.13%) on disk. The
+benchmark executable grew by 21,904 bytes, or 3,168 with LTO. Its mapped
+`__TEXT` segment grew by 16 KiB in the regular build and stayed the
+same with LTO. The `__DATA` size stayed the same in both configurations.
 
 ## Timed reads, streaming writes and session memory
 

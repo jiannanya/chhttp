@@ -22,6 +22,9 @@
 
 namespace chhttp::detail {
 
+inline constexpr std::size_t read_block_size = 32 * 1024;
+inline constexpr std::size_t tls_record_size = 16 * 1024;
+
 // Consuming protocol bytes advances a cursor. Compact only when appending
 // requires space, so many tiny chunks/frames do not repeatedly move the tail.
 class ReadBuffer {
@@ -91,14 +94,33 @@ public:
     storage_.append(bytes);
   }
 
+  // Plan the first allocation backwards from the wire length. Wait for
+  // a full input block, then reserve at most twice the bytes received
+  // plus the largest header. A length field alone never grows the buffer.
+  void reserve_frame(std::size_t frame_size, std::size_t received, std::size_t block_size) {
+    if (frame_size <= reuse_limit || received < block_size ||
+        received > reuse_limit || storage_.capacity() >= received) return;
+    // Only the final growth may exceed a doubling by the header size.
+    // Halve that allowance too, so rounding down an intermediate reserve
+    // cannot leave the last few wire bytes needing an extra doubling.
+    auto allowance = max_frame_header;
+    while (frame_size > 2 * received + allowance) {
+      frame_size = (frame_size + 1) / 2;
+      allowance /= 2;
+    }
+    if (allowance != max_frame_header) frame_size = std::min(frame_size, 2 * received);
+    if (frame_size > received + max_frame_header) storage_.reserve(frame_size);
+  }
+
   // A large data frame can take ownership of its receive storage. Keep
   // growing geometrically until the payload is within one doubling.
   // On a split at the frame boundary, copy only the next frame's prefix
   // into a new buffer instead of growing the completed frame again.
-  bool append_frame(std::string_view bytes, std::size_t frame_size, std::string &frame) {
+  bool append_frame(std::string_view bytes, std::size_t frame_size, std::string &frame,
+                    std::size_t block_size = read_block_size) {
     const auto capacity = storage_.capacity();
     if (frame_size > reuse_limit && bytes.size() > capacity - size() &&
-        frame_size <= 2 * capacity + 14) {
+        frame_size <= 2 * capacity + max_frame_header) {
       if (offset_ != 0) {
         storage_.erase(0, offset_);
         offset_ = 0;
@@ -111,6 +133,8 @@ public:
         return true;
       }
       storage_.reserve(std::max(frame_size, size() + bytes.size()));
+    } else if (capacity < block_size / 2 && bytes.size() > capacity - size()) {
+      reserve_frame(frame_size, size() + bytes.size(), block_size);
     }
     append_view(bytes);
     return false;
@@ -127,6 +151,7 @@ public:
   }
 
 private:
+  static constexpr std::size_t max_frame_header = 14;
   static constexpr std::size_t reuse_limit = 64 * 1024;
   bool fits_frame(std::size_t frame_size) const noexcept {
     return frame_size > reuse_limit && storage_.capacity() >= frame_size &&
@@ -417,6 +442,8 @@ public:
       return frame ? Awaiter::await_resume() : ErrorInfo{};
     }
   };
+  // On-loop plain TCP only. Return the sent prefix, or no value on error.
+  std::optional<std::size_t> try_stream_write(std::string_view data);
   BufferedWrite start_write(std::string_view data, std::chrono::milliseconds timeout);
   struct TlsWriteResult {
     int error;
@@ -541,8 +568,16 @@ public: // Internal transport implementation; not exposed by the public API.
   int closing_handles_{0};
 
 #ifdef CHHTTP_HAS_TLS
-  static constexpr std::size_t tls_scratch_size = 16 * 1024;
+  static constexpr std::size_t tls_scratch_size = tls_record_size;
   SSL *ssl_{nullptr};
+  // On the loop, append a complete, buffered record immediately or hand
+  // its exact state to the usual transport read.
+  std::optional<Task<Result<ReadChunk>>> read_buffered_tls(
+      ReadBuffer &buffer, std::chrono::milliseconds timeout,
+      const std::function<bool()> *cancelled);
+  Task<Result<ReadChunk>> read_next(std::chrono::milliseconds timeout, bool short_lived,
+                                    const std::function<bool()> *cancelled,
+                                    ReadChunk chunk, int ssl_error);
   auto read_tls_input(std::chrono::milliseconds timeout, Error phase);
   TlsWriteResult submit_tls(std::string_view &input);
   bool try_flush_tls(ErrorInfo &error, bool &skip_probe);
@@ -579,9 +614,10 @@ struct WriteAwaiter {
         offset(skip_probe ? 0 : unprobed) {}
 
   WriteAwaiter(Connection *connection, std::string_view head, std::string_view body,
-               std::chrono::milliseconds timeout)
+               std::chrono::milliseconds timeout, std::size_t sent = unprobed)
       : WriteAwaiter(connection, head, timeout) {
     tail = body;
+    offset = sent;
   }
 
   // The coroutine owns the bytes and this state until the write callback,
@@ -692,19 +728,28 @@ Task<Result<Request>> read_request(const std::shared_ptr<Connection> &connection
 Task<ResponseResult> read_response(
     const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
     std::string_view request_method, const HttpReadOptions &options);
-Task<ErrorInfo> write_request(const std::shared_ptr<Connection> &connection,
-                              const Request &request,
-                              std::string_view wire_target,
-                              std::chrono::milliseconds timeout,
-                              ProgressHandler on_upload_progress = {});
-Task<ErrorInfo> write_response(const std::shared_ptr<Connection> &connection,
-                               const Request &request, const Response &response,
-                               std::chrono::milliseconds timeout);
-Task<ErrorInfo>
-write_response_head(const std::shared_ptr<Connection> &connection,
-                    const Request &request, const Response &response,
-                    bool chunked, std::optional<std::uint64_t> content_length,
-                    std::chrono::milliseconds timeout);
+
+inline constexpr char accepted_encodings[] = "gzip, deflate, br, zstd";
+
+// With no caller or policy fields, the writer can emit these directly
+// without first building an owning Headers container.
+struct DefaultRequestHeaders {
+  const ParsedUrl *url = nullptr;
+  bool auto_decompress = false;
+  bool redirected = false;
+};
+
+Connection::BufferedWrite write_request(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    std::string_view wire_target, std::chrono::milliseconds timeout,
+    ProgressHandler on_upload_progress = {}, DefaultRequestHeaders defaults = {});
+Connection::BufferedWrite write_response(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    const Response &response, std::chrono::milliseconds timeout);
+Connection::BufferedWrite write_response_head(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    const Response &response, bool chunked, std::optional<std::uint64_t> content_length,
+    std::chrono::milliseconds timeout);
 Task<ErrorInfo> write_chunk(const std::shared_ptr<Connection> &connection,
                             std::string_view data,
                             std::chrono::milliseconds timeout);

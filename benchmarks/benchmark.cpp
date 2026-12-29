@@ -1135,8 +1135,8 @@ void benchmark_idle_connections(std::size_t connections, bool large = false,
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   const auto released = current_resident_bytes();
   {
-    std::printf("idle keep-alive connections: %zu (%s)\n", connections,
-                tls_directory ? "HTTPS" : large ? "HTTP after 24 KiB bodies" : "HTTP");
+    std::printf("idle keep-alive connections: %zu (%s%s)\n", connections,
+                tls_directory ? "HTTPS" : "HTTP", large ? " after 24 KiB bodies" : "");
     report_memory("resident baseline", baseline, baseline);
     report_memory("all idle", idle_bytes, baseline);
     report_memory("after reuse", reused_bytes, baseline);
@@ -1345,6 +1345,7 @@ int main(int argc, char **argv) {
                 "  memory-body  idle connections after 24 KiB uploads and responses\n"
 #ifdef CHHTTP_HAS_TLS
                 "  memory-tls   HTTPS idle connections (pass cert.pem/key.pem directory as third argument)\n"
+                "  memory-tls-body  HTTPS idle connections after 24 KiB uploads and responses\n"
 #endif
                 "  memory-stream  resident memory for streamed uploads in flight\n",
                 argv[0]);
@@ -1444,12 +1445,12 @@ int main(int argc, char **argv) {
   if (selected("memory-capacity")) benchmark_body_capacity();
   if (selected("memory-body")) benchmark_idle_connections(64 * scale, true);
 #ifdef CHHTTP_HAS_TLS
-  if (selector == "memory-tls") {
+  if (selector == "memory-tls" || selector == "memory-tls-body") {
     if (argc < 4) {
-      std::fprintf(stderr, "memory-tls requires a certificate directory\n");
+      std::fprintf(stderr, "%s requires a certificate directory\n", argv[2]);
       return 2;
     }
-    benchmark_idle_connections(64 * scale, false, argv[3]);
+    benchmark_idle_connections(64 * scale, selector == "memory-tls-body", argv[3]);
   }
 #endif
   if (selected("memory-stream"))

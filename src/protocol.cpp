@@ -511,19 +511,23 @@ Task<Result<std::string>> read_line(
 
 // Synchronous delivery keeps a borrowed payload valid for the duration of the
 // callback and updates the idle deadline only when another read can follow.
+// CheckedChunk is used only for a complete, non-empty chunk whose size
+// has already been checked against the remaining body budget.
+template <bool CheckedChunk = false>
 ErrorInfo deliver_body_now(std::string_view data, std::optional<std::uint64_t> total,
                            const HttpReadOptions &options, std::string &body,
                            std::uint64_t &received,
                            std::optional<TimePoint> *idle_deadline) {
-  if (data.empty())
+  if (!CheckedChunk && data.empty())
     return ErrorInfo{};
   if (options.cancelled && options.cancelled())
     return ErrorInfo{Error::cancelled, "Request cancelled"};
   if (options.deadline &&
       std::chrono::steady_clock::now() >= *options.deadline)
     return ErrorInfo{Error::timeout, "Request deadline exceeded"};
-  if (data.size() > options.max_body_size ||
-      received > options.max_body_size - data.size())
+  if (!CheckedChunk &&
+      (data.size() > options.max_body_size ||
+       received > options.max_body_size - data.size()))
     return ErrorInfo{Error::body_too_large,
                      "HTTP body exceeds configured limit"};
   received += data.size();
@@ -576,16 +580,61 @@ bool body_is_buffered(const ReadBuffer &buffer, const ParsedHead &head, bool bod
          head.content_length.value_or(0) <= buffer.size();
 }
 
+// One hexadecimal digit per size and a common line width let the copy
+// reuse the wire bytes as an index, even when lengths or extensions vary.
+// Check the complete run before allocating or advancing the input.
+bool copy_short_chunks(ReadBuffer &buffer, std::string &body, std::size_t width,
+                       std::size_t limit) {
+  // The line is either a digit and CRLF, or also contains ';' and
+  // at least one extension byte.
+  if (width != 3 && width < 5) return false;
+  auto input = buffer.view();
+  std::size_t total = 0;
+  while (!input.starts_with("0\r\n")) {
+    if (input.size() < width + 3 || input[width - 2] != '\r' || input[width - 1] != '\n')
+      return false;
+    const std::size_t count = hex_values[static_cast<unsigned char>(input.front())];
+    if (!count || count >= 16 || count > limit - total || input.size() < width + count + 2 ||
+        input[width + count] != '\r' || input[width + count + 1] != '\n')
+      return false;
+    if (width != 3 && (input[1] != ';' || !valid_header_value(input.substr(2, width - 4))))
+      return false;
+    total += count;
+    input.remove_prefix(width + count + 2);
+  }
+  body.resize(total);
+  const auto *source = buffer.data();
+  auto *destination = body.data();
+  for (std::size_t offset = 0; offset < total;) {
+    const std::size_t count = hex_values[static_cast<unsigned char>(*source)];
+    // Each payload is shorter than 16 bytes. Where 16 bytes remain
+    // on both sides the next stores overwrite any copied framing bytes.
+    if (total - offset >= 16)
+      std::memcpy(destination + offset, source + width, 16);
+    else
+      std::memcpy(destination + offset, source + width, count);
+    source += width + count + 2;
+    offset += count;
+  }
+  buffer.consume(buffer.size() - input.size());
+  return true;
+}
+
 // Size and extension syntax have been checked for the first chunk. If
 // the entire buffered body uses that same line, validate each delimiter
 // and the cumulative limit before allocating the exact payload length.
 // Leave trailers and any pipelined bytes to the ordinary reader.
-bool copy_uniform_chunks(ReadBuffer &buffer, std::string &body,
-                         std::string_view line, std::size_t count,
-                         std::size_t limit) {
+bool copy_buffered_chunks(ReadBuffer &buffer, std::string &body,
+                          std::string_view line, std::size_t count,
+                          std::size_t limit) {
   const auto stride = line.size() + count + 2;
   auto input = buffer.view().substr(stride);
-  if (!input.starts_with(line)) return false;
+  if (!input.starts_with(line)) {
+    // A second nonempty chunk, its delimiter and the last size line
+    // must all be present before attempting the variable-size copy.
+    if (input.size() < line.size() + 6) return false;
+    return copy_short_chunks(buffer, body, line.size(), limit);
+  }
   // Each interior delimiter and following size line can now be checked
   // together against the first verified pair.
   const auto separator = buffer.view().substr(stride - 2, 2 + line.size());
@@ -601,8 +650,27 @@ bool copy_uniform_chunks(ReadBuffer &buffer, std::string &body,
   if (!input.starts_with("\r\n0\r\n")) return false;
   input.remove_prefix(2);
   body.resize(total);
-  for (std::size_t out = 0, in = line.size(); out < total; out += count, in += stride)
-    std::memcpy(body.data() + out, buffer.data() + in, count);
+  const auto *source = buffer.data();
+  auto *destination = body.data();
+  // The complete run has been validated. For small chunks a fixed-size
+  // copy can overlap the following output, which the next copy replaces.
+  // Both ranges have at least the remaining payload bytes available.
+  auto remaining = total;
+  constexpr std::size_t width = 16;
+  if (count <= width) {
+    while (remaining >= width) {
+      std::memcpy(destination, source + line.size(), width);
+      destination += count;
+      source += stride;
+      remaining -= count;
+    }
+  }
+  while (remaining) {
+    std::memcpy(destination, source + line.size(), count);
+    destination += count;
+    source += stride;
+    remaining -= count;
+  }
   buffer.consume(buffer.size() - input.size());
   return true;
 }
@@ -720,17 +788,62 @@ Task<Result<std::string>> read_incremental_body(
     const bool append_only = !options.on_data && !options.on_data_async &&
                              !options.on_progress && !options.cancelled &&
                              !options.deadline && !options.idle_timeout;
+    const auto read_size_line = [&]() -> std::optional<Task<Result<Connection::ReadChunk>>> {
+#ifdef CHHTTP_HAS_TLS
+      // Several TLS records often arrive in a single socket read.
+      if (connection && !options.deadline && !body_deadline() &&
+          connection->on_loop_thread() && connection->secure())
+        return connection->read_buffered_tls(buffer, options.read_timeout,
+                                              &options.cancelled);
+#endif
+      return read_more(/*short_lived=*/true);
+    };
+    const auto deliver_chunk = [&](std::string_view data) {
+      return deliver_body_now<true>(data, std::nullopt, options, body, received,
+                                    &idle_deadline);
+    };
+    // A single read often contains several chunks with the same size line.
+    // Each payload still reaches the callbacks before its delimiter is
+    // consumed. A borrowed line stays valid while a nonempty suffix remains.
+    const auto deliver_run = [&](std::string_view line, std::size_t count) -> ErrorInfo {
+      const auto prefix = line.size();
+      const auto same_line = [&](std::string_view rest) {
+        if (prefix == 3) return rest[0] == line[0] && rest[1] == '\r' && rest[2] == '\n';
+        if (prefix == 4) return std::memcmp(rest.data(), line.data(), 4) == 0;
+        return rest.starts_with(line);
+      };
+      buffer.consume(prefix);
+      for (;;) {
+        if (auto error = deliver_chunk(buffer.view().substr(0, count)))
+          return error;
+        if (buffer[count] != '\r' || buffer[count + 1] != '\n') {
+          buffer.consume(count);
+          return {Error::protocol, "Chunk payload lacks CRLF"};
+        }
+        const auto rest = buffer.view().substr(count + 2);
+        if (rest.size() < prefix + count + 2 ||
+            count > options.max_body_size - received || !same_line(rest)) {
+          buffer.consume(count + 2);
+          return {};
+        }
+        buffer.consume(count + 2 + prefix);
+      }
+    };
+    // After a mismatch, parse the remaining size lines normally until the
+    // next read. This avoids probing every pair of variable-sized chunks.
+    bool check_run = !awaited_delivery;
     for (;;) {
       // A new read often supplies both the size line and its payload.
       // Run the incremental line reader only if the line is still split.
       if (buffer.empty()) {
+        check_run = !awaited_delivery;
         if (can_read_immediately(connection, options, body_deadline())) {
           auto read = co_await connection->read_into(
               buffer, options.read_timeout, &options.cancelled);
           if (!read) co_return read.error();
           if (!*read) co_return ErrorInfo{Error::protocol, "Unexpected end of HTTP line"};
-        } else {
-          auto chunk = co_await read_more(/*short_lived=*/true);
+        } else if (auto pending = read_size_line()) {
+          auto chunk = co_await std::move(*pending);
           if (!chunk) co_return chunk.error();
           if (chunk->eof) co_return ErrorInfo{Error::protocol, "Unexpected end of HTTP line"};
           buffer.append_view(chunk->view());
@@ -792,18 +905,23 @@ Task<Result<std::string>> read_incremental_body(
       }
       if (digits.ec != std::errc{})
         co_return ErrorInfo{Error::protocol, "Invalid chunk size"};
-      if (append_only && line_end != std::string_view::npos && size &&
+      if (check_run && line_end != std::string_view::npos && size &&
           size <= options.max_body_size - received && buffer.size() >= line_end + 4 &&
           size <= buffer.size() - line_end - 4) {
-        // The complete chunk is buffered. Consume its line and payload
-        // together, leaving the ordinary error path for a bad delimiter.
+        // Leave a malformed first delimiter to the ordinary delivery path.
         const auto count = static_cast<std::size_t>(size);
         const auto prefix = line_end + 2;
         const auto wire = buffer.view();
         if (wire[prefix + count] == '\r' && wire[prefix + count + 1] == '\n') {
+          if (!append_only) {
+            check_run = false;
+            if (auto error = deliver_run(wire.substr(0, prefix), count))
+              co_return error;
+            continue;
+          }
           try {
-            if (!received && copy_uniform_chunks(buffer, body, wire.substr(0, prefix),
-                                                  count, options.max_body_size)) {
+            if (!received && copy_buffered_chunks(buffer, body, wire.substr(0, prefix),
+                                                   count, options.max_body_size)) {
               received = body.size();
               continue;
             }
@@ -869,7 +987,7 @@ Task<Result<std::string>> read_incremental_body(
       if (!awaited_delivery && buffer.size() >= 2 && size <= buffer.size() - 2) {
         const auto count = static_cast<std::size_t>(size);
         const auto payload = buffer.view().substr(0, count);
-        if (auto error = deliver_now(payload, std::nullopt)) co_return error;
+        if (auto error = deliver_chunk(payload)) co_return error;
         if (buffer[count] != '\r' || buffer[count + 1] != '\n') {
           buffer.consume(count);
           co_return ErrorInfo{Error::protocol, "Chunk payload lacks CRLF"};
@@ -1177,73 +1295,101 @@ struct HeadOverride {
   std::string_view value;
 };
 
-// Emits the field set in order while substituting `overrides` at the position of
-// the first equal field and dropping every field named in `omitted`. This
-// reproduces Headers::set/erase semantics for the outgoing message without
-// materialising a mutable copy of the caller's headers. `reserve_extra` lets a
-// caller that will append a body size the buffer once for both.
-Result<std::string>
+using LengthDigits = std::array<char, std::numeric_limits<std::uint64_t>::digits10 + 1>;
+
+HeadOverride content_length_field(LengthDigits &digits, std::uint64_t length) {
+  const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), length).ptr;
+  return {"Content-Length", {digits.data(), static_cast<std::size_t>(end - digits.data())}};
+}
+
+// Only a synchronous plain write can borrow caller storage. For queued
+// writes and TLS keep the address stable across moves, including retries.
+struct SerializedHead {
+  std::unique_ptr<char[]> storage;
+  std::string_view bytes;
+
+  void retain() {
+    if (storage) return;
+    storage = std::make_unique_for_overwrite<char[]>(bytes.size());
+    std::memcpy(storage.get(), bytes.data(), bytes.size());
+    bytes = {storage.get(), bytes.size()};
+  }
+};
+
+// Replace the first matching field in place, discard subsequent matches
+// and append new fields in order. Validate the original fields even when
+// an override or omission removes them.
+Result<SerializedHead>
 serialize_head(std::initializer_list<std::string_view> start_line, const Headers &headers,
                std::span<const HeadOverride> overrides = {},
                std::span<const std::string_view> omitted = {},
-               std::size_t reserve_extra = 0) {
+               std::string_view body = {}, std::span<char> scratch = {}) {
   constexpr std::size_t max_overrides = 8;
   if (overrides.size() > max_overrides)
     return ErrorInfo{Error::internal, "Too many HTTP header overrides"};
-  // Size the output once so a response with many headers performs a single
-  // allocation instead of growing the buffer while appending.
-  // The callers have already checked the request method/target or numeric
-  // response status. Assemble their pieces directly in the final allocation.
-  std::size_t total = 4 + reserve_extra;
-  for (const auto piece : start_line) total += piece.size();
+  std::size_t total = 4;
+  const auto include = [&](std::size_t size) {
+    if (size > std::string{}.max_size() - total)
+      throw std::length_error("HTTP head exceeds the string size limit");
+    total += size;
+  };
+  include(body.size());
+  for (const auto piece : start_line) include(piece.size());
   for (const auto &[name, value] : headers) {
     if (!valid_header_name(name) || !valid_header_value(value))
       return ErrorInfo{Error::protocol, "Invalid outbound HTTP header"};
-    total += name.size() + value.size() + 4;
+    include(name.size());
+    include(value.size());
+    include(4);
   }
   for (const auto &field : overrides) {
     if (!valid_header_name(field.name) || !valid_header_value(field.value))
       return ErrorInfo{Error::protocol, "Invalid outbound HTTP header"};
-    total += field.name.size() + field.value.size() + 4;
+    include(field.name.size());
+    include(field.value.size());
+    include(4);
   }
-  std::string output;
-  output.reserve(total);
-  for (const auto piece : start_line) output.append(piece);
-  output.append("\r\n");
+  SerializedHead result;
+  if (total > scratch.size()) {
+    result.storage = std::make_unique_for_overwrite<char[]>(total);
+    scratch = {result.storage.get(), total};
+  }
+  auto *out = scratch.data();
+  const auto append = [&](std::string_view part) {
+    if (!part.empty()) {
+      std::memcpy(out, part.data(), part.size());
+      out += part.size();
+    }
+  };
+  const auto field = [&](std::string_view name, std::string_view value) {
+    append(name);
+    append(": ");
+    append(value);
+    append("\r\n");
+  };
+  for (const auto piece : start_line) append(piece);
+  append("\r\n");
   std::array<bool, max_overrides> emitted{};
   for (const auto &[name, value] : headers) {
     if (std::ranges::any_of(omitted, [&](std::string_view candidate) {
           return iequals(name, candidate);
         }))
       continue;
-    bool replaced = false;
-    for (std::size_t index = 0; index < overrides.size(); ++index) {
-      if (!iequals(name, overrides[index].name)) continue;
-      if (!emitted[index]) {
-        emitted[index] = true;
-        output.append(overrides[index].name);
-        output.append(": ");
-        output.append(overrides[index].value);
-        output.append("\r\n");
-      }
-      replaced = true;
-      break;
+    std::size_t index = 0;
+    while (index != overrides.size() && !iequals(name, overrides[index].name)) ++index;
+    if (index == overrides.size()) field(name, value);
+    else if (!emitted[index]) {
+      emitted[index] = true;
+      field(overrides[index].name, overrides[index].value);
     }
-    if (replaced) continue;
-    output.append(name);
-    output.append(": ");
-    output.append(value);
-    output.append("\r\n");
   }
   for (std::size_t index = 0; index < overrides.size(); ++index) {
-    if (emitted[index]) continue;
-    output.append(overrides[index].name);
-    output.append(": ");
-    output.append(overrides[index].value);
-    output.append("\r\n");
+    if (!emitted[index]) field(overrides[index].name, overrides[index].value);
   }
-  output.append("\r\n");
-  return output;
+  append("\r\n");
+  append(body);
+  result.bytes = {scratch.data(), static_cast<std::size_t>(out - scratch.data())};
+  return result;
 }
 
 bool status_has_no_body(int status) {
@@ -1344,10 +1490,25 @@ std::size_t validated_utf8_prefix(std::string_view value) noexcept {
     return vcleq_u8(vsubq_u8(v, vdupq_n_u8(low)), vdupq_n_u8(high - low));
   };
   if ((bytes[0] & 0xe0) == 0xc0 && (bytes[2] & 0xe0) == 0xc0) {
-    return utf8_run<2>(bytes, value.size(), [](auto p) { return vld2q_u8(p); },
-        [](auto p) { return vld2_u8(p); }, [&](const auto &v) {
-          return vminvq_u8(vandq_u8(between(v.val[0], 0xc2, 0xdf), tails(v.val[1]))) != 0;
-        });
+    // Alternating lanes must be in [C2, DF] and [80, BF]. Unsigned
+    // subtraction maps bytes below either lower bound above its span.
+    // Compare the maximum per lane once for four consecutive vectors.
+    std::size_t offset = 0;
+    const auto low = vzip1q_u8(vdupq_n_u8(0xc2), vdupq_n_u8(0x80));
+    const auto span = vzip1q_u8(vdupq_n_u8(0xdf - 0xc2), vdupq_n_u8(0x3f));
+    const auto delta = [&](uint8x16_t data) { return vsubq_u8(data, low); };
+    while (value.size() - offset >= 64) {
+      const auto part = vld1q_u8_x4(bytes + offset);
+      auto peak = vmaxq_u8(delta(part.val[0]), delta(part.val[1]));
+      peak = vmaxq_u8(peak, vmaxq_u8(delta(part.val[2]), delta(part.val[3])));
+      if (vmaxvq_u8(vcgtq_u8(peak, span))) break;
+      offset += 64;
+    }
+    while (value.size() - offset >= 16) {
+      if (vmaxvq_u8(vcgtq_u8(delta(vld1q_u8(bytes + offset)), span))) break;
+      offset += 16;
+    }
+    return offset;
   }
   if ((bytes[0] & 0xf0) == 0xe0 && (bytes[3] & 0xf0) == 0xe0) {
     return utf8_run<3>(bytes, value.size(), [](auto p) { return vld3q_u8(p); },
@@ -1377,27 +1538,36 @@ std::size_t validated_utf8_prefix(std::string_view value) noexcept {
   return 0;
 }
 
-// The caller starts at a code-point boundary. Compare actual continuation
-// bytes with the one, two or three continuations required by preceding leads.
-bool valid_utf8_block(uint8x16_t bytes) noexcept {
-  const auto zero = vdupq_n_u8(0);
-  const auto lead = vcgeq_u8(bytes, vdupq_n_u8(0xc0));
-  const auto triple = vcgeq_u8(bytes, vdupq_n_u8(0xe0));
-  const auto quad = vcgeq_u8(bytes, vdupq_n_u8(0xf0));
-  const auto required = vorrq_u8(vextq_u8(zero, lead, 15),
-      vorrq_u8(vextq_u8(zero, triple, 14), vextq_u8(zero, quad, 13)));
+// Compare actual continuation bytes with the one, two or three required
+// by preceding leads. The first vector in a run has an ASCII predecessor.
+uint8x16_t utf8_errors(uint8x16_t before, uint8x16_t bytes) noexcept {
+  const auto prev = vextq_u8(before, bytes, 15);
+  const auto lead = vcgeq_u8(prev, vdupq_n_u8(0xc0));
+  const auto triple = vcgeq_u8(vextq_u8(before, bytes, 14), vdupq_n_u8(0xe0));
+  const auto quad = vcgeq_u8(vextq_u8(before, bytes, 13), vdupq_n_u8(0xf0));
+  const auto required = vorrq_u8(lead, vorrq_u8(triple, quad));
   const auto actual = vceqq_u8(vandq_u8(bytes, vdupq_n_u8(0xc0)), vdupq_n_u8(0x80));
   auto bad = veorq_u8(required, actual);
   bad = vorrq_u8(bad, vorrq_u8(vcgtq_u8(bytes, vdupq_n_u8(0xf4)),
       vceqq_u8(vandq_u8(bytes, vdupq_n_u8(0xfe)), vdupq_n_u8(0xc0))));
-  const auto prev = vextq_u8(zero, bytes, 15);
   const auto below_a0 = vcltq_u8(bytes, vdupq_n_u8(0xa0));
   const auto below_90 = vcltq_u8(bytes, vdupq_n_u8(0x90));
   bad = vorrq_u8(bad, vandq_u8(vceqq_u8(prev, vdupq_n_u8(0xe0)), below_a0));
   bad = vorrq_u8(bad, vbicq_u8(vceqq_u8(prev, vdupq_n_u8(0xed)), below_a0));
   bad = vorrq_u8(bad, vandq_u8(vceqq_u8(prev, vdupq_n_u8(0xf0)), below_90));
   bad = vorrq_u8(bad, vbicq_u8(vceqq_u8(prev, vdupq_n_u8(0xf4)), below_90));
-  return vmaxvq_u8(bad) == 0;
+  return bad;
+}
+
+bool valid_utf8_block(uint8x16_t bytes) noexcept {
+  return vmaxvq_u8(utf8_errors(vdupq_n_u8(0), bytes)) == 0;
+}
+
+std::size_t utf8_complete_bytes(const std::uint8_t *p, std::size_t count) noexcept {
+  if (p[count - 1] >= 0xc0) return count - 1;
+  if (p[count - 2] >= 0xe0) return count - 2;
+  if (p[count - 3] >= 0xf0) return count - 3;
+  return count;
 }
 #endif
 
@@ -1451,13 +1621,22 @@ bool valid_utf8(std::string_view value) noexcept {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     if (remaining >= 16) {
       const auto *p = reinterpret_cast<const std::uint8_t *>(value.data() + index);
-      if (!valid_utf8_block(vld1q_u8(p))) return false;
-      // Recheck an incomplete last code point in the next group or scalar tail.
-      std::size_t consumed = 16;
-      if (p[15] >= 0xc0) consumed = 15;
-      else if (p[14] >= 0xe0) consumed = 14;
-      else if (p[13] >= 0xf0) consumed = 13;
-      index += consumed;
+      const auto first = vld1q_u8(p);
+      // Carry the preceding vector across mixed text. Stop at an ASCII
+      // run and recheck any incomplete last code point in the next group.
+      auto bad = utf8_errors(vdupq_n_u8(0), first);
+      std::size_t count = 16;
+      auto previous = first;
+      // Bound the work before reporting an invalid group.
+      while (remaining - count >= 16 && count < 256) {
+        const auto block = vld1q_u8(p + count);
+        if (vmaxvq_u8(block) < 0x80) break;
+        bad = vorrq_u8(bad, utf8_errors(previous, block));
+        previous = block;
+        count += 16;
+      }
+      if (vmaxvq_u8(bad)) return false;
+      index += utf8_complete_bytes(p, count);
       continue;
     }
 #endif
@@ -1554,8 +1733,7 @@ public:
         if (buffer_.size() < 4) {
           if (auto error = co_await need(4); error) co_return error;
         }
-        length = (static_cast<unsigned char>(buffer_[2]) << 8) |
-                 static_cast<unsigned char>(buffer_[3]);
+        length = extended_length(buffer_.data() + 2, 2);
         if (length < 126)
           co_return ErrorInfo{Error::protocol,
                               "Non-minimal WebSocket frame length"};
@@ -1566,9 +1744,7 @@ public:
         }
         if ((static_cast<unsigned char>(buffer_[2]) & 0x80) != 0)
           co_return ErrorInfo{Error::protocol, "Invalid WebSocket length"};
-        length = 0;
-        for (int index = 0; index < 8; ++index)
-          length = (length << 8) | static_cast<unsigned char>(buffer_[2 + index]);
+        length = extended_length(buffer_.data() + 2, 8);
         if (length <= 65535)
           co_return ErrorInfo{Error::protocol,
                               "Non-minimal WebSocket frame length"};
@@ -1752,6 +1928,30 @@ private:
     co_return status;
   }
 
+  static std::uint64_t extended_length(const char *bytes, unsigned width) noexcept {
+    std::uint64_t length = 0;
+    for (unsigned i = 0; i < width; ++i)
+      length = (length << 8) | static_cast<unsigned char>(bytes[i]);
+    return length;
+  }
+
+  // A first read can already contain a large part of a data frame.
+  // This is only a capacity hint. read() still validates the whole header.
+  void append_input(std::string_view bytes, std::size_t block_size) {
+    if (bytes.size() == block_size && buffer_.empty() &&
+        (bytes[0] == static_cast<char>(0x81) || bytes[0] == static_cast<char>(0x82))) {
+      const auto code = bytes[1] & 0x7f;
+      if (code >= 126) {
+        const unsigned width = code == 126 ? 2 : 8;
+        const auto length = extended_length(bytes.data() + 2, width);
+        if (length <= 64 * 1024 * 1024)
+          buffer_.reserve_frame(2 + width + ((bytes[1] & 0x80) ? 4 : 0) + length,
+                                bytes.size(), block_size);
+      }
+    }
+    buffer_.append_view(bytes);
+  }
+
   Task<ErrorInfo> need(std::size_t count, std::string *frame = nullptr) {
     while (buffer_.size() < count) {
       // A frame append consumes the block synchronously. Release it
@@ -1761,8 +1961,10 @@ private:
           : co_await Connection::PendingRead{connection_, timeout_, {}, nullptr, true};
       if (!chunk) co_return chunk.error();
       if (!chunk->eof) {
-        if (!frame) buffer_.append_view(chunk->view());
-        else if (buffer_.append_frame(chunk->view(), count, *frame)) co_return ErrorInfo{};
+        const auto block_size = connection_->secure() ? tls_record_size : read_block_size;
+        if (!frame) append_input(chunk->view(), block_size);
+        else if (buffer_.append_frame(chunk->view(), count, *frame, block_size))
+          co_return ErrorInfo{};
         continue;
       }
       open_ = false;
@@ -2042,30 +2244,32 @@ Task<ResponseResult> read_response(
       // Keep the cursor here across partial reads. Do not start a header
       // timer for a complete response already in the input buffer.
       std::size_t start = 0;
-      auto bytes = poll_head_bytes(buffer, options.max_header_size, start);
-      if (bytes && bytes->empty()) {
-        const auto deadline = options.header_timeout
-            ? std::optional<TimePoint>{std::chrono::steady_clock::now() + *options.header_timeout}
-            : std::nullopt;
-        do {
-          if (can_read_immediately(connection, options, deadline)) {
-            auto read = co_await connection->read_into(buffer, options.read_timeout,
-                                                       &options.cancelled);
-            if (!read) co_return read.error();
-            if (!*read)
-              co_return ErrorInfo{Error::protocol, "Connection closed during HTTP headers"};
-          } else {
-            auto chunk = co_await timed_read(connection, options, deadline, "Response header");
-            if (!chunk) co_return chunk.error();
-            if (chunk->eof)
-              co_return ErrorInfo{Error::protocol, "Connection closed during HTTP headers"};
-            buffer.append_view(chunk->view());
+      std::optional<TimePoint> deadline;
+      for (;;) {
+        {
+          auto bytes = poll_head_bytes(buffer, options.max_header_size, start);
+          if (!bytes) co_return bytes.error();
+          if (!bytes->empty()) {
+            input = *bytes;
+            break;
           }
-          bytes = poll_head_bytes(buffer, options.max_header_size, start);
-        } while (bytes && bytes->empty());
+        }
+        if (options.header_timeout && !deadline)
+          deadline = std::chrono::steady_clock::now() + *options.header_timeout;
+        if (can_read_immediately(connection, options, deadline)) {
+          auto read = co_await connection->read_into(buffer, options.read_timeout,
+                                                     &options.cancelled);
+          if (!read) co_return read.error();
+          if (!*read)
+            co_return ErrorInfo{Error::protocol, "Connection closed during HTTP headers"};
+        } else {
+          auto chunk = co_await timed_read(connection, options, deadline, "Response header");
+          if (!chunk) co_return chunk.error();
+          if (chunk->eof)
+            co_return ErrorInfo{Error::protocol, "Connection closed during HTTP headers"};
+          buffer.append_view(chunk->view());
+        }
       }
-      if (!bytes) co_return bytes.error();
-      input = *bytes;
     }
     ParsedHead head;
     if (auto error = parse_head(input, head)) co_return error;
@@ -2251,78 +2455,71 @@ private:
   bool finished_{false};
 };
 
-} // namespace
+Task<ErrorInfo> failed_http_write(ErrorInfo error) { co_return error; }
 
-Task<ErrorInfo> write_request(const std::shared_ptr<Connection> &connection,
-                              const Request &request,
-                              std::string_view wire_target,
-                              std::chrono::milliseconds timeout,
-                              ProgressHandler on_upload_progress) {
-  if (!valid_header_name(request.method) || wire_target.empty() ||
-      invalid_url_bytes(wire_target) || (request.version != 10 && request.version != 11))
-    co_return ErrorInfo{Error::protocol, "Invalid outbound HTTP request line"};
-  if (request.body_stream && !request.body.empty())
-    co_return ErrorInfo{Error::invalid_argument,
-                        "Configure either a buffered or streamed request body"};
-  const bool streaming = static_cast<bool>(request.body_stream);
-  const bool chunked = streaming && !request.body_stream_length;
-  if (chunked && request.version == 10)
-    co_return ErrorInfo{
-        Error::invalid_argument,
-        "HTTP/1.0 streamed request bodies require a Content-Length"};
+// A probe can finish, leave a partial plain TCP write or start a TLS
+// operation. The continuation owns all pending bytes except for a gathered
+// body, which the caller retains until the write completes.
+struct HeadWrite {
+  SerializedHead head;
+  std::string_view tail;
+  std::size_t offset = WriteAwaiter::unprobed;
+  Connection::BufferedWrite transport;
 
-  // Serialize overrides instead of copying the whole field set: Headers::set
-  // replaces the first equal field in place and appends when there is none, so
-  // the emitted order stays identical without a per-request header copy.
-  std::string generated_length;
-  std::array<HeadOverride, 4> overrides;
-  std::size_t override_count = 0;
-  std::array<std::string_view, 2> omitted;
-  std::size_t omitted_count = 0;
-  if (chunked) {
-    omitted[omitted_count++] = "Content-Length";
-    overrides[override_count++] = {"Transfer-Encoding", "chunked"};
-  } else {
-    omitted[omitted_count++] = "Transfer-Encoding";
-    generated_length = std::to_string(streaming ? *request.body_stream_length
-                                                : request.body.size());
-    overrides[override_count++] = {"Content-Length", generated_length};
+  bool complete() const noexcept {
+    return offset == WriteAwaiter::unprobed && !transport.frame;
   }
-  if (find_header(request.headers, "Connection") == nullptr)
-    overrides[override_count++] = {"Connection",
-                                   request.keep_alive ? "keep-alive" : "close"};
-  if (find_header(request.headers, "User-Agent") == nullptr)
-    overrides[override_count++] = {"User-Agent", "chhttp/0.4"};
-  // A body that will be coalesced with the head is accounted for here so the
-  // serialized message is allocated once.
-  constexpr std::size_t coalesce_limit = 64 * 1024;
-  const bool separate_body = streaming || request.body.size() > coalesce_limit;
-  const bool plain = connection->on_loop_thread() && !connection->secure();
-  const bool gather = plain && !separate_body && request.body.size() >= 1024;
-  const auto body_reserve = separate_body || gather ? 0 : request.body.size();
-  auto output =
-      serialize_head({request.method, " ", wire_target,
-                      request.version == 10 ? " HTTP/1.0" : " HTTP/1.1"}, request.headers,
-                     std::span(overrides.data(), override_count),
-                     std::span(omitted.data(), omitted_count), body_reserve);
-  if (!output)
-    co_return output.error();
-  if (body_reserve) *output += request.body;
-  ErrorInfo write_error;
-  if (plain)
-    write_error = co_await WriteAwaiter{
-        connection.get(), *output,
-        gather ? std::string_view(request.body) : std::string_view{}, timeout};
-  else
-    write_error = co_await connection->start_write(*output, timeout);
+
+  WriteAwaiter queued_write(Connection *connection, std::chrono::milliseconds timeout) const {
+    return {connection, head.bytes, tail, timeout, offset};
+  }
+};
+
+HeadWrite start_head(Connection &connection, SerializedHead head, std::string_view tail,
+                     std::chrono::milliseconds timeout, bool plain) {
+  if (!plain) {
+    auto transport = connection.start_write(head.bytes, timeout);
+    return {std::move(head), {}, WriteAwaiter::unprobed, std::move(transport)};
+  }
+  WriteAwaiter probe{&connection, head.bytes, tail, timeout};
+  if (probe.await_ready()) {
+    if (probe.result)
+      return {{}, {}, WriteAwaiter::unprobed, failed_http_write(std::move(probe.result))};
+    return {};
+  }
+  head.retain();
+  return {std::move(head), tail, probe.offset, {}};
+}
+
+ErrorInfo finish_upload(const Request &request, const ProgressHandler &on_upload_progress) {
+  if (!request.body.empty()) {
+    auto error = report_upload(on_upload_progress,
+                               {request.body.size(), request.body.size()});
+    if (error) {
+      error.transfer = TransferContext{.phase = TransferPhase::request_body,
+                                       .uploaded = request.body.size()};
+      return error;
+    }
+  }
+  return {};
+}
+
+Task<ErrorInfo> continue_request(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    std::chrono::milliseconds timeout, ProgressHandler on_upload_progress,
+    HeadWrite pending, bool separate_body) {
+  auto write_error = pending.offset == WriteAwaiter::unprobed
+      ? co_await std::move(pending.transport)
+      : co_await pending.queued_write(connection.get(), timeout);
   if (write_error) {
     write_error.transfer = TransferContext{
         .phase = separate_body || request.body.empty() ? TransferPhase::request_head
                                                        : TransferPhase::request_body};
     co_return write_error;
   }
-  if (separate_body) std::string{}.swap(*output);
-  if (streaming) {
+  pending.head.storage.reset();
+  if (request.body_stream) {
+    const bool chunked = !request.body_stream_length;
     auto sink = std::make_shared<RequestBodySink>(
         connection, chunked, request.body_stream_length, timeout,
         std::move(on_upload_progress));
@@ -2351,32 +2548,99 @@ Task<ErrorInfo> write_request(const std::shared_ptr<Connection> &connection,
   if (separate_body)
     co_return co_await write_body_bytes(connection, request.body, timeout,
                                         &on_upload_progress);
-  if (!request.body.empty()) {
-    auto error = report_upload(on_upload_progress,
-                               {request.body.size(), request.body.size()});
-    if (error) {
-      error.transfer = TransferContext{.phase = TransferPhase::request_body,
-                                       .uploaded = request.body.size()};
-      co_return error;
+  co_return finish_upload(request, on_upload_progress);
+}
+
+} // namespace
+
+Connection::BufferedWrite write_request(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    std::string_view wire_target, std::chrono::milliseconds timeout,
+    ProgressHandler on_upload_progress, DefaultRequestHeaders defaults) {
+  if (!valid_header_name(request.method) || wire_target.empty() ||
+      invalid_url_bytes(wire_target) || (request.version != 10 && request.version != 11))
+    return failed_http_write({Error::protocol, "Invalid outbound HTTP request line"});
+  if (request.body_stream && !request.body.empty())
+    return failed_http_write({Error::invalid_argument,
+                              "Configure either a buffered or streamed request body"});
+  const bool streaming = static_cast<bool>(request.body_stream);
+  const bool chunked = streaming && !request.body_stream_length;
+  if (chunked && request.version == 10)
+    return failed_http_write({Error::invalid_argument,
+                              "HTTP/1.0 streamed request bodies require a Content-Length"});
+
+  // Serialize overrides instead of copying the whole field set: Headers::set
+  // replaces the first equal field in place and appends when there is none, so
+  // the emitted order stays identical without a per-request header copy.
+  LengthDigits generated_length;
+  std::array<HeadOverride, 5> overrides;
+  std::size_t override_count = 0;
+  std::array<std::string_view, 2> omitted;
+  std::size_t omitted_count = 0;
+  std::string authority;
+  if (defaults.url) {
+    authority = defaults.url->authority();
+    overrides[override_count++] = {"Host", authority};
+#ifdef CHHTTP_HAS_COMPRESSION
+    if (defaults.auto_decompress) {
+      overrides[override_count++] = {"Accept-Encoding", accepted_encodings};
+      // Replacing Host on a redirect would move it behind Accept-Encoding.
+      if (defaults.redirected) std::swap(overrides[0], overrides[1]);
     }
+#endif
   }
-  co_return ErrorInfo{};
+  if (chunked) {
+    omitted[omitted_count++] = "Content-Length";
+    overrides[override_count++] = {"Transfer-Encoding", "chunked"};
+  } else {
+    omitted[omitted_count++] = "Transfer-Encoding";
+    const auto length = streaming ? *request.body_stream_length : request.body.size();
+    overrides[override_count++] = content_length_field(generated_length, length);
+  }
+  if (find_header(request.headers, "Connection") == nullptr)
+    overrides[override_count++] = {"Connection",
+                                   request.keep_alive ? "keep-alive" : "close"};
+  if (find_header(request.headers, "User-Agent") == nullptr)
+    overrides[override_count++] = {"User-Agent", "chhttp/0.4"};
+  // A body that will be coalesced with the head is accounted for here so the
+  // serialized message is allocated once.
+  constexpr std::size_t coalesce_limit = 64 * 1024;
+  const bool separate_body = streaming || request.body.size() > coalesce_limit;
+  const bool plain = connection->on_loop_thread() && !connection->secure();
+  const bool gather = plain && !separate_body && request.body.size() >= 1024;
+  const auto body = separate_body || gather ? std::string_view{} : std::string_view(request.body);
+  std::array<char, 512> scratch;
+  auto output =
+      serialize_head({request.method, " ", wire_target,
+                      request.version == 10 ? " HTTP/1.0" : " HTTP/1.1"}, request.headers,
+                     std::span(overrides.data(), override_count),
+                     std::span(omitted.data(), omitted_count), body,
+                     plain ? std::span<char>(scratch) : std::span<char>{});
+  if (!output) return failed_http_write(output.error());
+  const auto tail = gather ? std::string_view(request.body) : std::string_view{};
+  auto pending = start_head(*connection, std::move(*output), tail, timeout, plain);
+  if (pending.complete() && !separate_body) {
+    if (auto error = finish_upload(request, on_upload_progress))
+      return failed_http_write(std::move(error));
+    return {};
+  }
+  return continue_request(connection, request, timeout, std::move(on_upload_progress),
+                          std::move(pending), separate_body);
 }
 
 namespace {
 
-// Builds the response head in one allocation. Overrides are substituted while
-// the caller's field set is emitted, mirroring Headers::set/erase, so no header
-// copy is made.
-Result<std::string> build_response_head(const Request &request,
-                                        const Response &response, bool chunked,
-                                        std::optional<std::uint64_t> content_length,
-                                        std::size_t body_reserve = 0) {
+// Substitute overrides while emitting the caller's field set, mirroring
+// Headers::set/erase without copying the headers.
+Result<SerializedHead> build_response_head(
+    const Request &request, const Response &response, bool chunked,
+    std::optional<std::uint64_t> content_length, std::string_view body,
+    std::span<char> scratch) {
   if ((response.version != 10 && response.version != 11) ||
       response.status < 100 || response.status > 999)
     return ErrorInfo{Error::protocol, "Invalid outbound HTTP response line"};
   const bool keep = request.keep_alive && response.keep_alive;
-  std::string generated_length;
+  LengthDigits generated_length;
   std::array<HeadOverride, 4> overrides;
   std::size_t override_count = 0;
   std::array<std::string_view, 2> omitted;
@@ -2396,8 +2660,7 @@ Result<std::string> build_response_head(const Request &request,
     overrides[override_count++] = {"Transfer-Encoding", "chunked"};
   } else if (content_length) {
     omitted[omitted_count++] = "Transfer-Encoding";
-    generated_length = std::to_string(*content_length);
-    overrides[override_count++] = {"Content-Length", generated_length};
+    overrides[override_count++] = content_length_field(generated_length, *content_length);
   } else {
     omitted[omitted_count++] = "Transfer-Encoding";
     omitted[omitted_count++] = "Content-Length";
@@ -2409,45 +2672,60 @@ Result<std::string> build_response_head(const Request &request,
                          {status, sizeof(status)}, " ", status_reason_view(response.status)},
                         response.headers,
                         std::span(overrides.data(), override_count),
-                        std::span(omitted.data(), omitted_count), body_reserve);
+                        std::span(omitted.data(), omitted_count), body, scratch);
+}
+
+Task<ErrorInfo> continue_response(
+    const std::shared_ptr<Connection> &connection, HeadWrite pending,
+    std::string_view body, std::chrono::milliseconds timeout) {
+  auto error = pending.offset == WriteAwaiter::unprobed
+      ? co_await std::move(pending.transport)
+      : co_await pending.queued_write(connection.get(), timeout);
+  if (error || body.empty()) co_return error;
+  pending.head.storage.reset();
+  co_return co_await write_body_bytes(connection, body, timeout);
+}
+
+Connection::BufferedWrite start_response(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    const Response &response, bool chunked, std::optional<std::uint64_t> content_length,
+    std::string_view body, std::chrono::milliseconds timeout) {
+  const bool plain = connection->on_loop_thread() && !connection->secure();
+  std::string_view prefix, tail;
+  if (body.size() <= 64 * 1024) {
+    // A gathered TCP write saves the body copy, including across a partial write.
+    if (plain && body.size() >= 1024) tail = body;
+    else prefix = body;
+    body = {};
+  }
+  std::array<char, 512> scratch;
+  auto output = build_response_head(request, response, chunked, content_length, prefix,
+                                    plain ? std::span<char>(scratch) : std::span<char>{});
+  if (!output) return failed_http_write(output.error());
+  auto pending = start_head(*connection, std::move(*output), tail, timeout, plain);
+  if (pending.complete()) {
+    if (body.empty()) return {};
+    return write_body_bytes(connection, body, timeout);
+  }
+  return continue_response(connection, std::move(pending), body, timeout);
 }
 
 } // namespace
 
-Task<ErrorInfo> write_response_head(
+Connection::BufferedWrite write_response_head(
     const std::shared_ptr<Connection> &connection, const Request &request,
-    const Response &response, bool chunked,
-    std::optional<std::uint64_t> content_length,
+    const Response &response, bool chunked, std::optional<std::uint64_t> content_length,
     std::chrono::milliseconds timeout) {
-  auto output = build_response_head(request, response, chunked, content_length);
-  if (!output) co_return output.error();
-  co_return co_await connection->start_write(*output, timeout);
+  return start_response(connection, request, response, chunked, content_length, {}, timeout);
 }
 
-Task<ErrorInfo> write_response(const std::shared_ptr<Connection> &connection,
-                               const Request &request, const Response &response,
-                               std::chrono::milliseconds timeout) {
-  const bool omit = iequals(request.method, "HEAD") ||
-                    status_has_no_body(response.status);
-  // Combine small bodies with the head to save a socket write.
-  constexpr std::size_t coalesce_limit = 64 * 1024;
-  const bool coalesce = !omit && response.body.size() <= coalesce_limit;
-  const bool plain = connection->on_loop_thread() && !connection->secure();
-  const bool gather = plain && coalesce && response.body.size() >= 1024;
-  auto output = build_response_head(request, response, false, response.body.size(),
-                                    coalesce && !gather ? response.body.size() : 0);
-  if (!output) co_return output.error();
-  if (coalesce && !gather) output->append(response.body);
-  ErrorInfo error;
-  if (plain)
-    error = co_await WriteAwaiter{
-        connection.get(), *output,
-        gather ? std::string_view(response.body) : std::string_view{}, timeout};
-  else
-    error = co_await connection->start_write(*output, timeout);
-  if (error || omit || coalesce) co_return error;
-  std::string{}.swap(*output);
-  co_return co_await write_body_bytes(connection, response.body, timeout);
+Connection::BufferedWrite write_response(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    const Response &response, std::chrono::milliseconds timeout) {
+  const bool omit = iequals(request.method, "HEAD") || status_has_no_body(response.status);
+  const auto body = omit ? std::string_view{} : std::string_view(response.body);
+  return start_response(connection, request, response, false, response.body.size(),
+                        body, timeout);
 }
 
 namespace {
@@ -2581,22 +2859,28 @@ bool is_websocket_upgrade(const Request &request) {
   return connection_upgrade && upgrade_websocket && versions == 1 && keys == 1;
 }
 
+static Result<SerializedHead> websocket_upgrade_head(
+    const Request &request, std::string_view subprotocol) {
+  const auto *key = find_header(request.headers, "Sec-WebSocket-Key");
+  if (!key) return ErrorInfo{Error::websocket_handshake, "Invalid Sec-WebSocket-Key"};
+  auto decoded = base64_decode(*key);
+  if (!decoded || decoded->size() != 16)
+    return ErrorInfo{Error::websocket_handshake, "Invalid Sec-WebSocket-Key"};
+
+  const auto accept = websocket_accept(*key);
+  const HeadOverride fields[] = {
+      {"Upgrade", "websocket"}, {"Connection", "Upgrade"},
+      {"Sec-WebSocket-Accept", accept}, {"Sec-WebSocket-Protocol", subprotocol}};
+  return serialize_head({"HTTP/1.1 101 Switching Protocols"}, {},
+                        {fields, subprotocol.empty() ? 3u : 4u});
+}
+
 Task<ErrorInfo> websocket_server_handshake(
     const std::shared_ptr<Connection> &connection, const Request &request,
     std::string_view subprotocol, std::chrono::milliseconds timeout) {
-  const auto key = request.headers.get("Sec-WebSocket-Key");
-  auto decoded = base64_decode(key);
-  if (!decoded || decoded->size() != 16)
-    co_return ErrorInfo{Error::websocket_handshake,
-                        "Invalid Sec-WebSocket-Key"};
-  Headers headers{{"Upgrade", "websocket"},
-                  {"Connection", "Upgrade"},
-                  {"Sec-WebSocket-Accept", websocket_accept(key)}};
-  if (!subprotocol.empty())
-    headers.add("Sec-WebSocket-Protocol", std::string(subprotocol));
-  auto response = serialize_head({"HTTP/1.1 101 Switching Protocols"}, headers);
+  auto response = websocket_upgrade_head(request, subprotocol);
   if (!response) co_return response.error();
-  co_return co_await connection->write(std::move(*response), timeout);
+  co_return co_await connection->start_write(response->bytes, timeout);
 }
 
 std::shared_ptr<WebSocket::Channel> make_websocket_channel(
@@ -2618,11 +2902,13 @@ Task<Result<std::shared_ptr<WebSocket>>> websocket_client_connect(
   // Start on the owning loop. Awaiting an already completed connect task
   // otherwise continues on the caller's thread, where TCP and TLS setup fail.
   co_await resume_on(runtime);
-  auto connected = co_await Connection::connect(runtime, parsed->host,
-                                                 parsed->port,
-                                                 options.connect_timeout);
-  if (!connected) co_return connected.error();
-  auto connection = *connected;
+  std::shared_ptr<Connection> connection;
+  {
+    auto connected = co_await Connection::connect(
+        runtime, parsed->host, parsed->port, options.connect_timeout);
+    if (!connected) co_return connected.error();
+    connection = std::move(*connected);
+  }
   if (auto error = connection->set_no_delay(options.tcp_no_delay)) {
     connection->close();
     co_return error;
@@ -2666,20 +2952,23 @@ Task<Result<std::shared_ptr<WebSocket>>> websocket_client_connect(
     co_return ErrorInfo{Error::websocket_handshake,
                         "Invalid requested WebSocket subprotocol"};
   }
-  Request request;
-  request.method = "GET";
-  request.target = parsed->target;
-  request.headers = std::move(headers);
-  request.headers.set("Host", parsed->authority());
-  request.headers.set("Upgrade", "websocket");
-  request.headers.set("Connection", "Upgrade");
-  request.headers.set("Sec-WebSocket-Version", "13");
-  request.headers.set("Sec-WebSocket-Key", key);
-  auto written = co_await write_request(connection, request, parsed->target,
-                                         options.write_timeout);
-  if (written) {
-    connection->close();
-    co_return written;
+  // Release the upgrade request before waiting for the response.
+  {
+    Request request;
+    request.method = "GET";
+    request.target = std::move(parsed->target);
+    request.headers = std::move(headers);
+    request.headers.set("Host", parsed->authority());
+    request.headers.set("Upgrade", "websocket");
+    request.headers.set("Connection", "Upgrade");
+    request.headers.set("Sec-WebSocket-Version", "13");
+    request.headers.set("Sec-WebSocket-Key", key);
+    auto written = co_await write_request(connection, request, request.target,
+                                          options.write_timeout);
+    if (written) {
+      connection->close();
+      co_return written;
+    }
   }
   ReadBuffer buffered;
   auto response = co_await read_response(

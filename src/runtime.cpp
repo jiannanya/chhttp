@@ -1,6 +1,7 @@
 #include "detail.hpp"
 
 #ifdef CHHTTP_HAS_TLS
+#include <openssl/buffer.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
 #endif
@@ -14,7 +15,6 @@ namespace chhttp::detail {
 namespace {
 
 thread_local Runtime *active_runtime = nullptr;
-constexpr std::size_t read_block_size = 32 * 1024;
 
 // Keep scratch space bounded even when every client owns a separate loop.
 // Prefer the last successful slot to avoid moving hot buffers between cores.
@@ -535,6 +535,14 @@ WriteProbe probe_tcp_write(Connection &connection, std::string_view data,
 
 } // namespace
 
+std::optional<std::size_t> Connection::try_stream_write(std::string_view data) {
+  std::size_t sent = 0;
+  ErrorInfo error;
+  probe_tcp_write(*this, data, sent, error);
+  if (error) return std::nullopt;
+  return sent;
+}
+
 bool WriteAwaiter::await_ready() {
   // A stream may already have tried the socket before acquiring its
   // lifetime guard. In that case queue only the unsent suffix.
@@ -723,6 +731,60 @@ void Connection::write_timeout(uv_timer_t *timer) {
 #ifdef CHHTTP_HAS_TLS
 namespace {
 
+// Large transfers on different connections often alternate on the same loop.
+// Keep one reference per direction so the next socket can reuse empty storage.
+// Each socket retains its own BIO, retry settings and any pending ciphertext.
+struct LastBio {
+  BIO *last = nullptr;
+
+  ~LastBio() { BIO_free(last); }
+
+  void forget(BIO *bio) {
+    if (last == bio) BIO_free(std::exchange(last, nullptr));
+  }
+
+  static BUF_MEM *drained(BIO *bio) {
+    BUF_MEM *storage = nullptr;
+    if (BIO_ctrl_pending(bio) || BIO_get_close(bio) != BIO_CLOSE ||
+        BIO_get_mem_ptr(bio, &storage) <= 0 ||
+        !storage || storage->length)
+      return nullptr;
+    return storage;
+  }
+
+  void take(BIO *bio) {
+    if (bio == last || BIO_method_type(bio) != BIO_TYPE_MEM || BIO_up_ref(bio) != 1)
+      return;
+    auto *previous = std::exchange(last, bio);
+    if (!previous) return;
+    auto *storage = drained(previous);
+    if (storage && storage->max >= tls_record_size) {
+      auto *destination = drained(bio);
+      if (destination && destination->max < tls_record_size)
+        transfer(previous, storage, bio);
+    }
+    BIO_free(previous);
+  }
+
+  static void transfer(BIO *from, BUF_MEM *storage, BIO *to) {
+    // Detach only after a replacement exists. BIO_NOCLOSE keeps the old
+    // storage alive until the receiving BIO takes ownership.
+    ERR_set_mark();
+    if (auto *empty = BUF_MEM_new()) {
+      if (BIO_set_close(from, BIO_NOCLOSE) > 0 &&
+          BIO_set_mem_buf(from, empty, BIO_CLOSE) > 0) {
+        if (BIO_set_mem_buf(to, storage, BIO_CLOSE) <= 0) BUF_MEM_free(storage);
+      } else {
+        BIO_set_close(from, BIO_CLOSE);
+        BUF_MEM_free(empty);
+      }
+    }
+    ERR_pop_to_mark();
+  }
+};
+
+thread_local LastBio last_input, last_output;
+
 // Finish using the record buffer before any coroutine can suspend. A read
 // may need to flush TLS output even when it has already produced plaintext.
 int read_tls_record(SSL *ssl, Connection::ReadChunk &chunk, bool short_lived) {
@@ -744,44 +806,60 @@ int read_tls_record(SSL *ssl, Connection::ReadChunk &chunk, bool short_lived) {
 
 auto Connection::read_tls_input(std::chrono::milliseconds timeout, Error phase) {
   return read_immediate(timeout, [this, phase](std::string_view input) -> Result<bool> {
-    if (BIO_write(SSL_get_rbio(ssl_), input.data(), static_cast<int>(input.size())) <= 0)
+    auto *bio = SSL_get_rbio(ssl_);
+    if (input.size() >= tls_record_size) last_input.take(bio);
+    if (BIO_write(bio, input.data(), static_cast<int>(input.size())) <= 0)
       return ErrorInfo{phase, phase == Error::tls_handshake
                                   ? "Unable to feed TLS handshake"
                                   : "Unable to feed TLS input"};
     return true;
   });
 }
-#endif
 
-Task<Result<Connection::ReadChunk>>
-Connection::read(std::chrono::milliseconds timeout, bool short_lived,
-                 [[maybe_unused]] const std::function<bool()> *cancelled) {
+namespace {
+constexpr int unread_record = -1;
+
+Task<Result<Connection::ReadChunk>> cancelled_read() {
+  co_return ErrorInfo{Error::cancelled, "Request cancelled"};
+}
+} // namespace
+
+std::optional<Task<Result<Connection::ReadChunk>>> Connection::read_buffered_tls(
+    ReadBuffer &buffer, std::chrono::milliseconds timeout,
+    const std::function<bool()> *cancelled) {
+  if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
+  ReadChunk chunk;
+  const int ssl_error = read_tls_record(ssl_, chunk, true);
+  if (chunk.empty() || BIO_ctrl_pending(SSL_get_wbio(ssl_)))
+    return read_next(timeout, true, cancelled, std::move(chunk), ssl_error);
+  if (cancelled && *cancelled && (*cancelled)()) return cancelled_read();
+  buffer.append_view(chunk.view());
+  return std::nullopt;
+}
+
+Task<Result<Connection::ReadChunk>> Connection::read_next(
+    std::chrono::milliseconds timeout, bool short_lived,
+    const std::function<bool()> *cancelled, ReadChunk chunk, int ssl_error) {
   if (!runtime_->on_loop_thread()) co_await resume_on(runtime_);
-#ifdef CHHTTP_HAS_TLS
   if (ssl_) {
     const auto stopped = [&] { return cancelled && *cancelled && (*cancelled)(); };
-    if (stopped()) co_return ErrorInfo{Error::cancelled, "Request cancelled"};
-    ReadChunk chunk;
+    if (ssl_error == unread_record) {
+      if (stopped()) co_return ErrorInfo{Error::cancelled, "Request cancelled"};
+      ssl_error = read_tls_record(ssl_, chunk, short_lived);
+    }
     ErrorInfo error;
     for (;;) {
-      const int ssl_error = read_tls_record(ssl_, chunk, short_lived);
-      const auto tls_code =
-          ssl_error != SSL_ERROR_NONE && ssl_error != SSL_ERROR_WANT_READ &&
-                  ssl_error != SSL_ERROR_WANT_WRITE &&
-                  ssl_error != SSL_ERROR_ZERO_RETURN
-              ? ERR_get_error()
-              : 0;
-      if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0) {
-        error = co_await flush_tls(timeout);
-        if (error) break;
+      if (chunk.empty() && ssl_error != SSL_ERROR_WANT_READ &&
+          ssl_error != SSL_ERROR_WANT_WRITE && ssl_error != SSL_ERROR_ZERO_RETURN) {
+        const auto code = ssl_error == SSL_ERROR_NONE ? 0L : static_cast<long>(ERR_get_error());
+        error = {Error::read, "TLS read failed", ssl_error, code};
       }
-      if (!chunk.empty()) break;
+      if (BIO_ctrl_pending(SSL_get_wbio(ssl_)) != 0) {
+        if (auto flushed = co_await flush_tls(timeout)) error = std::move(flushed);
+      }
+      if (error || !chunk.empty()) break;
       if (ssl_error == SSL_ERROR_ZERO_RETURN) {
         chunk.eof = true;
-        break;
-      }
-      if (ssl_error != SSL_ERROR_WANT_READ && ssl_error != SSL_ERROR_WANT_WRITE) {
-        error = {Error::read, "TLS read failed", ssl_error, static_cast<long>(tls_code)};
         break;
       }
       if (ssl_error == SSL_ERROR_WANT_READ) {
@@ -795,6 +873,7 @@ Connection::read(std::chrono::milliseconds timeout, bool short_lived,
           break;
         }
       }
+      ssl_error = read_tls_record(ssl_, chunk, short_lived);
     }
     // HTTP checks cancellation around a whole read, with timeouts taking
     // precedence. Reads with a phase deadline still use checked_read.
@@ -805,10 +884,18 @@ Connection::read(std::chrono::milliseconds timeout, bool short_lived,
     if (error) co_return error;
     co_return chunk;
   }
-#endif
-  // Await the transport directly: an extra coroutine layer here would allocate
-  // and unwind a frame for every socket read.
   co_return co_await PendingRead{shared_from_this(), timeout, {}, nullptr, short_lived};
+}
+#endif
+
+Task<Result<Connection::ReadChunk>> Connection::read(
+    std::chrono::milliseconds timeout, bool short_lived,
+    [[maybe_unused]] const std::function<bool()> *cancelled) {
+#ifdef CHHTTP_HAS_TLS
+  if (!on_loop_thread() || secure())
+    return read_next(timeout, short_lived, cancelled, {}, unread_record);
+#endif
+  return raw_read(timeout, short_lived);
 }
 
 Task<ErrorInfo> Connection::write(std::string data,
@@ -825,6 +912,7 @@ Task<ErrorInfo> Connection::write_buffered(std::string_view data,
 Connection::TlsWriteResult Connection::submit_tls(std::string_view &input) {
   const auto offered = std::min<std::size_t>(input.size(), 64 * 1024);
   std::size_t count = 0;
+  if (offered >= tls_record_size) last_output.take(SSL_get_wbio(ssl_));
   const int status = SSL_write_ex(ssl_, input.data(), offered, &count);
   if (status == 1) {
     input.remove_prefix(count);
@@ -1047,6 +1135,12 @@ void Connection::close() {
 void Connection::close_on_loop() {
   if (closing_) return;
   closing_ = true;
+#ifdef CHHTTP_HAS_TLS
+  if (ssl_) {
+    last_input.forget(SSL_get_rbio(ssl_));
+    last_output.forget(SSL_get_wbio(ssl_));
+  }
+#endif
   open_.store(false, std::memory_order_release);
   if (pending_read_)
     finish_read(ErrorInfo{Error::cancelled, "Connection closed"});

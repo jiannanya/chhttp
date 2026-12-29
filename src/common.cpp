@@ -117,7 +117,7 @@ Task<bool> StreamWriter::write(std::string_view data) {
     if (!sink_) return failed_stream_operation();
 #ifdef __cpp_rtti
     // Keep custom sinks and no-RTTI builds on the owning interface.
-    if (data.size() > std::string{}.capacity() && data.size() <= detail::SmallStreamSink::limit) {
+    if (!data.empty() && data.size() <= detail::SmallStreamSink::limit) {
       const auto *type = detail::SmallStreamSink::response_type.load(std::memory_order_relaxed);
       auto *sink = sink_.get();
       if (type && &typeid(*sink) == type)
@@ -520,7 +520,12 @@ Params parse_query(std::string_view query) {
                                              ? query.size() - start
                                              : end - start);
     if (!part.empty()) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+      // With a single delimiter the two vector comparisons fold into one.
+      const auto equal = detail::find_byte_pair<'=', '='>(part);
+#else
       const auto equal = part.find('=');
+#endif
       const auto key = part.substr(0, equal);
       const auto value = equal == std::string_view::npos ? std::string_view{}
                                                         : part.substr(equal + 1);
@@ -548,21 +553,45 @@ Params parse_query(std::string_view query) {
 std::string make_query(const Params &params) {
   std::string output;
   if (params.empty()) return output;
-  // One equals sign per pair and one ampersand between adjacent pairs.
-  if (params.size() > output.max_size() / 2 + output.max_size() % 2)
+  // Cache complete pairs while their worst-case encoding fits. This
+  // avoids scanning the same bytes twice, even for a longer query whose
+  // suffix still needs an exact size pass.
+  const auto encode = [](char *out, const auto &field) {
+    out = write_url_encoded(out, field.first, true);
+    *out++ = '=';
+    return write_url_encoded(out, field.second, true);
+  };
+  std::array<char, 768> prefix;
+  auto *end = prefix.data();
+  auto remaining = std::span(params);
+  while (!remaining.empty()) {
+    const auto space = static_cast<std::size_t>(prefix.data() + prefix.size() - end);
+    if (space < 2) break;
+    const auto limit = (space - 2) / 3;
+    const auto &[key, value] = remaining.front();
+    if (key.size() > limit || value.size() > limit - key.size()) break;
+    if (end != prefix.data()) *end++ = '&';
+    end = encode(end, remaining.front());
+    remaining = remaining.subspan(1);
+  }
+  const auto used = static_cast<std::size_t>(end - prefix.data());
+  if (remaining.empty()) return std::string(prefix.data(), used);
+  // One equals sign per pair and an ampersand before all but the first.
+  const auto separators = remaining.size() - (used == 0 ? 1 : 0);
+  const auto room = output.max_size() - used;
+  if (remaining.size() > room || separators > room - remaining.size())
     throw std::length_error("Encoded query exceeds the string size limit");
-  std::size_t size = params.size() + (params.size() - 1);
-  for (const auto &[key, value] : params) {
+  std::size_t size = used + remaining.size() + separators;
+  for (const auto &[key, value] : remaining) {
     size += url_encoded_size(key, true, output.max_size() - size);
     size += url_encoded_size(value, true, output.max_size() - size);
   }
   output.resize(size);
-  char *out = output.data();
-  for (const auto &[key, value] : params) {
+  std::memcpy(output.data(), prefix.data(), used);
+  char *out = output.data() + used;
+  for (const auto &field : remaining) {
     if (out != output.data()) *out++ = '&';
-    out = write_url_encoded(out, key, true);
-    *out++ = '=';
-    out = write_url_encoded(out, value, true);
+    out = encode(out, field);
   }
   return output;
 }
@@ -1318,6 +1347,14 @@ Task<bool> SseWriter::send(const SseEvent &event) {
 
 Task<bool> SseWriter::data(std::string_view value) {
   try {
+    if (value.empty()) return writer_.write_owned("data: \n\n");
+    if (value.size() <= 1024 && value.find('\n') == std::string_view::npos) {
+      std::string line(value.size() + 8, '\0');
+      std::memcpy(line.data(), "data: ", 6);
+      if (!value.empty()) std::memcpy(line.data() + 6, value.data(), value.size());
+      std::memcpy(line.data() + 6 + value.size(), "\n\n", 2);
+      return writer_.write_owned(std::move(line));
+    }
     return writer_.write_owned(format_sse_fields(value, {}, {}, {}));
   } catch (...) {
     return failed_stream_operation(std::current_exception());
@@ -1424,15 +1461,15 @@ std::string random_boundary() {
 }
 
 namespace {
-bool has_url_scheme(std::string_view value) noexcept {
+std::size_t url_scheme_end(std::string_view value) noexcept {
   const auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z'); };
-  if (value.empty() || !alpha(value.front())) return false;
+  if (value.empty() || !alpha(value.front())) return std::string_view::npos;
   const auto colon = value.find(':');
-  if (colon == std::string_view::npos) return false;
+  if (colon == std::string_view::npos) return std::string_view::npos;
   for (char ch : value.substr(1, colon - 1))
     if (!alpha(ch) && !(ch >= '0' && ch <= '9') && ch != '+' && ch != '-' && ch != '.')
-      return false;
-  return true;
+      return std::string_view::npos;
+  return colon;
 }
 
 // RFC 3986 section 5.2.4. Empty path segments are significant; a token splitter
@@ -1462,6 +1499,13 @@ std::string remove_dot_segments(std::string_view path) {
   return output;
 }
 
+// Skip all slashes before the first possible "/." match. Searching for
+// the dot first also lets paths without dots finish in one byte scan.
+bool contains_slash_dot(std::string_view path) noexcept {
+  const auto dot = path.find('.', 1);
+  return dot != std::string_view::npos && path.find("/.", dot - 1) != std::string_view::npos;
+}
+
 std::string resolve_target(std::string_view base_target, std::string_view reference,
                            std::string *owned = nullptr) {
   if (reference.empty()) return std::string(base_target);
@@ -1473,22 +1517,23 @@ std::string resolve_target(std::string_view base_target, std::string_view refere
 
   const auto query = reference.find('?');
   const auto path = reference.substr(0, query);
-  if (path.front() == '/' && path.find("/.") == std::string_view::npos) {
-    if (owned) {
-      // The reference is a prefix of the owned target after fragment removal.
-      owned->resize(reference.size());
-      return std::move(*owned);
-    }
-    return std::string(reference);
-  }
-
   std::string target;
-  if (path.front() != '/') {
+  if (path.front() == '/') {
+    if (!contains_slash_dot(path)) {
+      if (owned) {
+        // Fragment removal may have shortened the view of the owned target.
+        if (owned->size() != reference.size()) owned->resize(reference.size());
+        return std::move(*owned);
+      }
+      return std::string(reference);
+    }
+    target = remove_dot_segments(path);
+  } else {
     const auto base_path = base_target.substr(0, base_target.find('?'));
     target.assign(base_path.substr(0, base_path.rfind('/') + 1));
+    target.append(path);
+    if (contains_slash_dot(target)) target = remove_dot_segments(target);
   }
-  target.append(path);
-  if (target.find("/.") != std::string::npos) target = remove_dot_segments(target);
   if (query != std::string_view::npos) target.append(reference.substr(query));
   return target;
 }
@@ -1507,34 +1552,30 @@ Result<ParsedUrl> relative_url(const ParsedUrl &base, std::string_view reference
   return ParsedUrl{base.scheme, base.host, base.port, std::move(target), base.secure};
 }
 
-Result<ParsedUrl> resolve_from_base(std::string_view input, const ParsedUrl &base,
-                                   std::string *owned) {
-  if (has_url_scheme(input)) return parse_url(input);
-  if (base.host.starts_with('[')) return parse_url(input, base.origin() + base.target);
-  return relative_url(base, input, owned);
-}
-
-} // namespace
-
-Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
-  if (!has_url_scheme(input)) {
-    if (base.empty()) return ErrorInfo{Error::invalid_url, "URL has no scheme"};
-    auto parsed = parse_url(base);
-    if (!parsed) return parsed.error();
-    return relative_url(*parsed, input);
-  }
-  const auto complete = input;
+Result<ParsedUrl> absolute_url(std::string_view complete, std::size_t colon) {
   if (invalid_url_bytes(complete))
     return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
-  const auto scheme_end = complete.find("://");
+  // Retain the existing diagnostics for malformed or unsupported schemes
+  // whose first colon is followed by a later "://" separator.
+  const auto scheme_end = complete.substr(colon).starts_with("://")
+                              ? colon : complete.find("://", colon);
   if (scheme_end == std::string::npos || scheme_end == 0)
     return ErrorInfo{Error::invalid_url, "Malformed URL scheme"};
   ParsedUrl result;
-  result.scheme = lower(complete.substr(0, scheme_end));
-  result.secure = result.scheme == "https" || result.scheme == "wss";
-  if (result.scheme != "http" && result.scheme != "https" &&
-      result.scheme != "ws" && result.scheme != "wss") {
-    return ErrorInfo{Error::invalid_url, "Unsupported URL scheme: " + result.scheme};
+  // Match the supported schemes directly and store the canonical spelling.
+  const auto scheme = complete.substr(0, scheme_end);
+  if (iequals(scheme, "https")) {
+    result.scheme = "https";
+    result.secure = true;
+  } else if (iequals(scheme, "http")) {
+    result.scheme = "http";
+  } else if (iequals(scheme, "wss")) {
+    result.scheme = "wss";
+    result.secure = true;
+  } else if (iequals(scheme, "ws")) {
+    result.scheme = "ws";
+  } else {
+    return ErrorInfo{Error::invalid_url, "Unsupported URL scheme: " + lower(scheme)};
   }
   const auto authority_begin = scheme_end + 3;
   // Find the authority boundary and reject userinfo in the same pass.
@@ -1594,6 +1635,29 @@ Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
   if (result.target.empty()) result.target = "/";
   if (result.target.front() == '?') result.target.insert(result.target.begin(), '/');
   return result;
+}
+
+Result<ParsedUrl> resolve_from_base(std::string_view input, const ParsedUrl &base,
+                                   std::string *owned) {
+  if (const auto colon = url_scheme_end(input); colon != std::string_view::npos)
+    return absolute_url(input, colon);
+  if (base.host.starts_with('[')) return parse_url(input, base.origin() + base.target);
+  return relative_url(base, input, owned);
+}
+
+} // namespace
+
+Result<ParsedUrl> parse_url(std::string_view input, std::string_view base) {
+  const auto colon = input.starts_with("https://") ? 5u
+                     : input.starts_with("http://") ? 4u
+                                                   : url_scheme_end(input);
+  if (colon == std::string_view::npos) {
+    if (base.empty()) return ErrorInfo{Error::invalid_url, "URL has no scheme"};
+    auto parsed = parse_url(base);
+    if (!parsed) return parsed.error();
+    return relative_url(*parsed, input);
+  }
+  return absolute_url(input, colon);
 }
 
 Result<ParsedUrl> parse_url_from_base(std::string_view input, const ParsedUrl &base) {

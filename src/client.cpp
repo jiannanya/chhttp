@@ -214,17 +214,24 @@ TransferPhase connection_phase(const ErrorInfo &error) noexcept {
   }
 }
 
-ErrorInfo with_transfer(ErrorInfo error, TransferPhase phase,
+// Construct the outgoing error here. Passing each intermediate ErrorInfo by
+// value reserves space for multiple error paths in a suspended request.
+template <class Failure>
+ErrorInfo with_transfer(Failure &&failure, TransferPhase phase,
                         std::uint64_t uploaded = 0,
                         std::uint64_t downloaded = 0,
                         bool response_started = false) {
-  if (!error.transfer)
-    error.transfer = TransferContext{};
-  error.transfer->phase = phase;
-  error.transfer->uploaded = uploaded;
-  error.transfer->downloaded = downloaded;
-  error.transfer->response_started = response_started;
+  ErrorInfo error(std::forward<Failure>(failure));
+  error.transfer = TransferContext{phase, uploaded, downloaded, response_started};
   return error;
+}
+
+ErrorInfo transfer_failure(Error code, const char *message, TransferPhase phase,
+                           std::uint64_t uploaded = 0,
+                           std::uint64_t downloaded = 0,
+                           bool response_started = false) {
+  return with_transfer(ErrorInfo{code, message}, phase, uploaded, downloaded,
+                       response_started);
 }
 
 class RequestControl
@@ -511,62 +518,67 @@ public:
         control->cancel();
       return control->cancelled();
     };
-    const auto fail = [&](ErrorInfo error) -> Result<Lease> {
+    const auto fail = [&](auto &&error) -> Result<Lease> {
       release_slot(key);
-      return error;
+      return std::forward<decltype(error)>(error);
     };
 
-    detail::ParsedUrl endpoint = url;
-    std::optional<detail::ParsedUrl> proxy;
-    if (!options.proxy.url.empty()) {
-      auto parsed_proxy = detail::parse_url(options.proxy.url);
-      if (!parsed_proxy) co_return fail(parsed_proxy.error());
-      if (parsed_proxy->secure)
-        co_return fail(
-            ErrorInfo{Error::proxy, "TLS proxies are not supported"});
-      proxy = *parsed_proxy;
-      endpoint = *parsed_proxy;
+    // The endpoint and connect result are only needed until the socket opens.
+    // The CONNECT request can then use the same coroutine storage.
+    std::shared_ptr<detail::Connection> connection;
+    {
+      std::optional<detail::ParsedUrl> proxy;
+      if (!options.proxy.url.empty()) {
+        auto parsed_proxy = detail::parse_url(options.proxy.url);
+        if (!parsed_proxy) co_return fail(parsed_proxy.error());
+        if (parsed_proxy->secure)
+          co_return fail(
+              ErrorInfo{Error::proxy, "TLS proxies are not supported"});
+        proxy = std::move(*parsed_proxy);
+      }
+      auto connect_timeout = limited_timeout(
+          request_options.connect_timeout.value_or(options.connect_timeout),
+          request_options.deadline);
+      if (!connect_timeout) co_return fail(connect_timeout.error());
+      const auto &endpoint = proxy ? *proxy : url;
+      auto connected = co_await detail::Connection::connect(
+          runtime, endpoint.host, endpoint.port, *connect_timeout,
+          [control](const auto &connection) { control->bind(connection); });
+      if (!connected) co_return fail(connected.error());
+      connection = std::move(*connected);
     }
-    auto connect_timeout = limited_timeout(
-        request_options.connect_timeout.value_or(options.connect_timeout),
-        request_options.deadline);
-    if (!connect_timeout) co_return fail(connect_timeout.error());
-    auto connected = co_await detail::Connection::connect(
-        runtime, endpoint.host, endpoint.port, *connect_timeout,
-        [control](const auto &connection) { control->bind(connection); });
-    if (!connected) co_return fail(connected.error());
-    auto connection = *connected;
-    const auto fail_connection = [&](ErrorInfo error) -> Result<Lease> {
+    const auto fail_connection = [&](auto &&error) -> Result<Lease> {
       control->unbind(connection);
       connection->close();
       release_slot(key);
-      return error;
+      return std::forward<decltype(error)>(error);
     };
     if (cancelled())
       co_return fail_connection(
           ErrorInfo{Error::cancelled, "Request cancelled"});
-    auto socket_option_error = connection->set_no_delay(options.tcp_no_delay);
-    if (socket_option_error) {
+    if (auto socket_option_error = connection->set_no_delay(options.tcp_no_delay)) {
       co_return fail_connection(std::move(socket_option_error));
     }
 
-    if (proxy && url.secure) {
-      Request tunnel;
-      tunnel.method = "CONNECT";
-      tunnel.target = url.authority();
-      tunnel.headers.set("Host", url.authority());
-      if (!options.proxy.username.empty())
-        tunnel.headers.set("Proxy-Authorization",
-                           basic_auth(options.proxy.username,
-                                      options.proxy.password));
-      auto write_timeout = limited_timeout(
-          request_options.write_timeout.value_or(options.write_timeout),
-          request_options.deadline);
-      if (!write_timeout) co_return fail_connection(write_timeout.error());
-      auto write_error = co_await detail::write_request(
-          connection, tunnel, tunnel.target, *write_timeout);
-      if (write_error) {
-        co_return fail_connection(std::move(write_error));
+    if (!options.proxy.url.empty() && url.secure) {
+      {
+        Request tunnel;
+        tunnel.method = "CONNECT";
+        tunnel.target = url.authority();
+        tunnel.headers.set("Host", url.authority());
+        if (!options.proxy.username.empty())
+          tunnel.headers.set("Proxy-Authorization",
+                             basic_auth(options.proxy.username,
+                                        options.proxy.password));
+        auto write_timeout = limited_timeout(
+            request_options.write_timeout.value_or(options.write_timeout),
+            request_options.deadline);
+        if (!write_timeout) co_return fail_connection(write_timeout.error());
+        auto write_error = co_await detail::write_request(
+            connection, tunnel, tunnel.target, *write_timeout);
+        if (write_error) {
+          co_return fail_connection(std::move(write_error));
+        }
       }
       detail::ReadBuffer tunnel_buffer;
       auto response = co_await detail::read_response(
@@ -593,9 +605,8 @@ public:
       if (!tls_context) {
         co_return fail_connection(std::move(context_error));
       }
-      const std::string server_name = options.tls.server_name.empty()
-                                          ? url.host
-                                          : options.tls.server_name;
+      const auto &server_name =
+          options.tls.server_name.empty() ? url.host : options.tls.server_name;
       auto tls_error = connection->enable_tls(tls_context, false, server_name);
       auto handshake_timeout = limited_timeout(
           request_options.connect_timeout.value_or(options.connect_timeout),
@@ -619,7 +630,9 @@ public:
     co_return Lease{std::move(connection), false};
   }
 
-  void release(Lease lease, const std::string &key, bool reusable = false) {
+  void release(Lease &&held, const std::string &key, bool reusable = false) {
+    // Move here so each call site only passes a reference from the coroutine.
+    auto lease = std::move(held);
     {
       std::lock_guard lock(mutex);
       detail::remove_active(active, *lease.connection);
@@ -660,7 +673,7 @@ public:
     request.keep_alive = options.keep_alive;
 #ifdef CHHTTP_HAS_COMPRESSION
     if (add_encoding)
-      request.headers.add("Accept-Encoding", "gzip, deflate, br, zstd");
+      request.headers.add("Accept-Encoding", detail::accepted_encodings);
 #endif
     if (allow_automatic_auth && !request.headers.contains("Authorization")) {
       switch (options.authentication.type) {
@@ -684,6 +697,78 @@ public:
           basic_auth(options.proxy.username, options.proxy.password));
   }
 
+  // The wire target and generated fields are consumed before write_request
+  // returns. Keep their temporary storage out of the exchange coroutine.
+  detail::Connection::BufferedWrite submit_request(
+      const std::shared_ptr<detail::Connection> &connection, const Request &request,
+      const detail::ParsedUrl &url, const RequestOptions &request_options,
+      std::chrono::milliseconds timeout, bool auto_decompress, bool redirected,
+      std::uint64_t &uploaded) {
+    ProgressHandler upload_progress;
+    if (request.body_stream || !request.body.empty()) {
+      upload_progress = [&](const TransferProgress &progress) {
+        uploaded = progress.transferred;
+        return !request_options.on_upload_progress ||
+               request_options.on_upload_progress(progress);
+      };
+    }
+    std::string proxy_target;
+    std::string_view wire_target = url.target;
+    if (!options.proxy.url.empty() && !url.secure) {
+      proxy_target = url.origin() + url.target;
+      wire_target = proxy_target;
+    }
+    return detail::write_request(
+        connection, request, wire_target, timeout, std::move(upload_progress),
+        {request.headers.empty() ? &url : nullptr, auto_decompress, redirected});
+  }
+
+  // Parsing a challenge or redirect is synchronous. Keep these temporary
+  // results off the coroutine frame reserved by every ordinary request.
+  ErrorInfo prepare_digest(Request &request, const detail::ParsedUrl &url,
+                           const Response &response, bool &digest_attempted) {
+    const auto *field = detail::find_header(response.headers, "WWW-Authenticate");
+    if (!field) return {};
+    auto challenge = parse_digest_challenge(*field);
+    if (challenge) {
+      auto authorization = digest_auth(
+          request.method, url.target, options.authentication.username,
+          options.authentication.password, *challenge);
+      if (!authorization) return authorization.error();
+      request.headers.set("Authorization", std::move(*authorization));
+      digest_attempted = true;
+    }
+    return {};
+  }
+
+  ErrorInfo prepare_redirect(Request &request, detail::ParsedUrl &url,
+                             const Response &response, std::string_view location,
+                             bool &allow_automatic_auth) {
+    const auto reference = location.substr(0, location.find('#'));
+    auto next_url = detail::parse_url_from_base(reference, url);
+    if (!next_url) return next_url.error();
+    const bool same_origin = next_url->same_origin(url);
+    if (!same_origin) {
+      request.headers.erase("Authorization");
+      request.headers.erase("Cookie");
+    }
+    if ((response.status == 303 && !detail::iequals(request.method, "HEAD")) ||
+        ((response.status == 301 || response.status == 302) &&
+         detail::iequals(request.method, "POST"))) {
+      request.method = "GET";
+      std::string{}.swap(request.body);
+      request.body_stream = {};
+      request.body_stream_length.reset();
+      request.headers.erase("Content-Type");
+      request.headers.erase("Content-Length");
+      request.headers.erase("Transfer-Encoding");
+      request.headers.erase("Expect");
+    }
+    url = std::move(*next_url);
+    allow_automatic_auth = same_origin && allow_automatic_auth;
+    return {};
+  }
+
   Task<ResponseResult> exchange(detail::ParsedUrl &url, Request &request,
                                 const RequestOptions &request_options,
                                 const std::shared_ptr<RequestControl> &control) {
@@ -703,25 +788,31 @@ public:
     for (;;) {
       if (!retried) {
         if (cancelled())
-          co_return with_transfer({Error::cancelled, "Request cancelled"},
-                                  TransferPhase::none);
+          co_return transfer_failure(Error::cancelled, "Request cancelled",
+                                     TransferPhase::none);
         if (request_options.deadline &&
             std::chrono::steady_clock::now() >= *request_options.deadline)
-          co_return with_transfer({Error::timeout, "Request deadline exceeded"},
-                                  TransferPhase::none);
-        prepare_request(url, request, auto_decompress, allow_automatic_auth);
+          co_return transfer_failure(Error::timeout, "Request deadline exceeded",
+                                     TransferPhase::none);
+        // prepare_request always adds Host. Leave the set empty only when
+        // submit_request can generate all fields while serializing this hop.
+        if (request.headers.empty() && options.default_headers.empty() &&
+            options.proxy.url.empty() && options.authentication.type == AuthenticationType::none)
+          request.keep_alive = options.keep_alive;
+        else
+          prepare_request(url, request, auto_decompress, allow_automatic_auth);
       }
       co_await detail::resume_on(runtime);
       Lease lease;
       const auto key = pool_key(url);
       for (;;) {
         if (cancelled())
-          co_return with_transfer(
-              {Error::cancelled, "Request cancelled while queued"}, TransferPhase::connect);
+          co_return transfer_failure(
+              Error::cancelled, "Request cancelled while queued", TransferPhase::connect);
         if (request_options.deadline &&
             std::chrono::steady_clock::now() >= *request_options.deadline)
-          co_return with_transfer(
-              {Error::timeout, "Request deadline exceeded in connection queue"},
+          co_return transfer_failure(
+              Error::timeout, "Request deadline exceeded in connection queue",
               TransferPhase::connect);
         const auto state = try_acquire(key, *control, lease);
         if (state == Acquisition::reused) break;
@@ -733,29 +824,18 @@ public:
           break;
         }
         if (auto error = co_await PoolAwaiter{this, key, control, request_options}; error)
-          co_return with_transfer(error, connection_phase(error));
+          co_return with_transfer(std::move(error), connection_phase(error));
       }
       if (cancelled()) {
         control->unbind(lease.connection);
         release(std::move(lease), key);
-        co_return with_transfer(
-            ErrorInfo{Error::cancelled, "Request cancelled"},
+        co_return transfer_failure(
+            Error::cancelled, "Request cancelled",
             TransferPhase::connect);
       }
       // Only the byte count crosses over from upload to response delivery.
       std::uint64_t uploaded = 0;
       {
-        ProgressHandler upload_progress = [&](const TransferProgress &progress) {
-          uploaded = progress.transferred;
-          return !request_options.on_upload_progress ||
-                 request_options.on_upload_progress(progress);
-        };
-        std::string proxy_target;
-        std::string_view wire_target = url.target;
-        if (!options.proxy.url.empty() && !url.secure) {
-          proxy_target = url.origin() + url.target;
-          wire_target = proxy_target;
-        }
         auto write_timeout = limited_timeout(
             request_options.write_timeout.value_or(options.write_timeout),
             request_options.deadline);
@@ -765,8 +845,9 @@ public:
           co_return with_transfer(write_timeout.error(),
                                   TransferPhase::request_head);
         }
-        auto write_error = co_await detail::write_request(
-            lease.connection, request, wire_target, *write_timeout, upload_progress);
+        auto write_error = co_await submit_request(
+            lease.connection, request, url, request_options, *write_timeout,
+            auto_decompress, redirects != 0, uploaded);
         if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
         if (write_error) {
           const bool retry = lease.reused && !retried &&
@@ -775,8 +856,8 @@ public:
           control->unbind(lease.connection);
           release(std::move(lease), key);
           if (cancelled())
-            co_return with_transfer(
-                ErrorInfo{Error::cancelled, "Request cancelled"},
+            co_return transfer_failure(
+                Error::cancelled, "Request cancelled",
                 write_error.transfer ? write_error.transfer->phase
                                      : TransferPhase::request_body,
                 uploaded);
@@ -789,9 +870,12 @@ public:
           co_return with_transfer(std::move(write_error), phase, uploaded);
         }
       }
-      std::uint64_t downloaded = 0;
-      bool response_started = false;
-      bool response_head_accepted = false;
+      // Keep each callback small enough for std::function's inline storage.
+      struct {
+        std::uint64_t downloaded = 0;
+        bool started = false;
+        bool head_accepted = false;
+      } delivery;
       detail::HttpReadOptions read_options{
           .max_header_size = 64 * 1024,
           .max_body_size = request_options.max_response_body_size.value_or(
@@ -809,18 +893,18 @@ public:
                 if (request_options.on_response_head) {
                   ResponseHead head{.status = status, .version = version,
                                     .headers = headers, .keep_alive = keep_alive};
-                  response_started = true;
-                  response_head_accepted = request_options.on_response_head(head);
+                  delivery.started = true;
+                  delivery.head_accepted = request_options.on_response_head(head);
                 } else {
-                  response_started = response_head_accepted = true;
+                  delivery.started = delivery.head_accepted = true;
                 }
-                return response_head_accepted;
+                return delivery.head_accepted;
               },
           .on_data = request_options.on_data,
           .on_data_async = request_options.on_data_async,
           .on_progress =
               [&](const TransferProgress &progress) {
-                downloaded = progress.transferred;
+                delivery.downloaded = progress.transferred;
                 if (request_options.on_download_progress)
                   return request_options.on_download_progress(progress);
                 return !request_options.on_progress ||
@@ -831,34 +915,34 @@ public:
           lease.connection, lease.connection->http_input, request.method, read_options);
       if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
       if (!response) {
-        const bool retry = !response_started && lease.reused && !retried &&
+        const bool retry = !delivery.started && lease.reused && !retried &&
                            idempotent_method(request.method) &&
                            !request.body_stream;
         control->unbind(lease.connection);
         release(std::move(lease), key);
         if (cancelled())
-          co_return with_transfer(
-              ErrorInfo{Error::cancelled, "Request cancelled"},
-              response_head_accepted ? TransferPhase::response_body
+          co_return transfer_failure(
+              Error::cancelled, "Request cancelled",
+              delivery.head_accepted ? TransferPhase::response_body
                                      : TransferPhase::response_head,
-              uploaded, downloaded, response_started);
+              uploaded, delivery.downloaded, delivery.started);
         if (retry) {
           retried = true;
           continue;
         }
         co_return with_transfer(response.error(),
-                                response_head_accepted
+                                delivery.head_accepted
                                     ? TransferPhase::response_body
                                     : TransferPhase::response_head,
-                                uploaded, downloaded, response_started);
+                                uploaded, delivery.downloaded, delivery.started);
       }
       if (cancelled()) {
         control->unbind(lease.connection);
         release(std::move(lease), key);
-        co_return with_transfer(
-            ErrorInfo{Error::cancelled, "Request cancelled"},
-            TransferPhase::response_body, uploaded, downloaded,
-            response_started);
+        co_return transfer_failure(
+            Error::cancelled, "Request cancelled",
+            TransferPhase::response_body, uploaded, delivery.downloaded,
+            delivery.started);
       }
 
       const bool reusable = request.keep_alive && response->keep_alive;
@@ -868,15 +952,9 @@ public:
       if (response->status == 401 && !digest_attempted &&
           allow_automatic_auth &&
           options.authentication.type == AuthenticationType::digest) {
-        auto challenge =
-            parse_digest_challenge(response->headers.get("WWW-Authenticate"));
-        if (challenge) {
-          auto authorization = digest_auth(
-              request.method, url.target, options.authentication.username,
-              options.authentication.password, *challenge);
-          if (!authorization) co_return authorization.error();
-          request.headers.set("Authorization", std::move(*authorization));
-          digest_attempted = true;
+        if (auto error = prepare_digest(request, url, *response, digest_attempted))
+          co_return error;
+        if (digest_attempted) {
           retried = false;
           continue;
         }
@@ -888,30 +966,11 @@ public:
         if (redirects >= options.max_redirects)
           co_return ErrorInfo{Error::redirect_limit,
                               "HTTP redirect limit exceeded"};
-        const auto reference = std::string_view(*location).substr(0, location->find('#'));
-        auto next_url = detail::parse_url_from_base(reference, url);
-        if (!next_url) co_return next_url.error();
-        const bool same_origin = next_url->same_origin(url);
-        if (!same_origin) {
-          request.headers.erase("Authorization");
-          request.headers.erase("Cookie");
-        }
-        if ((response->status == 303 && !detail::iequals(request.method, "HEAD")) ||
-            ((response->status == 301 || response->status == 302) &&
-             detail::iequals(request.method, "POST"))) {
-          request.method = "GET";
-          std::string{}.swap(request.body);
-          request.body_stream = {};
-          request.body_stream_length.reset();
-          request.headers.erase("Content-Type");
-          request.headers.erase("Content-Length");
-          request.headers.erase("Transfer-Encoding");
-          request.headers.erase("Expect");
-        }
-        url = std::move(*next_url);
+        if (auto error = prepare_redirect(request, url, *response, *location,
+                                          allow_automatic_auth))
+          co_return error;
         ++redirects;
         digest_attempted = false;
-        allow_automatic_auth = same_origin && allow_automatic_auth;
         retried = false;
         continue;
       }
@@ -1002,18 +1061,23 @@ public:
         request_options.stop_token, [control] { control->cancel(); });
     if (request_options.cancellation && *request_options.cancellation)
       control->cancel();
-    auto url = detail::parse_owned_url_from_base(std::move(request.target), *base_url);
-    if (!url) co_return url.error();
+    // Only the parsed URL survives a pool wait. Drop the parse result first.
+    detail::ParsedUrl target;
+    {
+      auto url = detail::parse_owned_url_from_base(std::move(request.target), *base_url);
+      if (!url) co_return url.error();
+      target = std::move(*url);
+    }
     if (control->cancelled())
-      co_return with_transfer({Error::cancelled, "Request cancelled"}, TransferPhase::none);
+      co_return transfer_failure(Error::cancelled, "Request cancelled", TransferPhase::none);
     if (request_options.deadline &&
         std::chrono::steady_clock::now() >= *request_options.deadline)
-      co_return with_transfer({Error::timeout, "Request deadline exceeded"}, TransferPhase::none);
+      co_return transfer_failure(Error::timeout, "Request deadline exceeded", TransferPhase::none);
     // Do not allocate a full exchange frame for every queued request. A
     // saturated origin waits in this smaller frame, using the existing pool
     // wakeups; try_acquire() still owns slot reservation and rechecks availability.
     if (options.max_connections_per_origin != 0) {
-      const std::string key = pool_key(*url);
+      const std::string key = pool_key(target);
       for (;;) {
         bool full = false;
         {
@@ -1032,17 +1096,17 @@ public:
         if (request_options.cancellation && *request_options.cancellation)
           control->cancel();
         if (control->cancelled())
-          co_return with_transfer(
-              {Error::cancelled, "Request cancelled while queued"}, TransferPhase::connect);
+          co_return transfer_failure(
+              Error::cancelled, "Request cancelled while queued", TransferPhase::connect);
         if (request_options.deadline &&
             std::chrono::steady_clock::now() >= *request_options.deadline)
-          co_return with_transfer(
-              {Error::timeout, "Request deadline exceeded in connection queue"}, TransferPhase::connect);
+          co_return transfer_failure(
+              Error::timeout, "Request deadline exceeded in connection queue", TransferPhase::connect);
         if (auto error = co_await PoolAwaiter{this, key, control, request_options}; error)
           co_return with_transfer(std::move(error), TransferPhase::connect);
       }
     }
-    co_return co_await exchange(*url, request, request_options, control);
+    co_return co_await exchange(target, request, request_options, control);
   }
 
   // Intrusive list of live requests, guarded by `mutex`. Registration and

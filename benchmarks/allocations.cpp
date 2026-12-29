@@ -120,6 +120,11 @@ int main(int argc, char **argv) try {
     auto result = client.post("/", medium, "application/octet-stream");
     require(result && result->status == 200 && result->body == medium);
   });
+  const std::string queued(65536, 'x');
+  measure("Echo 64 KiB", 400, [&] {
+    auto result = client.post("/", queued, "application/octet-stream");
+    require(result && result->status == 200 && result->body == queued);
+  });
   measure("Echo 512 KiB", 150, [&] {
     auto result = client.post("/", payload, "application/octet-stream");
     require(result && result->status == 200 && result->body == payload);
@@ -135,10 +140,10 @@ int main(int argc, char **argv) try {
   auto socket = chhttp::AsyncWebSocketClient::connect(
       (tls ? "wss://" : "ws://") + host + "/echo", {}, client_options).get();
   require(socket.has_value());
-  for (auto size : {32u, 4096u, 65536u, 81920u, 307200u, 524288u, 525312u}) {
+  for (auto size : {32u, 4096u, 65535u, 65536u, 65537u, 81920u, 307200u, 524288u, 525312u}) {
     const std::string text(size, 'a');
-    const auto label = size == 32 ? "WebSocket 32 B"
-                                  : "WebSocket " + std::to_string(size / 1024) + " KiB";
+    const auto label = size % 1024 ? "WebSocket " + std::to_string(size) + " B"
+                                   : "WebSocket " + std::to_string(size / 1024) + " KiB";
     measure(label.c_str(), size <= 4096 ? 2000 : 16 * 1024 * 1024 / size, [&] {
       require((*socket)->send_text(text).get());
       auto message = (*socket)->read().get();

@@ -598,7 +598,10 @@ template <class T> class Result {
 public:
   Result() : error_{Error::internal, "Empty result"} {}
   Result(T value) : value_(std::move(value)) {}
-  Result(ErrorInfo error) : error_(std::move(error)) {}
+  // Construct the owned error directly. A by-value parameter can reserve
+  // a separate ErrorInfo in a coroutine frame at each propagation site.
+  Result(const ErrorInfo &error) : error_(error) {}
+  Result(ErrorInfo &&error) noexcept : error_(std::move(error)) {}
 
   [[nodiscard]] explicit operator bool() const noexcept {
     return value_.has_value();
@@ -621,7 +624,8 @@ private:
 template <> class Result<void> {
 public:
   Result() = default;
-  Result(ErrorInfo error) : error_(std::move(error)) {}
+  Result(const ErrorInfo &error) : error_(error) {}
+  Result(ErrorInfo &&error) noexcept : error_(std::move(error)) {}
 
   [[nodiscard]] explicit operator bool() const noexcept { return !error_; }
   [[nodiscard]] bool has_value() const noexcept { return !error_; }

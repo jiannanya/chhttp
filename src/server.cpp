@@ -8,7 +8,6 @@
 #include <condition_variable>
 #include <fstream>
 #include <map>
-#include <queue>
 #include <regex>
 #include <shared_mutex>
 
@@ -279,6 +278,12 @@ std::optional<ByteRange> parse_range(std::string_view value,
 }
 
 class WorkerPool {
+  struct Job {
+    Job *next = nullptr;
+    std::coroutine_handle<> continuation;
+    void (*run)(Job *);
+  };
+
 public:
   WorkerPool(std::shared_ptr<detail::Runtime> runtime, std::size_t count)
       : runtime_(std::move(runtime)) {
@@ -297,23 +302,26 @@ public:
       if (thread.joinable()) thread.join();
   }
 
-  // The dispatch Task itself keeps the awaiter alive through both queues.
-  // The worker publishes completion only after it has finished with the awaiter.
-  template <class Function> class DispatchAwaiter {
+  // The suspended coroutine owns the queue node. Once the worker posts
+  // the continuation the loop can destroy the awaiter immediately.
+  template <class Function> class DispatchAwaiter : private Job {
   public:
     DispatchAwaiter(WorkerPool *pool, Function function)
         : pool_(pool), function_(std::move(function)) {}
 
     bool await_ready() const noexcept { return false; }
     void await_suspend(std::coroutine_handle<> handle) {
-      pool_->enqueue([this, handle] {
+      continuation = handle;
+      run = [](Job *job) {
+        auto *self = static_cast<DispatchAwaiter *>(job);
         try {
-          function_();
+          self->function_();
         } catch (...) {
-          exception_ = std::current_exception();
+          self->exception_ = std::current_exception();
         }
-        pool_->runtime_->post([handle] { handle.resume(); });
-      });
+        self->pool_->runtime_->post([resume = job->continuation] { resume.resume(); });
+      };
+      pool_->enqueue(this);
     }
     void await_resume() {
       if (exception_) std::rethrow_exception(exception_);
@@ -330,7 +338,7 @@ public:
   }
 
 private:
-  void enqueue(std::function<void()> function) {
+  void enqueue(Job *job) {
     bool wake = false;
     {
       std::lock_guard lock(mutex_);
@@ -340,19 +348,22 @@ private:
       // back to the queue, and no signal is needed. Busy intervals that push many
       // jobs therefore cost one wake-up instead of one per request.
       wake = sleeping_ != 0;
-      queue_.push(std::move(function));
+      if (tail_) tail_->next = job;
+      else head_ = job;
+      tail_ = job;
     }
     if (wake) ready_.notify_one();
   }
   void worker() {
     for (;;) {
-      std::function<void()> function;
+      Job *job;
       {
         std::unique_lock lock(mutex_);
         for (;;) {
-          if (!queue_.empty()) {
-            function = std::move(queue_.front());
-            queue_.pop();
+          if (head_) {
+            job = head_;
+            head_ = job->next;
+            if (!head_) tail_ = nullptr;
             break;
           }
           if (stopping_) return;
@@ -361,14 +372,15 @@ private:
           --sleeping_;
         }
       }
-      function();
+      job->run(job);
     }
   }
 
   std::shared_ptr<detail::Runtime> runtime_;
   std::mutex mutex_;
   std::condition_variable ready_;
-  std::queue<std::function<void()>> queue_;
+  Job *head_ = nullptr;
+  Job *tail_ = nullptr;
   std::vector<std::thread> threads_;
   std::size_t sleeping_{0};
   bool stopping_{false};
@@ -397,34 +409,44 @@ public:
     if (chunked_) detail::frame_stream_chunk(data);
     // Most small writes finish on the stack. Only the unsent suffix
     // needs a coroutine that owns the data and the libuv request.
-    detail::WriteAwaiter write{connection_.get(), data, timeout_};
-    if (!write.await_ready()) return queue_write(std::move(data), write.offset, false);
-    if (!write.result) return detail::CompletedWrite::success();
+    if (const auto sent = connection_->try_stream_write(data)) {
+      if (*sent == data.size()) return detail::CompletedWrite::success();
+      return queue_write(std::move(data), *sent, false);
+    }
     open_ = false;
     return completed(false);
   }
   Task<bool> write_small(std::string_view data) override {
     if (!open_) return completed(false);
-    if (!connection_->on_loop_thread() || connection_->secure())
-      return write_async(std::string(data));
-
-    // Build a single contiguous buffer for the synchronous TCP probe.
-    // If it short-writes, copy only the unsent suffix before returning.
-    std::array<char, limit + 9> frame;
-    if (chunked_) {
-      auto *end = std::to_chars(frame.data(), frame.data() + 5, data.size(), 16).ptr;
-      *end++ = '\r';
-      *end++ = '\n';
-      std::memcpy(end, data.data(), data.size());
-      end += data.size();
-      *end++ = '\r';
-      *end++ = '\n';
-      data = {frame.data(), static_cast<std::size_t>(end - frame.data())};
+    if (!connection_->on_loop_thread()) return write_async(std::string(data));
+#ifdef CHHTTP_HAS_TLS
+    if (connection_->secure()) {
+      // Only a completed write can return the block to the loop. A pending
+      // SSL retry requires the same address even if another stream writes.
+      const auto needed = data.size() + (chunked_ ? 9 : 0);
+      auto buffer = std::move(tls_spare());
+      if (!buffer.bytes || buffer.capacity < needed)
+        buffer = {std::make_unique_for_overwrite<char[]>(needed), needed};
+      if (chunked_) data = frame_chunk(buffer.bytes.get(), data);
+      else {
+        std::memcpy(buffer.bytes.get(), data.data(), data.size());
+        data = {buffer.bytes.get(), data.size()};
+      }
+      auto write = connection_->start_write(data, timeout_);
+      if (!write.frame) {
+        tls_spare() = std::move(buffer);
+        return detail::CompletedWrite::success();
+      }
+      return finish_tls_write(std::move(buffer.bytes), std::move(write));
     }
-    detail::WriteAwaiter write{connection_.get(), data, timeout_};
-    if (!write.await_ready())
-      return queue_write(std::string(data.substr(write.offset)), 0, false);
-    if (!write.result) return detail::CompletedWrite::success();
+#endif
+    // If the synchronous TCP probe short-writes, copy only the unsent suffix.
+    std::array<char, limit + 9> frame;
+    if (chunked_) data = frame_chunk(frame.data(), data);
+    if (const auto sent = connection_->try_stream_write(data)) {
+      if (*sent == data.size()) return detail::CompletedWrite::success();
+      return queue_write(std::string(data.substr(*sent)), 0, false);
+    }
     open_ = false;
     return completed(false);
   }
@@ -433,10 +455,47 @@ public:
   bool open() const noexcept override {
     return open_ && connection_ && connection_->open();
   }
-  void close() noexcept { open_ = false; }
+  void close() noexcept {
+    open_ = false;
+#ifdef CHHTTP_HAS_TLS
+    if (connection_->on_loop_thread() && connection_->secure()) tls_spare() = {};
+#endif
+  }
 
 private:
   static Task<bool> completed(bool success) { co_return success; }
+
+  static std::string_view frame_chunk(char *frame, std::string_view data) {
+    auto *end = std::to_chars(frame, frame + 5, data.size(), 16).ptr;
+    *end++ = '\r';
+    *end++ = '\n';
+    std::memcpy(end, data.data(), data.size());
+    end += data.size();
+    *end++ = '\r';
+    *end++ = '\n';
+    return {frame, static_cast<std::size_t>(end - frame)};
+  }
+
+#ifdef CHHTTP_HAS_TLS
+  struct TlsBuffer {
+    std::unique_ptr<char[]> bytes;
+    std::size_t capacity{};
+  };
+
+  static TlsBuffer &tls_spare() {
+    static thread_local TlsBuffer spare;
+    return spare;
+  }
+
+  Task<bool> finish_tls_write(std::unique_ptr<char[]> bytes,
+                              detail::Connection::BufferedWrite write) {
+    auto keep_alive = shared_from_this();
+    const bool success = !(co_await std::move(write));
+    bytes.reset();
+    if (!success) open_ = false;
+    co_return success;
+  }
+#endif
 
   Task<bool> queue_write(std::string data, std::size_t offset, bool gather) {
     // A producer may return before a queued write completes. Rebuild
@@ -762,28 +821,43 @@ public:
       // Keep the scan cursor in this session while waiting for the next
       // request. The server only needs a socket timeout for header reads.
       std::size_t start = 0;
-      auto bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
-      while (bytes && bytes->empty()) {
+      // A partial scan needs only the cursor across a read. Keep each poll
+      // result local, and retain just the error code for a possible rejection.
+      std::string_view input;
+      Error header_error = Error::none;
+      for (;;) {
+        {
+          auto bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
+          if (!bytes) {
+            header_error = bytes.error().code;
+            break;
+          }
+          if (!bytes->empty()) {
+            input = *bytes;
+            break;
+          }
+        }
         if (connection->secure()) {
           auto chunk = co_await connection->read(timeout, /*short_lived=*/true);
           if (!chunk || chunk->eof) {
-            bytes = chunk ? ErrorInfo{Error::protocol, "Connection closed during HTTP headers"}
-                          : chunk.error();
+            header_error = chunk ? Error::protocol : chunk.error().code;
             break;
           }
           buffer.append_view(chunk->view());
         } else {
           auto read = co_await connection->read_into(buffer, timeout);
           if (!read || !*read) {
-            bytes = read ? ErrorInfo{Error::protocol, "Connection closed during HTTP headers"}
-                         : read.error();
+            header_error = read ? Error::protocol : read.error().code;
             break;
           }
         }
-        bytes = detail::poll_head_bytes(buffer, options.max_header_size, start);
       }
-      auto parsed = bytes ? detail::parse_request_head(buffer, *bytes, false)
-                          : Result<detail::RequestHeadResult>(bytes.error());
+      if (header_error != Error::none) {
+        if (header_error == Error::body_too_large || header_error == Error::protocol)
+          co_await reject_head(connection, header_error);
+        break;
+      }
+      auto parsed = detail::parse_request_head(buffer, input, false);
       if (!parsed) {
         if (parsed.error().code == Error::body_too_large ||
             parsed.error().code == Error::protocol) {
@@ -808,12 +882,14 @@ public:
                                     : entry.options.max_body_size;
         if (parsed->body.content_length &&
             *parsed->body.content_length > body_limit) {
+          // Name the discarded result in each rejection branch so its storage
+          // can be reused by the rest of the session.
           Response response;
           response.status = 413;
           response.keep_alive = false;
           response.set_content(status_reason(response.status));
-          co_await detail::write_response(connection, request, response,
-                                           options.request_timeout);
+          [[maybe_unused]] auto error = co_await detail::write_response(
+              connection, request, response, options.request_timeout);
           break;
         }
         auto source = make_body_source(connection, request, parsed->body, entry, body_limit);
@@ -821,7 +897,15 @@ public:
         Response response;
         response.version = request.version;
         response.keep_alive = request.keep_alive;
-        co_await dispatch_stream(entry, request, body, response);
+        try {
+          if (!pre_routing || !pre_routing(request, response)) {
+            co_await entry.handler(request, body, response);
+            if (post_routing) post_routing(request, response);
+          }
+        } catch (...) {
+          (exception_handler ? exception_handler : default_exception_handler)(
+              request, response, std::current_exception());
+        }
         if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
         source->detach_request();
         if (!connection->open()) break;
@@ -837,9 +921,9 @@ public:
         if (!source->complete()) response.keep_alive = false;
         if (request_count + 1 >= options.keep_alive_max_requests || stopping)
           response.keep_alive = false;
+        auto error = co_await send_response(connection, request, response);
         const bool reusable = response.keep_alive && request.keep_alive &&
                               source->complete();
-        auto error = co_await send_response(connection, request, response);
         if (logger) {
           try {
             logger(request, response);
@@ -876,8 +960,8 @@ public:
                                                                               : 400;
           response.keep_alive = false;
           response.set_content(request_body.error().message);
-          co_await detail::write_response(connection, request, response,
-                                           options.request_timeout);
+          [[maybe_unused]] auto error = co_await detail::write_response(
+              connection, request, response, options.request_timeout);
           break;
         }
         request.body = std::move(*request_body);
@@ -900,8 +984,8 @@ public:
           response.status = 404;
           response.keep_alive = false;
           default_error_handler(request, response);
-          co_await detail::write_response(connection, request, response,
-                                           options.request_timeout);
+          [[maybe_unused]] auto error = co_await detail::write_response(
+              connection, request, response, options.request_timeout);
           break;
         }
         auto &entry = websocket_routes[*route];
@@ -940,13 +1024,38 @@ public:
       Response response;
       response.version = request.version;
       response.keep_alive = request.keep_alive;
-      co_await dispatch(request, response);
+      try {
+        if (!pre_routing || !pre_routing(request, response)) {
+          if (const auto route = find_route(request)) {
+            auto &entry = routes[*route];
+            if (entry.async)
+              co_await entry.async(request, response);
+            else
+              co_await workers->execute(
+                  [&entry, &request, &response] { entry.sync(request, response); });
+          } else {
+            bool served = false;
+            if (!mounts.empty())
+              co_await detail::run_file_io([&] { served = serve_static(request, response); });
+            if (!served) {
+              response.status = 404;
+              (error_handler ? error_handler : default_error_handler)(request, response);
+            }
+          }
+          if (post_routing) post_routing(request, response);
+        }
+      } catch (...) {
+        (exception_handler ? exception_handler : default_exception_handler)(
+            request, response, std::current_exception());
+      }
       if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
       if (!connection->open()) break;
       if (request_count + 1 >= options.keep_alive_max_requests || stopping)
         response.keep_alive = false;
-      const bool reusable = response.keep_alive && request.keep_alive;
       auto error = co_await send_response(connection, request, response);
+      // A close-delimited stream or a failed file open can disable keep-alive
+      // while generating the response. Send EOF as soon as the write finishes.
+      const bool reusable = response.keep_alive && request.keep_alive;
       if (logger) {
         try {
           logger(request, response);
@@ -1158,44 +1267,6 @@ public:
     return false;
   }
 
-  Task<void> dispatch(Request &request, Response &response) {
-    try {
-      if (pre_routing && pre_routing(request, response)) co_return;
-      if (const auto route = find_route(request)) {
-        auto &entry = routes[*route];
-        if (entry.async)
-          co_await entry.async(request, response);
-        else
-          co_await workers->execute(
-              [&entry, &request, &response] { entry.sync(request, response); });
-      } else {
-        bool served = false;
-        if (!mounts.empty())
-          co_await detail::run_file_io([&] { served = serve_static(request, response); });
-        if (!served) {
-          response.status = 404;
-          (error_handler ? error_handler : default_error_handler)(request, response);
-        }
-      }
-      if (post_routing) post_routing(request, response);
-    } catch (...) {
-      (exception_handler ? exception_handler : default_exception_handler)(
-          request, response, std::current_exception());
-    }
-  }
-
-  Task<void> dispatch_stream(StreamRoute &route, Request &request,
-                             RequestBodyStream &body, Response &response) {
-    try {
-      if (pre_routing && pre_routing(request, response)) co_return;
-      co_await route.handler(request, body, response);
-      if (post_routing) post_routing(request, response);
-    } catch (...) {
-      (exception_handler ? exception_handler : default_exception_handler)(
-          request, response, std::current_exception());
-    }
-  }
-
   Task<ErrorInfo> send_file(const std::shared_ptr<detail::Connection> &connection,
                             const Request &request, Response &response) {
     const auto &path = *ServerAccess::file(response);
@@ -1302,7 +1373,7 @@ public:
     co_return error;
   }
 
-  Task<ErrorInfo> send_response(
+  detail::Connection::BufferedWrite send_response(
       const std::shared_ptr<detail::Connection> &connection,
       const Request &request, Response &response) {
     if (ServerAccess::file(response))
@@ -1352,8 +1423,10 @@ public:
     // A producer can finish on a different executor. Finalize the stream
     // and arm any keep-alive timers on the socket's loop.
     if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
-    if (!sink->open())
+    if (!sink->open()) {
+      sink->close();
       co_return ErrorInfo{Error::write, "Streaming connection closed"};
+    }
     if (chunked)
       error = co_await detail::write_last_chunk(connection,
                                                 options.request_timeout);

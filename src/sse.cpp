@@ -6,18 +6,6 @@
 
 namespace chhttp {
 
-namespace {
-std::size_t line_end(std::string_view bytes) noexcept {
-  if (bytes.front() == '\r' || bytes.front() == '\n') return 0;
-  // Empty and one-byte data fields often end within the first word.
-  if (bytes.starts_with("data:")) {
-    if (bytes.size() > 5 && (bytes[5] == '\r' || bytes[5] == '\n')) return 5;
-    if (bytes.size() > 6 && (bytes[6] == '\r' || bytes[6] == '\n')) return 6;
-  }
-  return detail::find_byte_pair<'\r', '\n'>(bytes);
-}
-} // namespace
-
 class SseParser::Impl {
 public:
   explicit Impl(SseParserOptions value_options)
@@ -40,11 +28,11 @@ public:
     failed = {};
   }
 
-  ErrorInfo dispatch() {
+  void dispatch() {
     if (data.empty()) {
       event_type.clear();
       event_retry.reset();
-      return {};
+      return;
     }
     if (data.back() == '\n') data.pop_back();
     SseEvent event{.data = std::move(data),
@@ -62,27 +50,31 @@ public:
         if (found != event_handlers.end()) found->second(event);
       }
     } catch (const std::exception &exception) {
-      return {Error::internal,
-              "SSE callback failed: " + std::string(exception.what())};
+      failed = {Error::internal,
+                "SSE callback failed: " + std::string(exception.what())};
+      return;
     } catch (...) {
-      return {Error::internal, "SSE callback failed"};
+      failed = {Error::internal, "SSE callback failed"};
+      return;
     }
+    // A callback may re-enter feed(). As before, a successful outer
+    // dispatch supersedes a nested error when the callback returns.
+    if (failed) failed = {};
     // Reuse common-sized event storage without retaining an unusually large
     // event for the entire lifetime of a long-running stream.
     if (event.data.capacity() <= 64 * 1024) {
       data = std::move(event.data);
       data.clear();
     }
-    return {};
   }
 
-  ErrorInfo process_line(std::string_view value) {
+  void process_line(std::string_view value) {
     if (first_line) {
       first_line = false;
       if (value.starts_with("\xEF\xBB\xBF")) value.remove_prefix(3);
     }
     if (value.empty()) return dispatch();
-    if (value.front() == ':') return {};
+    if (value.front() == ':') return;
     const auto exceeds_event_limit = [&](std::size_t data_size,
                                          std::size_t type_size,
                                          std::size_t id_size) {
@@ -100,11 +92,13 @@ public:
       if (field_value.size() >= options.max_event_size ||
           data.size() > options.max_event_size - field_value.size() - 1 ||
           exceeds_event_limit(data.size() + field_value.size() + 1,
-                               event_type.size(), last_id.size()))
-        return {Error::body_too_large, "SSE event exceeds configured limit"};
-      data.append(field_value);
+                               event_type.size(), last_id.size())) {
+        failed = {Error::body_too_large, "SSE event exceeds configured limit"};
+        return;
+      }
+      if (!field_value.empty()) data.append(field_value);
       data.push_back('\n');
-      return {};
+      return;
     }
     const auto colon = value.find(':');
     const auto field = value.substr(0, colon);
@@ -114,14 +108,17 @@ public:
     if (!field_value.empty() && field_value.front() == ' ')
       field_value.remove_prefix(1);
     if (field == "event") {
-      if (exceeds_event_limit(data.size(), field_value.size(), last_id.size()))
-        return {Error::body_too_large, "SSE event exceeds configured limit"};
+      if (exceeds_event_limit(data.size(), field_value.size(), last_id.size())) {
+        failed = {Error::body_too_large, "SSE event exceeds configured limit"};
+        return;
+      }
       event_type = field_value;
     } else if (field == "id" &&
                field_value.find('\0') == std::string_view::npos) {
-      if (exceeds_event_limit(data.size(), event_type.size(), field_value.size()))
-        return {Error::body_too_large,
-                "SSE event ID exceeds configured limit"};
+      if (exceeds_event_limit(data.size(), event_type.size(), field_value.size())) {
+        failed = {Error::body_too_large, "SSE event ID exceeds configured limit"};
+        return;
+      }
       last_id = field_value;
     } else if (field == "retry") {
       std::uint64_t milliseconds = 0;
@@ -136,7 +133,6 @@ public:
         event_retry = retry_delay;
       }
     }
-    return {};
   }
 
   ErrorInfo feed(std::string_view bytes) {
@@ -147,7 +143,7 @@ public:
         if (bytes.front() == '\n') bytes.remove_prefix(1);
         if (bytes.empty()) break;
       }
-      const auto end = line_end(bytes);
+      const auto end = detail::find_byte_pair<'\r', '\n'>(bytes);
       const auto count = end == std::string_view::npos ? bytes.size() : end;
       if (count > options.max_line_size ||
           line.size() > options.max_line_size - count) {
@@ -165,13 +161,9 @@ public:
         line.append(segment);
         value = line;
       }
-      auto error = process_line(value);
-      // A callback may re-enter feed(). As before, the outer line result
-      // supersedes a nested error when the callback returns.
-      if (error || failed) failed = std::move(error);
+      process_line(value);
       if (failed) return failed;
-      if (line.capacity() > 64 * 1024) std::string{}.swap(line);
-      else line.clear();
+      if (!line.empty()) clear_buffer(line);
       skip_lf = bytes[end] == '\r';
       bytes.remove_prefix(end + 1);
     }

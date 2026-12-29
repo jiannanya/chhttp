@@ -1276,14 +1276,37 @@ Task<bool> JsonStreamWriter::raw(std::string_view json) {
 }
 
 Task<bool> JsonStreamWriter::string(std::string_view value) {
-  if (base64_string_open_) co_return false;
-  if (!co_await writer_.write("\"")) co_return false;
-  constexpr std::size_t chunk_size = 16 * 1024;
-  for (std::size_t offset = 0; offset < value.size(); offset += chunk_size) {
-    auto escaped = json_escape(value.substr(offset, chunk_size));
-    if (!escaped.empty() && !co_await writer_.write_owned(std::move(escaped))) co_return false;
+  static constexpr auto failed = [](std::exception_ptr error = {}) -> Task<bool> {
+    if (error) std::rethrow_exception(error);
+    co_return false;
+  };
+  if (base64_string_open_) return failed();
+  static constexpr auto block = [](StreamWriter &out, std::string_view &rest) {
+    const auto bytes = rest.substr(0, 16 * 1024);
+    rest.remove_prefix(bytes.size());
+    return out.write_owned(json_escape(bytes));
+  };
+  static constexpr auto resume = [](StreamWriter &out, std::string_view rest,
+                                    Task<bool> pending) -> Task<bool> {
+    if (!co_await std::move(pending)) co_return false;
+    while (!rest.empty())
+      if (!co_await block(out, rest)) co_return false;
+    co_return co_await out.write("\"");
+  };
+
+  // Preserve the quote and block boundaries of a custom sink. Only a
+  // suspended write needs a coroutine to continue with the remaining input.
+  try {
+    auto pending = writer_.write("\"");
+    for (;;) {
+      if (!pending.ready()) return resume(writer_, value, std::move(pending));
+      if (!pending.get()) return failed();
+      if (value.empty()) return writer_.write("\"");
+      pending = block(writer_, value);
+    }
+  } catch (...) {
+    return failed(std::current_exception());
   }
-  co_return co_await writer_.write("\"");
 }
 
 Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
