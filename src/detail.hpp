@@ -643,6 +643,9 @@ inline constexpr bool may_replay_request(int status) {
 // from their own coroutine. A complete first read needs no child task.
 class ResponseReader {
   struct Reading {
+    explicit Reading(std::string_view method)
+        : head_only(iequals(method, "HEAD")), tunnel(iequals(method, "CONNECT")) {}
+
     ParsedHead head;
     HeadInput incoming;
     std::optional<std::chrono::steady_clock::time_point> deadline;

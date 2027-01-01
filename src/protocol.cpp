@@ -2963,11 +2963,8 @@ TimedRead::Completion TimedRead::await_resume() {
   return {RecordInput::await_resume(), options, timeout_message};
 }
 
-ResponseReader::ResponseReader(std::string_view method) {
-  auto &state = std::get<Reading>(result);
-  state.head_only = iequals(method, "HEAD");
-  state.tunnel = iequals(method, "CONNECT");
-}
+ResponseReader::ResponseReader(std::string_view method)
+    : result(std::in_place_type<Reading>, method) {}
 
 TimedRead ResponseReader::read(const std::shared_ptr<Connection> &connection,
                                const HttpReadOptions &options) const {
