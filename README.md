@@ -2,7 +2,7 @@
 
 `chhttp` is a compiled static C++20 HTTP/HTTPS library for agent runtimes and other
 long-running services. Its synchronous and asynchronous APIs share one
-libuv transport engine: asynchronous operations use the library's small
+[chtcp](https://github.com/jiannanya/chtcp) transport. Asynchronous operations use the small
 `Task<T>` C++20 coroutine type, while `Client` is a blocking adapter over
 `AsyncClient`.
 
@@ -14,9 +14,9 @@ WebSocket connections do not consume an operating-system thread.
 The HTTP/1.x protocol layer is implemented by chhttp itself. It includes the
 incremental request/response parser, serializer, message framing, Chunked and
 Trailer handling, Keep-Alive state, `Expect: 100-continue`, pipelining buffers,
-proxy forms and the RFC 6455 WebSocket handshake/frame state machine. libuv is
-used only for cross-platform asynchronous TCP, DNS, timers and event dispatch;
-no third-party HTTP, WebSocket or URL library is used.
+proxy forms and the RFC 6455 WebSocket handshake/frame state machine.
+The transport supplies TCP, DNS, timers, background work and event dispatch.
+Protocol buffers and connection pool policies stay in chhttp.
 
 ## Capabilities
 
@@ -67,6 +67,14 @@ wire engines (HPACK/QPACK, multiplexed streams and QUIC) and are intentionally
 not disguised as HTTP/1 features.
 
 ## Build
+
+CMake fetches a pinned revision of chtcp by default and installs both
+packages together. Existing consumers continue to link `chhttp::chhttp`.
+For an offline build, set `-DFETCHCONTENT_SOURCE_DIR_CHTCP=/absolute/path/to/chtcp`
+to a local checkout of the pinned revision. For a separately installed
+package, set `-DCHHTTP_USE_SYSTEM_CHTCP=ON` and add its prefix to
+`CMAKE_PREFIX_PATH`. Build that package with `-DCHTCP_ENABLE_TLS=ON`
+when enabling TLS in chhttp.
 
 The checked-in manifest pins dependency resolution to vcpkg. On the configured
 Windows environment:
@@ -198,7 +206,7 @@ long-running agent processes.
 |---|---|---|
 | `chhttp_example` | `examples/example.cpp` | Minimal local server and client |
 | `chhttp_sync_client` | `examples/sync_client.cpp` | Blocking requests, options, headers, queries, and errors |
-| `chhttp_async_concurrency` | `examples/async_concurrency.cpp` | Concurrent requests through one libuv client |
+| `chhttp_async_concurrency` | `examples/async_concurrency.cpp` | Concurrent requests through one asynchronous client |
 | `chhttp_rest_server` | `examples/rest_server.cpp` | Long-running REST routes and graceful stop |
 | `chhttp_streaming` | `examples/streaming.cpp` | Chunked producer backpressure and download callbacks |
 | `chhttp_sse` | `examples/sse.cpp` | SSE server, client, named events, IDs, and retry values |
@@ -231,7 +239,7 @@ hostname verification enabled.
 
 ## Async client and high concurrency
 
-`AsyncClient` owns one libuv event-loop thread. The same client can have many
+`AsyncClient` owns one I/O event-loop thread. The same client can have many
 independent requests in flight; each operation owns its parser and transport
 state and does not block the loop. A returned `Task<T>` can be awaited or
 consumed with `.get()` by a blocking caller.
@@ -253,7 +261,7 @@ chhttp::Task<void> invoke(chhttp::AsyncClient& client) {
 For a streamed model response, validate status and content type in
 `on_response_head`, then consume bytes with `on_data` or the awaited
 `on_data_async`. Returning `false` cancels only that request. Synchronous
-callbacks execute on the client's libuv thread; use the asynchronous form when
+callbacks execute on the client's I/O thread; use the asynchronous form when
 the consumer must wait for queue capacity or durable storage.
 
 ```cpp
@@ -419,7 +427,7 @@ but a client that is still uploading and does not read concurrently may observe
 a transport error instead; consume/discard the body when a delivered error
 response must be reliable.
 
-Stream routes run on the server libuv thread. Do not perform long blocking file
+Stream routes run on the server I/O thread. Do not perform long blocking file
 or database operations in callbacks. Await an asynchronous sink or a bounded
 queue instead. The `string_view` is valid only until its callback returns.
 `save_to_file()` and `save_to_temp()` perform file I/O asynchronously and resume
@@ -429,7 +437,7 @@ on the originating I/O loop.
 
 `MultipartWriter` accepts buffered fields, regular files and custom streamed
 parts. Regular-file chunks are read through a small shared worker pool so disk
-reads do not block the client's libuv thread. If every size is known, `apply()`
+reads do not block the client's I/O thread. If every size is known, `apply()`
 declares an exact `Content-Length`; otherwise it selects HTTP/1.1 chunked
 transfer coding.
 
@@ -522,7 +530,7 @@ auto ws = co_await chhttp::AsyncWebSocketClient::connect(
 ```
 
 All operations on a single WebSocket must be serialized by the application;
-many different WebSockets can operate concurrently on their libuv runtimes.
+many different WebSockets can operate concurrently on their I/O runtimes.
 
 ## TLS
 
@@ -582,7 +590,7 @@ redirects, and trailer fields that can alter framing, routing, authentication
 or response controls are rejected.
 
 `worker_threads` controls the pool shared by synchronous route handlers and
-automatic response compression. Network I/O runs on the server's libuv loop.
+automatic response compression. Network I/O runs on the server's I/O loop.
 
 ## Performance notes
 

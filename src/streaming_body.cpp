@@ -70,7 +70,7 @@ struct FileIoAwaiter {
   explicit FileIoAwaiter(std::function<void()> &operation) : operation(operation) {}
 
   std::function<void()> &operation;
-  uv_work_t request{};
+  io::Work request{};
   std::coroutine_handle<> continuation{};
   std::shared_ptr<detail::Runtime> runtime;
   std::exception_ptr exception{};
@@ -86,23 +86,23 @@ struct FileIoAwaiter {
   bool await_ready() const noexcept { return false; }
   bool await_suspend(std::coroutine_handle<> handle) {
     if (auto *owner = detail::current_runtime()) {
-      // A uv request keeps the loop alive until its completion callback runs,
+      // A work request keeps the loop alive until its completion callback runs,
       // including while Runtime::stop closes the general-purpose post queue.
       // The running Task owns the awaiter until that callback resumes it.
       runtime = owner->shared_from_this();
       continuation = handle;
       request.data = this;
-      const int status = uv_queue_work(runtime->loop(), &request,
-          [](uv_work_t *request) {
+      const int status = io::queue_work(runtime->loop(), &request,
+          [](io::Work *request) {
             static_cast<FileIoAwaiter *>(request->data)->execute();
-          }, [](uv_work_t *request, int) {
+          }, [](io::Work *request, int) {
             auto *awaiter = static_cast<FileIoAwaiter *>(request->data);
             auto runtime = std::move(awaiter->runtime);
             auto handle = awaiter->continuation;
             handle.resume();
           });
       if (status != 0) {
-        exception = std::make_exception_ptr(std::runtime_error(uv_strerror(status)));
+        exception = std::make_exception_ptr(std::runtime_error(io::message(status)));
         return false;
       }
     } else {
@@ -453,7 +453,7 @@ class AsyncFileSink::Impl
 public:
   struct ActionState {
     struct LoopCompletion {
-      uv_async_t handle{};
+      io::Async handle{};
       std::shared_ptr<detail::Runtime> runtime;
       std::shared_ptr<ActionState> state;
     };
@@ -466,7 +466,7 @@ public:
     void complete() {
       if (loop) {
         completed.store(true, std::memory_order_release);
-        uv_async_send(&loop->handle);
+        io::async_send(&loop->handle);
       } else {
         continuation.resume();
       }
@@ -486,11 +486,11 @@ public:
         state->loop->handle.data = state.get();
         // This referenced handle keeps shutdown waiting for queued disk work.
         // Completion resumes on the originating loop even after post() closes.
-        const auto status = uv_async_init(runtime->loop(), &state->loop->handle,
-            [](uv_async_t *handle) {
+        const auto status = io::async_init(runtime->loop(), &state->loop->handle,
+            [](io::Async *handle) {
               auto *pending = static_cast<ActionState *>(handle->data);
               if (!pending->completed.load(std::memory_order_acquire)) return;
-              uv_close(reinterpret_cast<uv_handle_t *>(handle), [](uv_handle_t *closed) {
+              io::close(reinterpret_cast<io::Handle *>(handle), [](io::Handle *closed) {
                 auto *pending = static_cast<ActionState *>(closed->data);
                 auto completed = std::move(pending->loop->state);
                 completed->continuation.resume();

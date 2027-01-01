@@ -491,7 +491,7 @@ private:
   }
 
   std::shared_ptr<detail::Connection> connection_;
-  std::unique_ptr<uv_write_t> queued_write_;
+  std::unique_ptr<io::Write> queued_write_;
   std::chrono::milliseconds timeout_;
   bool chunked_{true};
   std::atomic_bool open_{true};
@@ -751,7 +751,7 @@ public:
     {
       std::lock_guard lock(sessions_mutex);
       for (const auto &connection : sessions)
-        if (!connection->in_request_) connection->close();
+        if (!connection->activity.in_request) connection->close();
     }
     {
       std::unique_lock lock(state_mutex);
@@ -879,11 +879,11 @@ public:
     std::size_t request_count = 0;
     while (connection->open() &&
            request_count < options.keep_alive_max_requests) {
-      connection->in_request_ = false;
+      connection->activity.in_request = false;
       if (stopping) break;
       const auto timeout = request_count == 0 ? options.request_timeout
                                               : options.keep_alive_timeout;
-      if (request_count) connection->schedule_http_cleanup();
+      if (request_count) connection->schedule_idle_cleanup();
       detail::HeadInput incoming;
       // Only the cursor survives a partial read. Keep the poll result
       // local and retain just the error code for a possible rejection.
@@ -920,7 +920,7 @@ public:
           co_await reject_head(connection, header_error);
         break;
       }
-      connection->in_request_ = true;
+      connection->activity.in_request = true;
       // The parsed request is reused in place rather than moved into a second
       // object: it is only ever touched while `parsed` is alive, and a duplicate
       // would be reserved in this frame (which stays resident while the session
@@ -1097,7 +1097,7 @@ public:
           }
         }
         ++request_count;
-        connection->in_request_ = false;
+        connection->activity.in_request = false;
         if (error || !reusable) break;
       }
       ServerAccess::recycle(request.headers, spare_headers);
@@ -1422,7 +1422,7 @@ public:
     try {
       error = co_await detail::write_response_head(connection, request, response, false,
                                                    file.length, options.request_timeout);
-      std::unique_ptr<uv_write_t> pending;
+      std::unique_ptr<io::Write> pending;
       // Refill the buffer only once the preceding block has left
       // the socket queue.
       while (!error) {

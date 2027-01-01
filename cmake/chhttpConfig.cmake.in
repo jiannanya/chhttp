@@ -1,7 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(libuv CONFIG)
+find_dependency(chtcp 0.1.0 CONFIG)
 find_dependency(OpenSSL)
 if(@CHHTTP_ENABLE_COMPRESSION@)
   find_dependency(ZLIB)

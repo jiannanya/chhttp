@@ -1790,7 +1790,7 @@ Task<ErrorInfo> write_body_bytes(const std::shared_ptr<Connection> &connection,
   if constexpr (!uploading)
     deadline = std::chrono::steady_clock::now() + std::max(timeout, 1ms);
   const auto total = body.size();
-  std::unique_ptr<uv_write_t> request;
+  std::unique_ptr<io::Write> request;
   while (!body.empty()) {
     auto remaining = timeout;
     if constexpr (!uploading) {
@@ -3329,7 +3329,7 @@ private:
   std::optional<std::uint64_t> total_;
   std::chrono::milliseconds timeout_;
   ProgressHandler on_progress_;
-  std::unique_ptr<uv_write_t> queued_;
+  std::unique_ptr<io::Write> queued_;
   std::uint64_t uploaded_{0};
   ErrorInfo error_;
   std::atomic_bool open_{true};
@@ -3378,11 +3378,11 @@ HeadWrite start_head(Connection &connection, SerializedHead head, std::string_vi
   return {std::move(head), tail, probe.offset, {}};
 }
 
-// For writes known to queue on the loop, keep libuv's request in the
+// For writes known to queue on the loop, keep the write request in the
 // coroutine frame so it need not be allocated separately.
 struct QueuedMessage : WriteAwaiter {
   using WriteAwaiter::WriteAwaiter;
-  uv_write_t submission;
+  io::Write submission;
   bool await_suspend(std::coroutine_handle<> handle) {
     continuation = handle;
     owner = connection->shared_from_this();
@@ -3403,7 +3403,7 @@ ErrorInfo finish_upload(std::size_t size, const ProgressHandler &on_upload_progr
 }
 
 // The caller retains the body, and this eager coroutine keeps a short
-// HTTP head and libuv's write request in its own frame through completion.
+// HTTP head and the write request in its own frame through completion.
 template <std::size_t Capacity, class Progress = std::nullptr_t>
 Task<ErrorInfo> queue_message(Connection *connection, std::string_view head,
                               std::string_view body, std::chrono::milliseconds timeout,
@@ -3765,7 +3765,7 @@ Connection::BufferedWrite start_tls_chunk(Connection &connection, std::string_vi
 template <bool Transient>
 Task<ErrorInfo> write_stream_blocks(Connection *connection, std::string_view data,
                                     bool chunked, std::chrono::milliseconds timeout) {
-  std::unique_ptr<uv_write_t> request;
+  std::unique_ptr<io::Write> request;
   std::string suffix;
   std::chrono::steady_clock::time_point deadline;
   if (chunked) deadline = std::chrono::steady_clock::now() + std::max(timeout, 1ms);
@@ -3815,7 +3815,7 @@ Task<ErrorInfo> write_stream_blocks(Connection *connection, std::string_view dat
       const auto first = suffix.size() - data.size();
       write.data = std::string_view(suffix).substr(0, first);
       write.offset = 0;
-      write.chunk_header_size = 0;
+      write.framing.chunk_header_size = 0;
       data = std::string_view(suffix).substr(first);
     }
     write.request = std::move(request);
@@ -3853,7 +3853,7 @@ Connection::BufferedWrite BorrowedStreamSink::write_blocks(
 }
 
 void WriteAwaiter::queue_chunk() {
-  chunk_header_size = chunk_prefix(chunk_header, data.size());
+  framing.chunk_header_size = chunk_prefix(framing.chunk_header, data.size());
   offset = 0;
 }
 

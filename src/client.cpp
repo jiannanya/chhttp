@@ -231,11 +231,11 @@ ErrorInfo transfer_failure(Error code, const char *message, TransferPhase phase,
 
 struct PoolWaiter;
 
-// One libuv timer drives both deferred notifications and the earliest
+// One I/O timer drives both deferred notifications and the earliest
 // outstanding deadline. Equal deadlines retain insertion order.
 struct PoolTimer {
   using Deadlines = std::multimap<std::uint64_t, PoolWaiter *>;
-  uv_timer_t handle{};
+  io::Timer handle{};
   std::size_t users{0};
   PoolWaiter *first{nullptr};
   PoolWaiter *last{nullptr};
@@ -243,7 +243,7 @@ struct PoolTimer {
 
   void enqueue(PoolWaiter &waiter);
   void arm();
-  static void resume(uv_timer_t *handle);
+  static void resume(io::Timer *handle);
 };
 
 struct PoolWaiter {
@@ -279,17 +279,17 @@ void PoolTimer::enqueue(PoolWaiter &waiter) {
 
 void PoolTimer::arm() {
   if (first) {
-    uv_timer_start(&handle, &PoolTimer::resume, 0, 0);
+    io::timer_start(&handle, &PoolTimer::resume, 0, 0);
   } else if (!deadlines.empty()) {
     const auto when = deadlines.begin()->first;
-    const auto now = uv_now(handle.loop);
-    uv_timer_start(&handle, &PoolTimer::resume, when > now ? when - now : 0, 0);
+    const auto now = io::now(handle.loop);
+    io::timer_start(&handle, &PoolTimer::resume, when > now ? when - now : 0, 0);
   }
 }
 
-void PoolTimer::resume(uv_timer_t *handle) {
+void PoolTimer::resume(io::Timer *handle) {
   auto *batch = static_cast<PoolTimer *>(handle->data);
-  const auto now = uv_now(handle->loop);
+  const auto now = io::now(handle->loop);
   while (!batch->deadlines.empty() && batch->deadlines.begin()->first <= now) {
     const auto it = batch->deadlines.begin();
     auto *waiter = it->second;
@@ -566,7 +566,7 @@ public:
       waiter.continuation = continuation;
       waiter.runtime = owner->runtime.get();
       const bool timed = options.deadline || options.cancellation;
-      // Finish any throwing allocations before attaching a handle to libuv.
+      // Finish any throwing allocations before registering the timer.
       std::unique_ptr<PoolTimer> fresh;
       if (!owner->wakeups) fresh = std::make_unique<PoolTimer>();
       auto &queue = key ? owner->pool_waiters[*key] : owner->home_waiters;
@@ -577,11 +577,11 @@ public:
         const auto delay = options.cancellation ? 1ms : std::max(1ms,
             std::chrono::ceil<std::chrono::milliseconds>(
                 *options.deadline - std::chrono::steady_clock::now()));
-        const auto when = uv_now(owner->runtime->loop()) + static_cast<std::uint64_t>(delay.count());
+        const auto when = io::now(owner->runtime->loop()) + static_cast<std::uint64_t>(delay.count());
         waiter.expiry = timer->deadlines.emplace_hint(timer->deadlines.end(), when, &waiter);
       }
       if (fresh) {
-        waiter.init_status = uv_timer_init(owner->runtime->loop(), &fresh->handle);
+        waiter.init_status = io::timer_init(owner->runtime->loop(), &fresh->handle);
         if (waiter.init_status != 0) {
           if (queue.empty() && key) owner->pool_waiters.erase(*key);
           return false;
@@ -603,8 +603,8 @@ public:
       control.set_waiter(nullptr);
       if (--waiter.timer->users == 0) {
         owner->wakeups = nullptr;
-        uv_close(reinterpret_cast<uv_handle_t *>(&waiter.timer->handle),
-                 [](uv_handle_t *handle) { delete static_cast<PoolTimer *>(handle->data); });
+        io::close(reinterpret_cast<io::Handle *>(&waiter.timer->handle),
+                 [](io::Handle *handle) { delete static_cast<PoolTimer *>(handle->data); });
       }
       if (waiter.queued) {
         if (!key) owner->home_waiters.erase(waiter);
@@ -695,7 +695,7 @@ public:
       lease.connection = std::move(entries.back());
       entries.pop_back();
       if (lease.connection && lease.connection->open()) {
-        lease.connection->cancel_http_cleanup();
+        lease.connection->cancel_idle_cleanup();
         lease.reused = true;
         control.slot_notified = false;
         detail::add_active(active, lease.connection);
@@ -849,7 +849,7 @@ public:
           // Maintain overlap when there would be only one outstanding
           // exchange. A busy pool can amortize a full batch on the timer.
           eager = active.size() == 1;
-          lease.connection->schedule_http_cleanup();
+          lease.connection->schedule_idle_cleanup();
           entries.push_back(std::move(lease.connection));
         }
       }
@@ -1556,7 +1556,7 @@ public:
   };
   OriginPool home;
   OriginMap<OriginPool> pool;
-  // Accessed exclusively from the libuv loop.
+  // Accessed exclusively from the I/O loop.
   PoolQueue home_waiters;
   OriginMap<PoolQueue> pool_waiters;
   PoolTimer *wakeups{nullptr};

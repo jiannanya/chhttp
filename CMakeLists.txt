@@ -11,7 +11,27 @@ option(CHHTTP_ENABLE_TLS "Enable TLS through OpenSSL" ON)
 option(CHHTTP_ENABLE_COMPRESSION "Enable gzip/deflate, Brotli and Zstd" ON)
 option(CHHTTP_ENABLE_LTO "Compile the static library with link-time optimization" OFF)
 
-find_package(libuv CONFIG REQUIRED)
+# Use the exact transport revision tested with this checkout by default.
+# Offline builds can provide FETCHCONTENT_SOURCE_DIR_CHTCP or an installed package.
+option(CHHTTP_USE_SYSTEM_CHTCP "Use an installed chtcp package" OFF)
+if(NOT TARGET chtcp::chtcp)
+  if(CHHTTP_USE_SYSTEM_CHTCP)
+    find_package(chtcp 0.1.0 CONFIG REQUIRED)
+  else()
+    include(FetchContent)
+    set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
+    FetchContent_Declare(chtcp
+      GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
+      GIT_TAG c0b13278c35658773db2445b7d046258857ac373)
+    FetchContent_MakeAvailable(chtcp)
+  endif()
+endif()
+if(CHHTTP_ENABLE_TLS)
+  get_target_property(chtcp_definitions chtcp::chtcp INTERFACE_COMPILE_DEFINITIONS)
+  if(NOT "CHTCP_HAS_TLS=1" IN_LIST chtcp_definitions)
+    message(FATAL_ERROR "CHHTTP_ENABLE_TLS requires chtcp built with CHTCP_ENABLE_TLS=ON")
+  endif()
+endif()
 find_package(OpenSSL REQUIRED)
 
 if(CHHTTP_ENABLE_COMPRESSION)
@@ -43,7 +63,7 @@ target_include_directories(chhttp
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(chhttp PUBLIC
-  $<IF:$<TARGET_EXISTS:libuv::uv_a>,libuv::uv_a,libuv::uv>
+  chtcp::chtcp
   OpenSSL::Crypto
 )
 target_compile_definitions(chhttp PUBLIC CHHTTP_HAS_CRYPTO=1)

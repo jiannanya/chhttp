@@ -1,4 +1,6 @@
-// Exercise transport fallback paths with bounded socket buffers, through libuv
+namespace tcp_io = chtcp::detail::io;
+
+// Exercise transport fallback paths with bounded socket buffers
 // on all platforms. Peers deliberately do not read until a write is pending.
 struct TransportPair {
   std::shared_ptr<chhttp::detail::Runtime> runtime =
@@ -27,9 +29,9 @@ struct TransportPair {
   // Called on the loop so no TCP handle is accessed across threads.
   void limit_buffers() {
     int size = 4096;
-    CHECK(uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&sender->tcp_), &size) == 0);
+    CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&sender->tcp_), &size) == 0);
     size = 4096;
-    CHECK(uv_recv_buffer_size(reinterpret_cast<uv_handle_t *>(&receiver->tcp_), &size) == 0);
+    CHECK(tcp_io::recv_buffer_size(reinterpret_cast<tcp_io::Handle *>(&receiver->tcp_), &size) == 0);
   }
 
   ~TransportPair() {
@@ -426,8 +428,8 @@ TEST(awaited_response_prefix_survives_overlap_rejection_and_pipeline) {
     // payload prefix, without depending on how TCP splits a write.
     const auto send = [&](std::string_view data) {
       CHECK(pair.receiver->pending_read_);
-      uv_buf_t block;
-      Connection::allocate(reinterpret_cast<uv_handle_t *>(&pair.receiver->tcp_),
+      tcp_io::Buffer block;
+      Connection::allocate(reinterpret_cast<tcp_io::Handle *>(&pair.receiver->tcp_),
                            chhttp::detail::read_block_size, &block);
       CHECK(block.base && block.len >= data.size());
       std::memcpy(block.base, data.data(), data.size());
@@ -749,7 +751,7 @@ TEST(idle_request_head_preserves_socket_and_phase_timeout_errors) {
       if (phase_timeout) read_limits.header_timeout = std::chrono::milliseconds(20);
       auto head = co_await chhttp::detail::read_request_head(pair.receiver, buffer, options);
       CHECK(!head && head.error().code == chhttp::Error::timeout);
-      CHECK(head.error().system_code == UV_ETIMEDOUT);
+      CHECK(head.error().system_code == tcp_io::timed_out);
       CHECK(head.error().message == (phase_timeout ? "Response header timed out"
                                                   : "Socket read timed out"));
     };
@@ -827,10 +829,10 @@ TEST(response_read_preserves_timeout_priority_and_phase_messages) {
       // Inject both conditions in the same loop turn, independent of scheduling.
       stop = true;
       pair.receiver->finish_read(chhttp::ErrorInfo{
-          chhttp::Error::timeout, "Socket read timed out", UV_ETIMEDOUT, 7});
+          chhttp::Error::timeout, "Socket read timed out", tcp_io::timed_out, 7});
       auto result = co_await std::move(reading);
       CHECK(!result && result.error().code == chhttp::Error::timeout);
-      CHECK(result.error().message == expected && result.error().system_code == UV_ETIMEDOUT);
+      CHECK(result.error().message == expected && result.error().system_code == tcp_io::timed_out);
       CHECK(result.error().tls_code == 7 && !pair.receiver->pending_read_);
       buffer.clear();
       auto early = co_await chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
@@ -1494,7 +1496,7 @@ TEST(websocket_partial_server_frames_survive_caller_buffer_reuse) {
       CHECK(pair.sender->sole_socket());
       if (size == 524288) {
         int limit = 4096;
-        CHECK(uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&pair.sender->tcp_), &limit) == 0);
+        CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&pair.sender->tcp_), &limit) == 0);
       }
       std::string expected(size, 'x');
       for (std::size_t i = 0; i < size; ++i)
@@ -1675,7 +1677,7 @@ TEST(stream_write_can_complete_after_producer_returns) {
     response.set_stream("application/octet-stream",
         [&](chhttp::StreamWriter &writer) -> chhttp::Task<void> {
           // Exceed the synchronous write budget even on an idle socket.
-          // Leave the handler while libuv still owns the submitted buffers.
+          // Leave the handler while I/O still owns the submitted buffers.
           writing.set_value(writer.write(std::string(1024 * 1024, 'x')));
           co_return;
         });
@@ -2163,7 +2165,7 @@ TEST(queued_http_writes_preserve_fairness_busy_and_close_results) {
       CHECK(!(co_await std::move(wake)));
       co_await chhttp::detail::resume_on(pair.runtime);
       int size = 4096;
-      CHECK(uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&pair.sender->tcp_), &size) == 0);
+      CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&pair.sender->tcp_), &size) == 0);
       chhttp::Request request;
       chhttp::Response response;
       response.body.assign(131073, 'r');
@@ -2338,7 +2340,7 @@ TEST(transport_buffered_close_releases_bytes_before_resuming_owner) {
       CHECK(!pair.sender->pending_write_);
       CHECK(!pair.sender->open());
       CHECK(error.code == (close ? chhttp::Error::cancelled : chhttp::Error::timeout));
-      if (!close) CHECK(error.system_code == UV_ETIMEDOUT);
+      if (!close) CHECK(error.system_code == tcp_io::timed_out);
     };
     run().get();
   }
@@ -2545,8 +2547,8 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     auto held_record = co_await pair.sender->read(timeout);
     CHECK(held_record && held_record->view() == "held");
 
-    pair.sender->schedule_http_cleanup();
-    pair.receiver->schedule_http_cleanup();
+    pair.sender->schedule_idle_cleanup();
+    pair.receiver->schedule_idle_cleanup();
     CHECK(pair.sender->cleanup_scheduled_ && pair.receiver->cleanup_scheduled_);
 
     // Place complete records directly in the peer's input BIO to make the
@@ -2642,11 +2644,11 @@ TEST(http_idle_cleanup_releases_only_consumed_input_and_preserves_read_timeout) 
     auto &input = pair.receiver->http_input;
     input.append(std::string(24 * 1024, 'x') + "next");
     input.consume(24 * 1024);
-    pair.receiver->schedule_http_cleanup();
+    pair.receiver->schedule_idle_cleanup();
     CHECK(!pair.receiver->cleanup_scheduled_ && input.view() == "next");
     input.consume(4);
     CHECK(input.large_for_idle());
-    pair.receiver->schedule_http_cleanup();
+    pair.receiver->schedule_idle_cleanup();
     CHECK(pair.receiver->cleanup_scheduled_);
     auto reading = pair.receiver->raw_read(std::chrono::seconds(2));
     CHECK(!(co_await pair.sender->write("a", std::chrono::seconds(2))));
@@ -2655,7 +2657,7 @@ TEST(http_idle_cleanup_releases_only_consumed_input_and_preserves_read_timeout) 
     CHECK(!pair.receiver->cleanup_scheduled_);
     input.append(std::string(24 * 1024, 'y'));
     input.clear();
-    pair.receiver->schedule_http_cleanup();
+    pair.receiver->schedule_idle_cleanup();
     auto timeout = co_await pair.receiver->raw_read(std::chrono::milliseconds(450));
     CHECK(!timeout && timeout.error().code == chhttp::Error::timeout);
     CHECK(!input.large_for_idle() && input.empty());
@@ -2816,7 +2818,7 @@ TEST(transport_pending_writes_keep_timeout_and_close_semantics) {
       pair.limit_buffers();
       pair.sender->http_input.append(std::string(8192, 'x'));
       pair.sender->http_input.clear();
-      pair.sender->schedule_http_cleanup();
+      pair.sender->schedule_idle_cleanup();
       CHECK(pair.sender->cleanup_scheduled_);
       auto writing = pair.sender->write(std::string(4 * 1024 * 1024, 'x'),
                                          std::chrono::milliseconds(30));
@@ -2828,7 +2830,7 @@ TEST(transport_pending_writes_keep_timeout_and_close_semantics) {
       auto error = co_await std::move(writing);
       CHECK(error.code == (close ? chhttp::Error::cancelled : chhttp::Error::timeout));
       CHECK(error.message == (close ? "Connection closed" : "Socket write timed out"));
-      CHECK(error.system_code == (close ? 0 : UV_ETIMEDOUT));
+      CHECK(error.system_code == (close ? 0 : tcp_io::timed_out));
     };
     run().get();
     // Synchronize after the timeout callback finishes closing its TCP handle.
@@ -2843,7 +2845,7 @@ TEST(transport_immediate_writes_yield_to_loop_timers) {
     TransportPair pair;
     pair.connect();
     struct Probe {
-      uv_timer_t timer{};
+      tcp_io::Timer timer{};
       std::shared_ptr<Probe> keep;
       std::size_t writes{0};
       std::optional<std::size_t> observed;
@@ -2851,13 +2853,13 @@ TEST(transport_immediate_writes_yield_to_loop_timers) {
     auto probe = std::make_shared<Probe>();
     auto run = [&]() -> chhttp::Task<void> {
       co_await chhttp::detail::resume_on(pair.runtime);
-      CHECK(uv_timer_init(pair.runtime->loop(), &probe->timer) == 0);
+      CHECK(tcp_io::timer_init(pair.runtime->loop(), &probe->timer) == 0);
       probe->keep = probe;
       probe->timer.data = probe.get();
-      uv_timer_start(&probe->timer, [](uv_timer_t *timer) {
+      tcp_io::timer_start(&probe->timer, [](tcp_io::Timer *timer) {
         auto *state = static_cast<Probe *>(timer->data);
         state->observed = state->writes;
-        uv_close(reinterpret_cast<uv_handle_t *>(timer), [](uv_handle_t *handle) {
+        tcp_io::close(reinterpret_cast<tcp_io::Handle *>(timer), [](tcp_io::Handle *handle) {
           static_cast<Probe *>(handle->data)->keep.reset();
         });
       }, 0, 0);
