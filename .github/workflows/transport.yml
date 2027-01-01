@@ -22,24 +22,19 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Build Release with TLS and compression
+      - name: Configure Release with TLS and compression
         run: |
           set -eo pipefail
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native \
             "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
-          cmake --build build --config Release --parallel 4
+      - name: Build HTTP and its tests
+        id: build
+        run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
       - name: Run functional, stress and property suites
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Report failed assertions
-        if: failure()
-        run: |
-          log=build/Testing/Temporary/LastTest.log
-          if test -f "$log"; then
-            awk '/\[FAIL\]|tests failed|ERROR:|Assertion/ {print "::error title=chhttp::" $0}' "$log"
-          fi
       - name: Compare to the previous revision on the same runner
-        if: github.event_name == 'push'
+        if: "!cancelled() && github.event_name == 'push' && steps.build.outcome == 'success'"
         run: |
           set -eo pipefail
           mkdir previous
@@ -47,7 +42,7 @@ jobs:
           cmake -S previous -B reference -DCMAKE_BUILD_TYPE=Release \
             "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DCHHTTP_BUILD_TESTS=OFF -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
-          cmake --build reference --config Release --parallel 4 --target chhttp_benchmarks
+          cmake --build reference --config Release --parallel 4 --target chhttp_benchmarks 2>&1 | tee reference.log
           exe=chhttp_benchmarks
           if [[ "$RUNNER_OS" == Windows ]]; then exe=Release/chhttp_benchmarks.exe; fi
           python=python3
@@ -60,3 +55,14 @@ jobs:
                       /^\| Idle/ {printf "%s %s to %s ",$2,$3,$4}' comparison.txt \
             | sed 's/^/::notice title=Paired throughput and idle memory::/'
           echo
+
+      - name: Report build errors and failed assertions
+        if: failure()
+        run: |
+          for log in build.log reference.log build/Testing/Temporary/LastTest.log; do
+            if test -f "$log"; then
+              awk '/error:|error [A-Z]+[0-9]+|undefined reference|Undefined symbols|ld: |\[FAIL\]|tests failed|Assertion/ && ++n <= 5 {
+                print "::error title=chhttp::" substr($0,1,500)
+              }' "$log"
+            fi
+          done
