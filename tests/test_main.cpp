@@ -5305,8 +5305,15 @@ TEST(pool_legacy_cancel_and_connection_failure_release_waiters) {
   server.stop();
   chhttp::AsyncClient unavailable("http://127.0.0.1:" + std::to_string(port), options);
   std::vector<chhttp::Task<chhttp::ResponseResult>> requests;
+#ifdef _WIN32
+  // ConnectEx may retry even a refused loopback connection. The last waiter
+  // must have time for all eight serial refusals, including time in the pool.
+  constexpr auto batch_timeout = std::chrono::seconds(30);
+#else
+  constexpr auto batch_timeout = std::chrono::seconds(2);
+#endif
   for (int i = 0; i < 8; ++i)
-    requests.push_back(unavailable.get("/", {}, {.total_timeout = std::chrono::seconds(2)}));
+    requests.push_back(unavailable.get("/", {}, {.total_timeout = batch_timeout}));
   for (auto &request : requests) {
     auto result = request.get();
     CHECK(!result && result.error().code == chhttp::Error::connect);

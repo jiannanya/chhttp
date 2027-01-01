@@ -2000,14 +2000,17 @@ TEST(transport_gather_writes_preserve_both_ranges_under_backpressure) {
   TransportPair pair;
   pair.connect();
   constexpr auto timeout = std::chrono::seconds(10);
-  std::string payload(1024 * 1024, '\0');
+  // A loopback provider can accept a whole MiB despite the requested socket
+  // buffer size. Exceed the immediate budget to guarantee a queued gather.
+  constexpr std::size_t block_size = 16 * 1024;
+  std::string payload((chtcp::detail::write_budget + 1) * block_size, '\0');
   for (std::size_t i = 0; i < payload.size(); ++i)
     payload[i] = static_cast<char>(i % 251);
   const auto send = [&]() -> chhttp::Task<void> {
     const std::array<std::size_t, 4> splits{1, 8192, 16383, 127};
-    for (std::size_t pos = 0; pos < payload.size(); pos += 16384) {
-      const auto block = std::string_view(payload).substr(pos, 16384);
-      const auto split = splits[pos / 16384 % splits.size()];
+    for (std::size_t pos = 0; pos < payload.size(); pos += block_size) {
+      const auto block = std::string_view(payload).substr(pos, block_size);
+      const auto split = splits[pos / block_size % splits.size()];
       chhttp::detail::WriteAwaiter write{
           pair.sender.get(), block.substr(0, split), block.substr(split), timeout};
       // The stream sink checks readiness before taking its lifetime
