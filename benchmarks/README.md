@@ -270,9 +270,8 @@ throughput rose 5.1%. For a highly repetitive 32 KiB deflate payload, the
 small-block probe cost 2.5% more instructions with an awaited callback.
 These results do not imply a uniform speedup.
 
-The client uses [libuv address conversion](https://docs.libuv.org/en/v1.x/misc.html#c.uv_ip4_addr)
-for numeric IPv4 and unscoped IPv6 addresses. Hostnames and scoped
-addresses still go through the resolver.
+The client parses numeric IPv4 and unscoped IPv6 addresses directly.
+Hostnames and scoped addresses still go through the resolver.
 
 Six separate-process memory rounds measured the extra live heap and
 resident set per idle connection after a small GET, with both endpoints
@@ -1050,7 +1049,7 @@ build, median live heap growth at that point fell from 6,470 to 55 KiB and
 resident growth from 7,632 to 1,400 KiB.
 
 A queued write now keeps the owner of its byte ranges suspended until the
-libuv write callback runs. A timeout or close records the error and cancels
+transport's write callback runs. A timeout or close records the error and cancels
 the socket. Resuming at the callback lets a plain TCP upload reuse one write
 request across 64 KiB blocks, while file responses refill a single 256 KiB
 buffer. The 64 KiB upload progress cadence and the aggregate deadline for
@@ -1220,7 +1219,7 @@ heap and resident memory.
 
 The reference is the retained build from the idle connection round below.
 Both Release builds ran on an Apple M4 Max with Apple Clang 17, OpenSSL 3.6.1
-and libuv 1.52.1. Six paired runs alternated execution order using the same
+and the [earlier transport][previous-transport]. Six paired runs alternated execution order using the same
 counter object file. Values are medians for both endpoints per round trip,
 except for streams, which report per block across 2,048 blocks per response.
 
@@ -1389,7 +1388,7 @@ were repeated in `delivered-*.json` and `delivered-fragcount.log`.
 
 The reference is the retained build from the TLS streaming round below. Both
 versions ran the same benchmark driver on an Apple M4 Max with Apple Clang 17,
-OpenSSL 3.6.1 and libuv 1.52.1. Each of six rounds rotated one candidate and
+OpenSSL 3.6.1 and the [earlier transport][previous-transport]. Each of six rounds rotated one candidate and
 two reference runs. The table shows median incremental live heap per loopback
 connection, including both endpoints. The last column reports the paired
 change in the process resident memory increment. It includes memory kept by
@@ -2273,7 +2272,7 @@ Retained changes:
 
 No public interfaces, producer flush semantics, transport fairness, TLS or
 compression settings are changed. All code remains standard C++ over the
-existing portable libuv layer. No architecture-specific compiler flags are added.
+portable TCP transport. No architecture-specific compiler flags are added.
 
 ### Paired results
 
@@ -2602,14 +2601,13 @@ its paired baseline, rather than comparing absolute rates across dates.
 
 ## Implementation changes (2026-10-13)
 
-- TCP writes up to 16 KiB use libuv's portable `uv_try_write` on the owning loop. A completed
+- TCP writes up to 16 KiB tried the socket on the owning loop. A completed
   write avoids a pending-write allocation, timer and completion callback. Partial
   writes retain their original storage and queue only the remaining bytes with
-  the existing `uv_write` timeout and close handling. After 64 immediate writes,
+  the existing timeout and close handling. After 64 immediate writes,
   the next write uses the asynchronous path to let the loop service timers and
-  other work. Larger blocks go directly to `uv_write`: probing large blocks first
-  regressed buffered body transfers under socket pressure. The behavior follows
-  the [libuv stream API](https://docs.libuv.org/en/v1.x/stream.html#c.uv_try_write).
+  other work. In these runs, larger blocks went directly to the asynchronous
+  writer because probing them first slowed down transfers under socket pressure.
 - Buffered HTTP chunk-size lines are parsed from a borrowed view. Incomplete
   lines retain the incremental reader; limits, extensions and trailer validation
   apply to both paths. Views are fully consumed before buffer storage is released.
@@ -2646,8 +2644,8 @@ its paired baseline, rather than comparing absolute rates across dates.
   drained server wait for its full shutdown grace period. A repeated shutdown
   regression test races completion against the wait.
 
-Public interfaces, handler execution policy, TLS/compression options and libuv's
-Windows/Linux/macOS transport abstraction are preserved. The SSE scanner
+Public interfaces, handler execution policy, TLS/compression options and
+Windows/Linux/macOS support are preserved. The SSE scanner
 experiment was reverted because it showed no clear benefit.
 
 Installation checks also found that the installed CMake package required the
@@ -2806,3 +2804,5 @@ A separate single-run memory comparison found unchanged idle live heap
 3.54 MiB in the candidate; RSS growth was 3.61 MiB versus 3.50 MiB. These
 in-flight snapshots do not hold buffered byte counts constant and are not
 evidence of a memory reduction.
+
+[previous-transport]: https://github.com/jiannanya/chhttp/blob/5d0d8c982fbe166a134a744bcf128ee6f190cf00/benchmarks/README.md

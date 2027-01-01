@@ -2117,9 +2117,9 @@ Connection::BufferedWrite start_tls_message(
 }
 #endif
 
-class UvWebSocketChannel final : public WebSocketDataChannel {
+class TcpWebSocketChannel final : public WebSocketDataChannel {
 public:
-  UvWebSocketChannel(std::shared_ptr<Connection> connection,
+  TcpWebSocketChannel(std::shared_ptr<Connection> connection,
                      ReadBuffer buffered, bool client_side,
                      std::string protocol, std::chrono::milliseconds timeout)
       : connection_(std::move(connection)), buffer_(std::move(buffered)),
@@ -2127,7 +2127,7 @@ public:
         timeout_(timeout), runtime_(client_side_ ? connection_->runtime()
                                                 : nullptr) {}
 
-  ~UvWebSocketChannel() override {
+  ~TcpWebSocketChannel() override {
     if (client_side_ && runtime_) {
       connection_->close();
       stop_runtime(std::move(runtime_));
@@ -3383,7 +3383,7 @@ HeadWrite start_head(Connection &connection, SerializedHead head, std::string_vi
   return {std::move(head), tail, probe.offset, {}};
 }
 
-// For writes known to queue on the loop, keep the write request in the
+// For gathered messages on a shared loop, keep the write request in the
 // coroutine frame so it need not be allocated separately.
 struct QueuedMessage : WriteAwaiter {
   using WriteAwaiter::WriteAwaiter;
@@ -3415,7 +3415,7 @@ Task<ErrorInfo> queue_message(Connection *connection, std::string_view head,
                               Progress upload = nullptr) {
   std::array<char, Capacity> bytes;
   std::memcpy(bytes.data(), head.data(), head.size());
-  QueuedMessage write{connection, {bytes.data(), head.size()}, body, timeout, 0};
+  QueuedMessage write{connection, {bytes.data(), head.size()}, body, timeout};
   if constexpr (std::is_same_v<Progress, std::nullptr_t>) {
     co_return co_await write;
   } else {
@@ -3986,7 +3986,7 @@ std::shared_ptr<WebSocket::Channel> make_websocket_channel(
     std::shared_ptr<Connection> connection, ReadBuffer buffered,
     bool client_side, std::string subprotocol,
     std::chrono::milliseconds timeout) {
-  return std::make_shared<UvWebSocketChannel>(
+  return std::make_shared<TcpWebSocketChannel>(
       std::move(connection), std::move(buffered), client_side,
       std::move(subprotocol), timeout);
 }

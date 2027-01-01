@@ -2040,7 +2040,7 @@ TEST(transport_gather_writes_preserve_both_ranges_under_backpressure) {
 
 // Exercise both HTTP serializers after they have returned to their caller.
 // A queued write must keep the generated head alive through the last byte.
-chhttp::Task<void> check_http_writes(TransportPair &pair) {
+chhttp::Task<void> check_http_writes(TransportPair &pair, bool force_queue = true) {
   constexpr auto timeout = std::chrono::seconds(5);
   const auto receive = [&](std::string expected) -> chhttp::Task<void> {
     std::string bytes;
@@ -2071,7 +2071,8 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
   chhttp::Request peer;
   peer.method = request.method;
   chhttp::Response response;
-  for (auto size : {0u, 4u, 400u, 512u, 1023u, 1024u, 16384u, 49152u, 65536u, 65537u, 131073u}) {
+  for (auto size : {0u, 4u, 400u, 512u, 1023u, 1024u, 16384u, 24576u, 49152u,
+                    65536u, 65537u, 131073u}) {
     const std::string pad(size == 400 ? 1024 : size == 49152 ? 18000 : 1, 'p');
     request.headers.set("X-Pad", pad);
     request.body.assign(size, 'b');
@@ -2079,14 +2080,14 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
     response.body = request.body;
     const auto length = "Content-Length: " + std::to_string(size) + "\r\n";
     unsigned callbacks = 0;
-    pair.sender->immediate_writes_ = 64;
+    pair.sender->immediate_writes_ = force_queue ? 64 : 0;
     auto upload = chhttp::detail::write_request(
         pair.sender, request, "/wire", timeout, [&](const chhttp::TransferProgress &progress) {
           CHECK(progress.total == size && progress.transferred <= size);
           ++callbacks;
           return progress.transferred < size;
         });
-    CHECK(pair.sender->pending_write_);
+    if (force_queue) CHECK(pair.sender->pending_write_);
     co_await receive("POST /wire HTTP/1.1\r\n" + length + "X-Pad: " + pad +
                      "\r\nConnection: keep-alive\r\nUser-Agent: chhttp/0.4\r\n\r\n" + request.body);
     const auto error = co_await std::move(upload);
@@ -2097,9 +2098,9 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
             error.transfer->uploaded == size);
     } else CHECK(!error && callbacks == 0);
 
-    pair.sender->immediate_writes_ = 64;
+    pair.sender->immediate_writes_ = force_queue ? 64 : 0;
     auto download = chhttp::detail::write_response(pair.sender, peer, response, timeout);
-    CHECK(pair.sender->pending_write_);
+    if (force_queue) CHECK(pair.sender->pending_write_);
     co_await receive("HTTP/1.1 200 OK\r\nServer: chhttp/0.4\r\nConnection: keep-alive\r\n" +
                      length + "\r\n" + response.body);
     CHECK(!(co_await std::move(download)));
@@ -2202,6 +2203,9 @@ TEST(http_writes_keep_queued_headers_body_and_progress_intact) {
     co_await chhttp::detail::resume_on(pair.runtime);
     pair.limit_buffers();
     co_await check_http_writes(pair);
+    // Allow the first gathered write to reach the socket. The small buffers
+    // also exercise resuming a short write in the middle of the body.
+    co_await check_http_writes(pair, false);
     chhttp::detail::OutgoingRequest request;
     constexpr auto timeout = std::chrono::seconds(5);
     request.headers.add("Transfer-Encoding", "bad\r\nvalue");
@@ -2423,9 +2427,15 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     CHECK(!pair.receiver->set_no_delay(true));
     CHECK(!pair.sender->enable_tls(server_context.get(), true));
     CHECK(!pair.receiver->enable_tls(client_context.get(), false, "127.0.0.1"));
+    const auto server_mode = SSL_get_mode(pair.sender->ssl_);
+    SSL_set_mode(pair.receiver->ssl_, SSL_MODE_RELEASE_BUFFERS);
+    const auto client_mode = SSL_get_mode(pair.receiver->ssl_);
     auto server_handshake = pair.sender->handshake(timeout);
     CHECK(!(co_await pair.receiver->handshake(timeout)));
     CHECK(!(co_await std::move(server_handshake)));
+    CHECK(SSL_get_mode(pair.sender->ssl_) == server_mode);
+    CHECK(SSL_get_mode(pair.receiver->ssl_) == client_mode);
+    SSL_clear_mode(pair.receiver->ssl_, SSL_MODE_RELEASE_BUFFERS);
     pair.limit_buffers();
     const auto send_records = [&]() -> chhttp::Task<void> {
       for (std::size_t position = 0; position < payload.size(); position += 4096) {
