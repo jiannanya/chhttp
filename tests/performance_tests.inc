@@ -29,9 +29,9 @@ struct TransportPair {
   // Called on the loop so no TCP handle is accessed across threads.
   void limit_buffers() {
     int size = 4096;
-    CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&sender->tcp_), &size) == 0);
+    CHECK(tcp_io::send_buffer_size(tcp_io::handle(&sender->tcp_), &size) == 0);
     size = 4096;
-    CHECK(tcp_io::recv_buffer_size(reinterpret_cast<tcp_io::Handle *>(&receiver->tcp_), &size) == 0);
+    CHECK(tcp_io::recv_buffer_size(tcp_io::handle(&receiver->tcp_), &size) == 0);
   }
 
   ~TransportPair() {
@@ -429,7 +429,7 @@ TEST(awaited_response_prefix_survives_overlap_rejection_and_pipeline) {
     const auto send = [&](std::string_view data) {
       CHECK(pair.receiver->pending_read_);
       tcp_io::Buffer block;
-      Connection::allocate(reinterpret_cast<tcp_io::Handle *>(&pair.receiver->tcp_),
+      Connection::allocate(tcp_io::handle(&pair.receiver->tcp_),
                            chhttp::detail::read_block_size, &block);
       CHECK(block.base && block.len >= data.size());
       std::memcpy(block.base, data.data(), data.size());
@@ -1496,7 +1496,7 @@ TEST(websocket_partial_server_frames_survive_caller_buffer_reuse) {
       CHECK(pair.sender->sole_socket());
       if (size == 524288) {
         int limit = 4096;
-        CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&pair.sender->tcp_), &limit) == 0);
+        CHECK(tcp_io::send_buffer_size(tcp_io::handle(&pair.sender->tcp_), &limit) == 0);
       }
       std::string expected(size, 'x');
       for (std::size_t i = 0; i < size; ++i)
@@ -1931,7 +1931,7 @@ chhttp::Task<chhttp::ErrorInfo> write_transport_chunks(
   co_return chhttp::ErrorInfo{};
 }
 
-TEST(transport_partial_writes_preserve_bytes_and_reject_concurrent_writers) {
+TEST(stress_transport_partial_writes_preserve_bytes_and_reject_concurrent_writers) {
   TransportPair pair;
   pair.connect();
   std::string payload(4 * 1024 * 1024, '\0');
@@ -2165,7 +2165,7 @@ TEST(queued_http_writes_preserve_fairness_busy_and_close_results) {
       CHECK(!(co_await std::move(wake)));
       co_await chhttp::detail::resume_on(pair.runtime);
       int size = 4096;
-      CHECK(tcp_io::send_buffer_size(reinterpret_cast<tcp_io::Handle *>(&pair.sender->tcp_), &size) == 0);
+      CHECK(tcp_io::send_buffer_size(tcp_io::handle(&pair.sender->tcp_), &size) == 0);
       chhttp::Request request;
       chhttp::Response response;
       response.body.assign(131073, 'r');
@@ -2859,7 +2859,7 @@ TEST(transport_immediate_writes_yield_to_loop_timers) {
       tcp_io::timer_start(&probe->timer, [](tcp_io::Timer *timer) {
         auto *state = static_cast<Probe *>(timer->data);
         state->observed = state->writes;
-        tcp_io::close(reinterpret_cast<tcp_io::Handle *>(timer), [](tcp_io::Handle *handle) {
+        tcp_io::close(tcp_io::handle(timer), [](tcp_io::Handle *handle) {
           static_cast<Probe *>(handle->data)->keep.reset();
         });
       }, 0, 0);

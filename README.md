@@ -6,10 +6,10 @@ long-running services. Its synchronous and asynchronous APIs share one
 `Task<T>` C++20 coroutine type, while `Client` is a blocking adapter over
 `AsyncClient`.
 
-The implementation is not header-only. On Windows libuv uses IOCP, on Linux it
-uses epoll and on macOS/BSD it uses kqueue. A connection is a small state
-machine and coroutine rather than a dedicated thread, so idle SSE and
-WebSocket connections do not consume an operating-system thread.
+The default chtcp backend uses libuv with IOCP on Windows, epoll on Linux
+and kqueue on macOS/BSD. An optional native backend calls epoll or kqueue
+directly. Connections share an event loop, so idle SSE and WebSocket
+connections do not need a dedicated operating-system thread.
 
 The HTTP/1.x protocol layer is implemented by chhttp itself. It includes the
 incremental request/response parser, serializer, message framing, Chunked and
@@ -75,6 +75,12 @@ to a local checkout of the pinned revision. For a separately installed
 package, set `-DCHHTTP_USE_SYSTEM_CHTCP=ON` and add its prefix to
 `CMAKE_PREFIX_PATH`. Build that package with `-DCHTCP_ENABLE_TLS=ON`
 when enabling TLS in chhttp.
+
+To build without libuv on Linux or macOS, pass `-DCHTCP_BACKEND=native`
+to CMake in a fresh build directory. The default remains
+`-DCHTCP_BACKEND=libuv`. When using an installed chtcp package (0.2.x),
+choose the backend when building that package. Both backends expose
+the same chhttp API and support TLS and compression.
 
 The checked-in manifest pins dependency resolution to vcpkg. On the configured
 Windows environment:

@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
+# The vcpkg toolchain resolves manifest features during project().
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CHTCP_BACKEND STREQUAL "native"
+   AND NOT DEFINED VCPKG_MANIFEST_NO_DEFAULT_FEATURES)
+  set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
+endif()
 project(chhttp VERSION 0.4.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
@@ -16,13 +21,13 @@ option(CHHTTP_ENABLE_LTO "Compile the static library with link-time optimization
 option(CHHTTP_USE_SYSTEM_CHTCP "Use an installed chtcp package" OFF)
 if(NOT TARGET chtcp::chtcp)
   if(CHHTTP_USE_SYSTEM_CHTCP)
-    find_package(chtcp 0.1.0 CONFIG REQUIRED)
+    find_package(chtcp 0.2.0 CONFIG REQUIRED)
   else()
     include(FetchContent)
     set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
     FetchContent_Declare(chtcp
       GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
-      GIT_TAG c0b13278c35658773db2445b7d046258857ac373)
+      GIT_TAG 6f8a81d4635ed80c6101981d655b88286d72fd35)
     FetchContent_MakeAvailable(chtcp)
   endif()
 endif()

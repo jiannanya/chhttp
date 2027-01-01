@@ -490,7 +490,7 @@ public:
             [](io::Async *handle) {
               auto *pending = static_cast<ActionState *>(handle->data);
               if (!pending->completed.load(std::memory_order_acquire)) return;
-              io::close(reinterpret_cast<io::Handle *>(handle), [](io::Handle *closed) {
+              io::close(io::handle(handle), [](io::Handle *closed) {
                 auto *pending = static_cast<ActionState *>(closed->data);
                 auto completed = std::move(pending->loop->state);
                 completed->continuation.resume();

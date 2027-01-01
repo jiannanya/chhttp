@@ -603,7 +603,7 @@ public:
       control.set_waiter(nullptr);
       if (--waiter.timer->users == 0) {
         owner->wakeups = nullptr;
-        io::close(reinterpret_cast<io::Handle *>(&waiter.timer->handle),
+        io::close(io::handle(&waiter.timer->handle),
                  [](io::Handle *handle) { delete static_cast<PoolTimer *>(handle->data); });
       }
       if (waiter.queued) {

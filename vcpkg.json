@@ -5,10 +5,16 @@
   "builtin-baseline": "a2b75031b909a2d6b051725c3909230c72d4bd4a",
   "description": "A C++20 asynchronous HTTP/HTTPS, SSE and WebSocket library",
   "dependencies": [
-    "libuv",
     "openssl",
     "zlib",
     "brotli",
     "zstd"
-  ]
+  ],
+  "default-features": ["libuv"],
+  "features": {
+    "libuv": {
+      "description": "Build with the libuv event loop",
+      "dependencies": ["libuv"]
+    }
+  }
 }
