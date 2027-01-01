@@ -85,6 +85,27 @@ int main(int argc, char **argv) try {
     });
     co_return;
   });
+  server.post_stream("/upload", [&](auto &, auto &body, auto &response) -> chhttp::Task<void> {
+    std::size_t offset = 0;
+    const auto error = co_await body.consume([&](std::string_view data) {
+      if (data != std::string_view(streamed).substr(offset, data.size())) return false;
+      offset += data.size();
+      return true;
+    });
+    response.status = !error && offset == streamed.size() ? 204 : 400;
+  });
+  server.post_stream("/multipart", [&](auto &request, auto &body, auto &response) -> chhttp::Task<void> {
+    std::size_t offset = 0;
+    chhttp::MultipartCallbacks callbacks;
+    callbacks.on_part_data = [&](std::string_view data) -> chhttp::Task<bool> {
+      if (data != std::string_view(payload).substr(offset, data.size())) co_return false;
+      offset += data.size();
+      co_return true;
+    };
+    const auto error = co_await chhttp::consume_multipart(
+        body, request.get_header("Content-Type"), std::move(callbacks));
+    response.status = !error && offset == payload.size() ? 204 : 400;
+  });
   server.websocket("/echo", [](const auto &, auto &socket) -> chhttp::Task<void> {
     while (auto message = co_await socket.read()) {
       if (!(co_await socket.send_text(message->data))) break;
@@ -137,6 +158,24 @@ int main(int argc, char **argv) try {
     auto result = client.get("/stream");
     require(result && result->status == 200 && result->body == streamed);
   }, blocks);
+  for (bool fixed : {false, true}) {
+    measure(fixed ? "Fixed upload 64 B" : "Chunked upload 64 B", 30, [&] {
+      chhttp::Request request;
+      request.method = "POST";
+      request.target = "/upload";
+      request.set_stream_body([&](auto &writer) -> chhttp::Task<void> {
+        for (unsigned i = 0; i < blocks; ++i) require(co_await writer.write(block));
+      }, fixed ? std::optional<std::uint64_t>(streamed.size()) : std::nullopt);
+      auto result = client.request(std::move(request));
+      require(result && result->status == 204);
+    }, blocks);
+  }
+  const auto [type, wire] = chhttp::make_multipart(
+      {{.name = "file", .filename = "input.bin", .content = payload}}, "chhttp-allocations");
+  measure("Multipart upload 512 KiB", 150, [&] {
+    auto result = client.post("/multipart", wire, type);
+    require(result && result->status == 204);
+  });
   auto socket = chhttp::AsyncWebSocketClient::connect(
       (tls ? "wss://" : "ws://") + host + "/echo", {}, client_options).get();
   require(socket.has_value());

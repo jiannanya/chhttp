@@ -195,11 +195,6 @@ bool idempotent_method(std::string_view method) {
          detail::iequals(method, "OPTIONS");
 }
 
-bool redirect_status(int status) {
-  return status == 301 || status == 302 || status == 303 || status == 307 ||
-         status == 308;
-}
-
 TransferPhase connection_phase(const ErrorInfo &error) noexcept {
   switch (error.code) {
   case Error::resolve:
@@ -341,82 +336,6 @@ struct PoolQueue {
   }
 };
 
-class RequestControl
-    : public std::enable_shared_from_this<RequestControl> {
-public:
-  // Membership in AsyncClient::Impl's list of live requests. The links live
-  // inside the block that is already allocated for every request, so
-  // registration costs no second node allocation; they are only ever touched
-  // while Impl::mutex is held, and a request unlinks itself before it can be
-  // destroyed.
-  RequestControl *link_prev{nullptr};
-  RequestControl *link_next{nullptr};
-  // Installed at registration, before cancellation can be requested.
-  // The operation, the stop registration or the cancel traversal keeps
-  // the client alive until the caller has finished with the lock.
-  std::mutex *guard{};
-
-  void bind(const std::shared_ptr<detail::Connection> &connection) {
-    bool close = false;
-    {
-      std::lock_guard lock(*guard);
-      close = bind_locked(connection);
-    }
-    if (close) connection->close();
-  }
-
-  bool bind_locked(const std::shared_ptr<detail::Connection> &connection) {
-    connection_ = connection;
-    return cancelled();
-  }
-
-  // Only the loop binds connections. Retries and redirects release
-  // their lease before looking up the next one.
-  void unbind_locked() { connection_.reset(); }
-  void unbind() {
-    std::lock_guard lock(*guard);
-    unbind_locked();
-  }
-
-  void cancel() {
-    cancelled_.store(true, std::memory_order_release);
-    std::shared_ptr<detail::Connection> connection;
-    std::shared_ptr<detail::Runtime> runtime;
-    {
-      std::lock_guard lock(*guard);
-      connection = connection_.lock();
-      if (waiter_) runtime = waiter_->runtime->shared_from_this();
-    }
-    if (connection) connection->close();
-    // Never post the wait node itself. It may have resumed and gone away
-    // by the time the loop processes a cross-thread cancellation.
-    if (runtime) runtime->post([weak = weak_from_this()] {
-      if (auto control = weak.lock(); control && control->waiter_)
-        control->waiter_->notify();
-    });
-  }
-
-  void set_waiter(PoolWaiter *waiter) {
-    std::lock_guard lock(*guard);
-    waiter_ = waiter;
-    if (waiter && cancelled_.load(std::memory_order_acquire)) waiter->notify();
-  }
-
-  [[nodiscard]] bool cancelled() const noexcept {
-    return cancelled_.load(std::memory_order_acquire);
-  }
-
-  // A notification belongs to the current hop until its slot is used
-  // or handed on. Redirects only change the key after releasing that slot.
-  std::string key;
-  bool slot_notified{};
-
-private:
-  std::weak_ptr<detail::Connection> connection_;
-  PoolWaiter *waiter_{nullptr};
-  std::atomic_bool cancelled_{false};
-};
-
 std::optional<std::chrono::steady_clock::time_point>
 effective_deadline(const RequestOptions &options) {
   auto result = options.deadline;
@@ -467,6 +386,79 @@ public:
     bool reused{false};
   };
 
+  class RequestControl
+      : public std::enable_shared_from_this<RequestControl> {
+  public:
+    // Membership in AsyncClient::Impl's list of live requests. The links live
+    // inside the block that is already allocated for every request, so
+    // registration costs no second node allocation; they are only ever touched
+    // while Impl::mutex is held, and a request unlinks itself before it can be
+    // destroyed.
+    RequestControl *link_prev{nullptr};
+    RequestControl *link_next{nullptr};
+    // A pinned control remains usable by a concurrent cancellation after
+    // the request has released its inputs and unlinked itself.
+    std::shared_ptr<Impl> owner;
+
+    void bind(const std::shared_ptr<detail::Connection> &connection) {
+      bool close = false;
+      {
+        std::lock_guard lock(owner->mutex);
+        close = bind_locked(connection);
+      }
+      if (close) connection->close();
+    }
+
+    bool bind_locked(const std::shared_ptr<detail::Connection> &connection) {
+      connection_ = connection;
+      return cancelled();
+    }
+
+    // Only the loop binds connections. Retries and redirects release
+    // their lease before looking up the next one.
+    void unbind_locked() { connection_.reset(); }
+    void unbind() {
+      std::lock_guard lock(owner->mutex);
+      unbind_locked();
+    }
+
+    void cancel() {
+      cancelled_.store(true, std::memory_order_release);
+      std::shared_ptr<detail::Connection> connection;
+      std::shared_ptr<detail::Runtime> runtime;
+      {
+        std::lock_guard lock(owner->mutex);
+        connection = connection_.lock();
+        if (waiter_) runtime = waiter_->runtime->shared_from_this();
+      }
+      if (connection) connection->close();
+      // Never post the wait node itself. It may have resumed and gone away
+      // by the time the loop processes a cross-thread cancellation.
+      if (runtime) runtime->post([weak = weak_from_this()] {
+        if (auto control = weak.lock(); control && control->waiter_)
+          control->waiter_->notify();
+      });
+    }
+
+    void set_waiter(PoolWaiter *waiter) {
+      std::lock_guard lock(owner->mutex);
+      waiter_ = waiter;
+      if (waiter && cancelled_.load(std::memory_order_acquire)) waiter->notify();
+    }
+
+    [[nodiscard]] bool cancelled() const noexcept {
+      return cancelled_.load(std::memory_order_acquire);
+    }
+
+    // The current hop must use its notification or hand it on.
+    bool slot_notified{};
+
+  private:
+    std::atomic_bool cancelled_{false};
+    std::weak_ptr<detail::Connection> connection_;
+    PoolWaiter *waiter_{nullptr};
+  };
+
   struct CancelRequest {
     std::weak_ptr<RequestControl> control;
     void operator()() const {
@@ -474,16 +466,15 @@ public:
     }
   };
 
+  using Consumer = detail::HttpReadOptions::Consumer;
   struct Callbacks {
-    explicit Callbacks(RequestOptions &&options)
+    Callbacks() = default;
+    explicit Callbacks(RequestOptions &options)
         : on_response_head(std::move(options.on_response_head)),
-          on_data(std::move(options.on_data)), on_data_async(std::move(options.on_data_async)),
           on_upload_progress(std::move(options.on_upload_progress)),
-          progress{std::move(options.on_download_progress), std::move(options.on_progress)} {}
+          progress(options) {}
 
     decltype(RequestOptions::on_response_head) on_response_head;
-    BodyConsumer on_data;
-    AsyncBodyConsumer on_data_async;
     ProgressHandler on_upload_progress;
     detail::DownloadProgress progress;
   };
@@ -518,7 +509,8 @@ public:
 
   struct Settings {
     const Limits *limits{};
-    std::optional<Callbacks> *extra{};
+    Consumer *consumer{};
+    Callbacks *extra{};
     std::optional<std::chrono::steady_clock::time_point> deadline;
     std::shared_ptr<std::atomic_bool> cancellation;
     StopWatch *watch{};
@@ -528,25 +520,43 @@ public:
 
     bool stop_requested() const { return watch && watch->token.stop_requested(); }
 
-    const Callbacks *callbacks() const { return extra ? &**extra : nullptr; }
-    detail::HttpReadOptions::Consumer consumer() const {
-      if (const auto *cb = callbacks()) {
-        if (cb->on_data) return cb->on_data;
-        if (cb->on_data_async) return cb->on_data_async;
-      }
-      return {};
+    void attach_consumer(detail::HttpReadOptions &read, int status) const {
+      if (!consumer || !consumer->index()) return;
+      // Keep a fresh copy for each redirect and authentication challenge.
+      // A final response can take even a large capture without copying it.
+      if (detail::may_replay_request(status)) read.on_data = *consumer;
+      else read.on_data = std::move(*consumer);
     }
   };
 
-  static bool needs_callbacks(const RequestOptions &options) {
-    return options.on_response_head || options.on_data || options.on_data_async ||
-           options.on_upload_progress || options.on_download_progress ||
-           options.on_progress;
+  static bool needs_extra_callbacks(const RequestOptions &options) {
+    return options.on_response_head || options.on_upload_progress ||
+           options.on_download_progress || options.on_progress;
   }
+
+  // A null key uses the client's home pool. Borrow the other keys from
+  // the current hop's URL. Only a newly inserted map entry copies a host.
+  using PoolKey = const detail::UrlOrigin *;
+
+  struct OriginHash {
+    std::size_t operator()(const detail::UrlOrigin &origin) const noexcept {
+      const auto scheme = static_cast<unsigned>(origin.secure) |
+                          (static_cast<unsigned>(origin.websocket) << 1);
+      return std::hash<std::string>{}(origin.host) ^
+             ((static_cast<std::size_t>(origin.port) << 2) | scheme);
+    }
+  };
+  struct OriginEqual {
+    bool operator()(const detail::UrlOrigin &a, const detail::UrlOrigin &b) const noexcept {
+      return a.same_origin(b);
+    }
+  };
+  template <class T>
+  using OriginMap = std::unordered_map<detail::UrlOrigin, T, OriginHash, OriginEqual>;
 
   struct PoolAwaiter {
     Impl *owner;
-    const std::string &key;
+    PoolKey key;
     RequestControl &control;
     const Settings &options;
     PoolWaiter waiter{};
@@ -559,7 +569,7 @@ public:
       // Finish any throwing allocations before attaching a handle to libuv.
       std::unique_ptr<PoolTimer> fresh;
       if (!owner->wakeups) fresh = std::make_unique<PoolTimer>();
-      auto &queue = key.empty() ? owner->home_waiters : owner->pool_waiters[key];
+      auto &queue = key ? owner->pool_waiters[*key] : owner->home_waiters;
       auto *timer = fresh ? fresh.get() : owner->wakeups;
       waiter.timer = timer;
       waiter.expiry = timer->deadlines.end();
@@ -573,7 +583,7 @@ public:
       if (fresh) {
         waiter.init_status = uv_timer_init(owner->runtime->loop(), &fresh->handle);
         if (waiter.init_status != 0) {
-          if (queue.empty() && !key.empty()) owner->pool_waiters.erase(key);
+          if (queue.empty() && key) owner->pool_waiters.erase(*key);
           return false;
         }
         fresh->handle.data = fresh.get();
@@ -597,9 +607,9 @@ public:
                  [](uv_handle_t *handle) { delete static_cast<PoolTimer *>(handle->data); });
       }
       if (waiter.queued) {
-        if (key.empty()) owner->home_waiters.erase(waiter);
+        if (!key) owner->home_waiters.erase(waiter);
         else {
-          const auto found = owner->pool_waiters.find(key);
+          const auto found = owner->pool_waiters.find(*key);
           found->second.erase(waiter);
           if (found->second.empty()) owner->pool_waiters.erase(found);
         }
@@ -626,21 +636,21 @@ public:
     }
   }
 
-  void wake_pool_waiter(const std::string &key, bool eager = false) {
-    if (key.empty()) return wake_first(home_waiters, eager);
-    const auto found = pool_waiters.find(key);
+  void wake_pool_waiter(PoolKey key, bool eager = false) {
+    if (!key) return wake_first(home_waiters, eager);
+    const auto found = pool_waiters.find(*key);
     if (found == pool_waiters.end()) return;
     wake_first(found->second, eager);
     if (found->second.empty()) pool_waiters.erase(found);
   }
 
-  void release_slot(const std::string &key) {
+  void release_slot(PoolKey key) {
     {
       std::lock_guard lock(mutex);
-      if (key.empty()) {
+      if (!key) {
         if (home.count != 0 && --home.count == 0) home = {};
       } else {
-        const auto found = pool.find(key);
+        const auto found = pool.find(*key);
         if (found != pool.end() && found->second.count != 0 && --found->second.count == 0)
           pool.erase(found);
       }
@@ -671,20 +681,14 @@ public:
     detail::stop_runtime(std::move(runtime));
   }
 
-  std::string pool_key(const detail::ParsedUrl &url) const {
-    // Only alternate origins need an owning key.
-    if (url.same_origin(*base_url)) return {};
-    return url.origin();
-  }
-
   enum class Acquisition { reused, reserved, wait };
 
   // Check and reserve under the same lock. A reused lease needs none of
   // the coroutine storage for DNS, proxy negotiation or TLS setup.
-  Acquisition try_acquire(const std::string &key, RequestControl &control,
+  Acquisition try_acquire(PoolKey key, RequestControl &control,
                           Lease &lease) {
     std::lock_guard lock(mutex);
-    auto &origin = key.empty() ? home : pool[key];
+    auto &origin = key ? pool[*key] : home;
     auto &entries = origin.idle;
     auto &count = origin.count;
     while (!entries.empty()) {
@@ -710,7 +714,7 @@ public:
   }
 
   Task<Result<Lease>> open_reserved(
-      const detail::ParsedUrl &url, const std::string &key,
+      const detail::ParsedUrl &url, PoolKey key,
       RequestControl &control,
       const Settings &request_options) {
     const auto cancelled = [&] {
@@ -831,7 +835,7 @@ public:
   }
 
   void release(Lease &&held, RequestControl &control,
-               const std::string &key, bool reusable = false) {
+               PoolKey key, bool reusable = false) {
     // Move here so each call site only passes a reference from the coroutine.
     auto lease = std::move(held);
     bool eager = false;
@@ -840,7 +844,7 @@ public:
       control.unbind_locked();
       detail::remove_active(active, *lease.connection);
       if (reusable && options.keep_alive && lease.connection->open()) {
-        auto &entries = (key.empty() ? home : pool[key]).idle;
+        auto &entries = (key ? pool[*key] : home).idle;
         if (entries.size() < options.connection_pool_size) {
           // Maintain overlap when there would be only one outstanding
           // exchange. A busy pool can amortize a full batch on the timer.
@@ -856,6 +860,19 @@ public:
     } else {
       wake_pool_waiter(key, eager);
     }
+  }
+
+  // The regular merge keeps only the first value of each default field
+  // and always replaces Host. Borrow only a set already in that form.
+  bool unique_defaults() const {
+    const auto &fields = options.default_headers;
+    if (fields.size() > detail::DefaultRequestHeaders::merge_limit ||
+        fields.contains("Host")) return false;
+    for (auto field = fields.begin(); field != fields.end(); ++field) {
+      for (auto it = fields.begin(); it != field; ++it)
+        if (detail::iequals(it->first, field->first)) return false;
+    }
+    return true;
   }
 
   void prepare_request(const detail::ParsedUrl &url, detail::OutgoingRequest &request,
@@ -911,10 +928,10 @@ public:
       std::chrono::milliseconds timeout, bool auto_decompress, bool redirected,
       std::uint64_t &uploaded) {
     ProgressHandler upload_progress;
-    if (request.body_stream || !request.body.empty()) {
+    if (request.stream || !request.body.empty()) {
       upload_progress = [&](const TransferProgress &progress) {
         uploaded = progress.transferred;
-        const auto *cb = request_options.callbacks();
+        const auto *cb = request_options.extra;
         return !cb || !cb->on_upload_progress || cb->on_upload_progress(progress);
       };
     }
@@ -924,9 +941,11 @@ public:
       proxy_target = url.origin() + url.target;
       wire_target = proxy_target;
     }
+    const detail::DefaultRequestHeaders generated{
+        (generate_headers || request.inherit_headers) ? &url : nullptr,
+        auto_decompress, redirected, request.inherit_headers ? &options.default_headers : nullptr};
     return detail::write_request(
-        connection, request, wire_target, timeout, std::move(upload_progress),
-        {request.headers.empty() ? &url : nullptr, auto_decompress, redirected});
+        connection, request, wire_target, timeout, std::move(upload_progress), generated);
   }
 
   // Parsing a challenge or redirect is synchronous. Keep these temporary
@@ -963,8 +982,7 @@ public:
          detail::iequals(request.method, "POST"))) {
       request.method = "GET";
       std::string{}.swap(request.body);
-      request.body_stream = {};
-      request.body_stream_length.reset();
+      request.clear_stream();
       request.headers.erase("Content-Type");
       request.headers.erase("Content-Length");
       request.headers.erase("Transfer-Encoding");
@@ -976,7 +994,6 @@ public:
   }
 
   struct RequestInput {
-    std::shared_ptr<Impl> owner;
     detail::OutgoingRequest request;
     detail::ParsedUrl url;
     Settings options;
@@ -985,10 +1002,9 @@ public:
         : request{.method = std::move(input.method),
                   .version = input.version,
                   .keep_alive = input.keep_alive,
+                  .count_upload_only = !settings.on_upload_progress,
                   .headers = std::move(input.headers),
-                  .body = std::move(input.body),
-                  .body_stream = std::move(input.body_stream),
-                  .body_stream_length = input.body_stream_length},
+                  .body = std::move(input.body)},
           url{.target = std::move(input.target)}, options(settings) {}
 
     RequestInput(RequestOptions &settings,
@@ -1010,6 +1026,10 @@ public:
     explicit Operation(const ClientOptions &, RequestOptions &settings, Args &&...args)
         : input(std::in_place, settings, std::forward<Args>(args)...) {}
     std::optional<RequestInput> input;
+
+    PoolKey key() const {
+      return input->url.same_origin(*owner->base_url) ? nullptr : &input->url;
+    }
   };
 
   struct LimitedOperation : Operation {
@@ -1032,17 +1052,42 @@ public:
     }
   };
 
+  // Most streaming requests only supply a body consumer. Store it apart
+  // from the optional response head and transfer progress handlers.
+  template <class Base> struct WithConsumer : Base {
+    Consumer consumer;
+    template <class... Args>
+    WithConsumer(const ClientOptions &client, RequestOptions &settings, Args &&...args)
+        : Base(client, settings, std::forward<Args>(args)...) {
+      if (settings.on_data) consumer = std::move(settings.on_data);
+      else if (settings.on_data_async) consumer = std::move(settings.on_data_async);
+      this->input->options.consumer = &consumer;
+    }
+  };
+
   template <class Base> struct WithCallbacks : Base {
-    std::optional<Callbacks> callbacks;
+    Callbacks callbacks;
     template <class... Args>
     explicit WithCallbacks(const ClientOptions &client, RequestOptions &settings,
-                                 Args &&...args)
+                           Args &&...args)
         : Base(client, settings, std::forward<Args>(args)...),
-          callbacks(std::in_place, std::move(settings)) {
+          callbacks(settings) {
       this->input->options.extra = &callbacks;
     }
   };
-  using ConfiguredOperation = WithCallbacks<WithStop<LimitedOperation>>;
+
+  // Keep producer storage in the same allocation as the operation without
+  // reserving a function and a length in every GET and buffered upload.
+  template <class Base> struct WithStream : Base {
+    detail::OutgoingRequest::Stream stream;
+    WithStream(const ClientOptions &client, RequestOptions &settings, Request &&request)
+        : Base(client, settings, std::move(request)),
+          stream{std::move(request.body_stream), request.body_stream_length} {
+      if (stream.produce) this->input->request.stream = &stream;
+    }
+  };
+  using ConfiguredOperation =
+      WithStream<WithCallbacks<WithConsumer<WithStop<LimitedOperation>>>>;
 
   // A forwarded server request can own data captured by an upload or
   // progress callback. Keep that storage in the same allocation, only
@@ -1072,7 +1117,7 @@ public:
     Registration(Registration &&) noexcept = default;
     ~Registration() {
       if (!operation) return;
-      auto &owner = operation->input->owner;
+      auto &owner = operation->owner;
       const auto &settings = operation->input->options;
       if (settings.watch) settings.watch->registration.reset();
       {
@@ -1081,29 +1126,20 @@ public:
         --owner->outstanding;
       }
       // Pass on a notification if cancellation or expiry won before use.
-      if (operation->slot_notified) owner->wake_pool_waiter(operation->key);
-      if (settings.extra) settings.extra->reset();
+      if (operation->slot_notified) owner->wake_pool_waiter(operation->key());
+      if (settings.consumer) *settings.consumer = {};
+      if (settings.extra) *settings.extra = {};
+      operation->input->request.clear_stream();
       operation->input.reset();
     }
   };
 
-  ErrorInfo validate(const RequestInput &input) const {
-    const auto &request = input.request;
-    const auto *callbacks = input.options.callbacks();
-    if (!base_url)
-      return base_url.error();
-    if (callbacks && callbacks->on_data && callbacks->on_data_async)
+  ErrorInfo validate(const RequestOptions &options) const {
+    if (!base_url) return base_url.error();
+    if (options.on_data && options.on_data_async)
       return {Error::invalid_argument, "Configure either on_data or on_data_async"};
-    if (callbacks && callbacks->progress.update && callbacks->progress.legacy)
-      return ErrorInfo{
-          Error::invalid_argument,
-          "Configure either on_download_progress or on_progress"};
-    if (request.body_stream && !request.body.empty())
-      return ErrorInfo{
-          Error::invalid_argument,
-          "Configure either a buffered or streamed request body"};
-    if (!request.body_stream && request.body_stream_length)
-      return {Error::invalid_argument, "A streamed body length requires a body producer"};
+    if (options.on_download_progress && options.on_progress)
+      return {Error::invalid_argument, "Configure either on_download_progress or on_progress"};
     return {};
   }
 
@@ -1137,42 +1173,62 @@ public:
   }
 
   template <class Base, class... Args>
-  static std::shared_ptr<Operation> allocate(const ClientOptions &client,
-                                             RequestOptions &settings, Args &&...args) {
-    if (needs_callbacks(settings)) {
-      if (settings.stop_token.stop_possible())
-        return std::make_shared<WithCallbacks<WithStop<Base>>>(
-            client, settings, std::forward<Args>(args)...);
-      return std::make_shared<WithCallbacks<Base>>(client, settings, std::forward<Args>(args)...);
-    }
+  static std::shared_ptr<Operation> make_operation(const ClientOptions &client,
+                                                   RequestOptions &settings, Args &&...args) {
     if (settings.stop_token.stop_possible())
       return std::make_shared<WithStop<Base>>(client, settings, std::forward<Args>(args)...);
     return std::make_shared<Base>(client, settings, std::forward<Args>(args)...);
   }
 
-  template <class... Args>
-  static Task<ResponseResult> submit(const std::shared_ptr<Impl> &owner, RequestOptions &&settings,
-                                     const char *method, Args &&...args) {
-    return submit_impl(owner, settings, method, std::forward<Args>(args)...);
+  template <class Base, class... Args>
+  static std::shared_ptr<Operation> allocate(const ClientOptions &client,
+                                             RequestOptions &settings, Args &&...args) {
+    const bool consumer = settings.on_data || settings.on_data_async;
+    if (needs_extra_callbacks(settings)) {
+      if (!consumer)
+        return make_operation<WithCallbacks<Base>>(client, settings, std::forward<Args>(args)...);
+      return make_operation<WithCallbacks<WithConsumer<Base>>>(
+          client, settings, std::forward<Args>(args)...);
+    }
+    if (consumer)
+      return make_operation<WithConsumer<Base>>(client, settings, std::forward<Args>(args)...);
+    return make_operation<Base>(client, settings, std::forward<Args>(args)...);
   }
 
   template <class... Args>
+  static Task<ResponseResult> submit(const std::shared_ptr<Impl> &owner, RequestOptions &&settings,
+                                     const char *method, Args &&...args) {
+    if (!owner) return empty_async_client();
+    if (auto error = owner->validate(settings)) return rejected(std::move(error));
+    return submit_impl(owner, settings, method, std::forward<Args>(args)...);
+  }
+
+  template <class Plain = Operation, class Limited = LimitedOperation, class... Args>
   static Task<ResponseResult> submit_impl(const std::shared_ptr<Impl> &owner,
                                           RequestOptions &settings, Args &&...args) {
-    if (!owner) return empty_async_client();
     auto op = Limits::overridden(settings)
-        ? allocate<LimitedOperation>(owner->options, settings, std::forward<Args>(args)...)
-        : allocate<Operation>(owner->options, settings, std::forward<Args>(args)...);
+        ? allocate<Limited>(owner->options, settings, std::forward<Args>(args)...)
+        : allocate<Plain>(owner->options, settings, std::forward<Args>(args)...);
     return start(owner, settings, std::move(op));
   }
 
   static Task<ResponseResult> submit_full(const std::shared_ptr<Impl> &owner,
-                                     Request &&request, RequestOptions &&settings) {
+                                           Request &&request, RequestOptions &&settings) {
     if (!owner) return empty_async_client();
+    if (auto error = owner->validate(settings)) return rejected(std::move(error));
+    if (request.body_stream && !request.body.empty())
+      return rejected({Error::invalid_argument,
+                       "Configure either a buffered or streamed request body"});
+    if (!request.body_stream && request.body_stream_length)
+      return rejected({Error::invalid_argument,
+                       "A streamed body length requires a body producer"});
     if (!request.query.empty() || !request.path_params.empty() ||
         !request.files.empty() || !request.remote_address.empty() || request.path != "/")
       return start(owner, settings, std::make_shared<ForwardedOperation>(
                               owner->options, settings, std::move(request)));
+    if (request.body_stream)
+      return submit_impl<WithStream<Operation>, WithStream<LimitedOperation>>(
+          owner, settings, std::move(request));
     return submit_impl(owner, settings, std::move(request));
   }
 
@@ -1180,8 +1236,7 @@ public:
                                     const RequestOptions &submitted,
                                     std::shared_ptr<Operation> control) {
     try {
-      if (auto error = owner->validate(*control->input)) return rejected(std::move(error));
-      control->input->owner = owner;
+      control->owner = owner;
       bool may_queue;
       {
         std::lock_guard lock(owner->mutex);
@@ -1194,8 +1249,7 @@ public:
       if (auto error = owner->prepare(*live.operation, submitted)) return rejected(std::move(error));
       // Fewer live requests than slots cannot saturate an origin. The loop
       // still checks and reserves the connection atomically in try_acquire.
-      live.operation->key = owner->pool_key(live.operation->input->url);
-      if (may_queue && owner->full(live.operation->key))
+      if (may_queue && owner->full(live.operation->key()))
         return owner->wait_for_slot(std::move(live));
       return owner->exchange(std::move(live));
     } catch (...) {
@@ -1205,26 +1259,28 @@ public:
 
   // Only the I/O loop mutates the pools. A submitter on another
   // thread takes the lock for its initial queue decision.
-  bool full(const std::string &key) {
+  bool full(PoolKey key) {
     std::lock_guard lock(mutex);
     return at_limit(key);
   }
 
-  bool at_limit(const std::string &key) const {
+  bool at_limit(PoolKey key) const {
     const auto saturated = [&](const OriginPool &origin) {
       return origin.idle.empty() && origin.count >= options.max_connections_per_origin;
     };
-    if (key.empty()) return saturated(home);
-    const auto found = pool.find(key);
+    if (!key) return saturated(home);
+    const auto found = pool.find(*key);
     return found != pool.end() && saturated(found->second);
   }
 
-  Task<ResponseResult> wait_for_slot(Registration incoming) {
+  // Task starts inline. Transfer registration to a local before the
+  // first suspension so it is released before publishing the result.
+  Task<ResponseResult> wait_for_slot(Registration &&incoming) {
     auto live = std::move(incoming);
     auto &control = *live.operation;
-    const auto &key = control.key;
+    const auto key = control.key();
     const auto &settings = control.input->options;
-    co_await detail::resume_on(runtime);
+    co_await detail::resume_on(*runtime);
     while (at_limit(key)) {
       if (settings.cancellation && *settings.cancellation) control.cancel();
       // request_stop publishes the flag before visiting individual callbacks.
@@ -1244,16 +1300,17 @@ public:
     co_return std::move(std::get<Response>(data));
   }
 
-  Task<ResponseResult> exchange(Registration incoming) {
+  Task<ResponseResult> exchange(Registration &&incoming) {
     auto live = std::move(incoming);
-    auto on_loop = detail::resume_on(runtime);
-    const auto &control = live.operation;
+    // The registration owns the client, including its loop, until completion.
+    auto on_loop = detail::resume_on(*runtime);
+    auto *const control = live.operation.get();
     auto &request = control->input->request;
     const auto &request_options = control->input->options;
     auto &url = control->input->url;
-    const auto cancelled = [&] {
-      if (request_options.cancellation && *request_options.cancellation)
-        control->cancel();
+    const auto cancelled = [control] {
+      const auto &flag = control->input->options.cancellation;
+      if (flag && *flag) control->cancel();
       return control->cancelled();
     };
     const bool auto_decompress = request_options.limits->read.auto_decompress;
@@ -1272,17 +1329,21 @@ public:
             std::chrono::steady_clock::now() >= *request_options.deadline)
           co_return transfer_failure(Error::timeout, "Request deadline exceeded",
                                      TransferPhase::none);
-        // prepare_request always adds Host. Leave the set empty only when
-        // submit_request can generate all fields while serializing this hop.
-        if (request.headers.empty() && options.default_headers.empty() &&
-            options.proxy.url.empty() && options.authentication.type == AuthenticationType::none)
+        request.inherit_headers = use_default_fields && !redirects &&
+            request.headers.size() <= detail::DefaultRequestHeaders::merge_limit -
+                                      options.default_headers.size();
+        if (generate_headers || request.inherit_headers) {
+          // Host is replaced on every hop. Leave the caller's other fields
+          // in place and append generated fields during serialization.
+          if (!request.headers.empty()) request.headers.erase("Host");
           request.keep_alive = options.keep_alive;
-        else
+        } else {
           prepare_request(url, request, auto_decompress, allow_automatic_auth);
+        }
       }
       co_await on_loop;
       Lease lease;
-      const auto &key = control->key;
+      const auto key = control->key();
       for (;;) {
         if (cancelled() || request_options.stop_requested())
           co_return transfer_failure(
@@ -1328,7 +1389,7 @@ public:
         if (write_error) {
           const bool retry = lease.reused && !retried &&
                              idempotent_method(request.method) &&
-                             !request.body_stream;
+                             !request.stream;
           release(std::move(lease), *control, key);
           if (cancelled())
             co_return transfer_failure(
@@ -1345,14 +1406,13 @@ public:
           co_return with_transfer(std::move(write_error), phase, uploaded);
         }
       }
-      const auto *cb = request_options.callbacks();
+      const auto *cb = request_options.extra;
       detail::ResponseDelivery delivery{cb ? &cb->on_response_head : nullptr};
       detail::HttpReadOptions read_options{
           .limits = request_options.limits->read,
           .deadline = request_options.deadline,
           .cancelled = cancelled,
           .delivery = &delivery,
-          .on_data = request_options.consumer(),
           .progress = cb ? &cb->progress : nullptr};
       auto &buffer = lease.connection->http_input;
       detail::ResponseReader reader(request.method);
@@ -1361,6 +1421,7 @@ public:
         reader.receive(buffer, co_await pending);
       }
       if (reader.has_body()) {
+        request_options.attach_consumer(read_options, reader.body_status());
         if (auto pending = reader.start_body(lease.connection, buffer, read_options,
                                              &request.body)) {
           auto body = co_await std::move(*pending);
@@ -1372,7 +1433,7 @@ public:
       if (auto *error = std::get_if<ErrorInfo>(&result)) {
         const bool retry = !delivery.started && lease.reused && !retried &&
                            idempotent_method(request.method) &&
-                           !request.body_stream;
+                           !request.stream;
         release(std::move(lease), *control, key);
         if (cancelled())
           co_return transfer_failure(
@@ -1413,16 +1474,19 @@ public:
         }
       }
 
-      const auto *location = options.follow_redirects && redirect_status(response.status)
+      const auto *location = options.follow_redirects && detail::redirect_status(response.status)
           ? detail::find_header(response.headers, "Location") : nullptr;
       if (location) {
         if (redirects >= options.max_redirects)
           co_return ErrorInfo{Error::redirect_limit,
                               "HTTP redirect limit exceeded"};
+        // Materialize client fields only when a follow-up hop needs
+        // to edit or strip them. Later hops use the ordinary policy path.
+        if (request.inherit_headers)
+          prepare_request(url, request, auto_decompress, allow_automatic_auth);
         if (auto error = prepare_redirect(request, url, response, *location,
                                           allow_automatic_auth))
           co_return error;
-        control->key = pool_key(url);
         ++redirects;
         digest_attempted = false;
         retried = false;
@@ -1436,7 +1500,6 @@ public:
   // removal stay O(1) without a per-request node, which matters because every
   // client request registers and unregisters exactly once.
   void link(RequestControl *control) noexcept {
-    control->guard = &mutex;
     control->link_prev = controls_tail;
     control->link_next = nullptr;
     if (controls_tail)
@@ -1479,6 +1542,11 @@ public:
   std::shared_ptr<detail::Runtime> runtime;
   ClientOptions options;
   const Limits defaults{options};
+  const bool generate_headers = options.default_headers.empty() && options.proxy.url.empty() &&
+                                options.authentication.type == AuthenticationType::none;
+  const bool use_default_fields = !options.default_headers.empty() &&
+      options.proxy.url.empty() && options.authentication.type == AuthenticationType::none &&
+      unique_defaults();
   Result<detail::ParsedUrl> base_url;
   std::mutex mutex;
   using IdleConnections = std::vector<std::shared_ptr<detail::Connection>>;
@@ -1487,10 +1555,10 @@ public:
     std::size_t count{};
   };
   OriginPool home;
-  std::unordered_map<std::string, OriginPool> pool;
+  OriginMap<OriginPool> pool;
   // Accessed exclusively from the libuv loop.
   PoolQueue home_waiters;
-  std::unordered_map<std::string, PoolQueue> pool_waiters;
+  OriginMap<PoolQueue> pool_waiters;
   PoolTimer *wakeups{nullptr};
   detail::ActiveConnections active;
   // Guarded by `mutex`.

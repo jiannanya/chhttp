@@ -366,7 +366,7 @@ private:
   bool stopping_{false};
 };
 
-class ChunkSink final : public detail::SmallStreamSink,
+class ChunkSink final : public detail::BorrowedStreamSink,
                         public std::enable_shared_from_this<ChunkSink> {
 public:
   ChunkSink(std::shared_ptr<detail::Connection> connection,
@@ -381,40 +381,68 @@ public:
   Task<bool> write(std::string data) override {
     if (!open_) return completed(false);
     if (data.empty()) return completed(true);
-    if (data.size() > 64 * 1024 || !connection_->on_loop_thread() || connection_->secure())
+    if (!connection_->on_loop_thread()) return write_async(std::move(data));
+#ifdef CHHTTP_HAS_TLS
+    if (connection_->secure() && data.size() <= block_limit) return write_view(data);
+#endif
+    if (data.size() > block_limit && (chunked_ || connection_->secure()))
       return write_async(std::move(data));
 
-    if (chunked_ && data.size() >= detail::WriteAwaiter::chunk_threshold)
-      return queue_write(std::move(data), 0, true);
-    if (chunked_) detail::frame_stream_chunk(data);
-    // Most small writes finish on the stack. Only the unsent suffix
-    // needs a coroutine that owns the data and the libuv request.
-    if (const auto sent = connection_->try_stream_write(data)) {
-      if (*sent == data.size()) return detail::CompletedWrite::success();
-      return queue_write(std::move(data), *sent, false);
-    }
-    open_ = false;
-    return completed(false);
+    if (chunked_ && data.size() <= frame_limit) return write_view(data);
+    return send(data, chunked_, &data);
   }
-  Task<bool> write_small(std::string_view data) override {
+
+  std::size_t joined_size_limit() const noexcept override {
+    return connection_->on_loop_thread() ? detail::PreparedField::limit + 2 : 0;
+  }
+
+  std::optional<Task<bool>> try_event(std::string_view prefix, std::string_view data) override {
+    if (!open_) return completed(false);
+    if (!connection_->on_loop_thread() || connection_->secure() || !connection_->sole_socket())
+      return std::nullopt;
+    detail::WriteSucceeded probe{connection_.get(), data, timeout_};
+    std::string pending;
+    if (probe.probe_event(prefix, chunked_, pending)) {
+      if (probe.await_resume()) return detail::CompletedWrite::success();
+      open_ = false;
+      return completed(false);
+    }
+    // No bytes offered when the loop has exhausted its write budget.
+    if (pending.empty()) return std::nullopt;
+    return queue_write(std::move(pending), 0, false);
+  }
+
+  Task<bool> write_prepared(detail::PreparedField field) override {
+    if (!open_) return completed(false);
+    if (!connection_->on_loop_thread()) return write_async(std::string(field.frame(false)));
+    return send(field.frame(chunked_), false);
+  }
+
+  Task<bool> write_view(std::string_view data) override {
     if (!open_) return completed(false);
     if (!connection_->on_loop_thread()) return write_async(std::string(data));
-    std::array<char, limit + 9> frame;
-    if (chunked_) data = frame_chunk(frame.data(), data);
-#ifdef CHHTTP_HAS_TLS
-    if (connection_->secure()) {
-      auto write = connection_->start_write(data, timeout_, detail::Connection::Lifetime::transient);
+    if (!chunked_) return send(data, false);
+    return write_chunk(data, [this](std::string_view frame, bool unframed) {
+      return send(frame, unframed);
+    });
+  }
+
+  Task<bool> send(std::string_view data, bool unframed, std::string *owned = nullptr) {
+    if ((unframed && data.size() > block_limit) || connection_->secure()) {
+      auto write = write_blocks(*connection_, data, unframed, timeout_);
       if (!write.frame) return detail::CompletedWrite::success();
-      return finish_tls_write(std::move(write));
+      return finish_write(std::move(write));
     }
-#endif
-    // If the synchronous TCP probe short-writes, copy only the unsent suffix.
-    if (const auto sent = connection_->try_stream_write(data)) {
-      if (*sent == data.size()) return detail::CompletedWrite::success();
-      return queue_write(std::string(data.substr(*sent)), 0, false);
+    detail::WriteSucceeded probe{connection_.get(), data, timeout_};
+    if (probe.probe_stream(unframed)) {
+      if (probe.await_resume()) return detail::CompletedWrite::success();
+      open_ = false;
+      return completed(false);
     }
-    open_ = false;
-    return completed(false);
+    if (owned && (!unframed || !probe.offset))
+      return queue_write(std::move(*owned), probe.offset, unframed);
+    if (unframed && probe.offset == 0) return queue_write(std::string(data), 0, true);
+    return queue_write(probe.stream_suffix(), 0, false);
   }
 
   Task<bool> flush() override { return completed(open()); }
@@ -426,35 +454,22 @@ public:
 private:
   static Task<bool> completed(bool success) { co_return success; }
 
-  static std::string_view frame_chunk(char *frame, std::string_view data) {
-    auto *end = std::to_chars(frame, frame + 5, data.size(), 16).ptr;
-    *end++ = '\r';
-    *end++ = '\n';
-    std::memcpy(end, data.data(), data.size());
-    end += data.size();
-    *end++ = '\r';
-    *end++ = '\n';
-    return {frame, static_cast<std::size_t>(end - frame)};
-  }
-
-#ifdef CHHTTP_HAS_TLS
-  Task<bool> finish_tls_write(detail::Connection::BufferedWrite write) {
+  Task<bool> finish_write(detail::Connection::BufferedWrite write) {
     auto keep_alive = shared_from_this();
     const bool success = !(co_await std::move(write));
     if (!success) open_ = false;
     co_return success;
   }
-#endif
 
   Task<bool> queue_write(std::string data, std::size_t offset, bool gather) {
     // A producer may return before a queued write completes. Rebuild
     // the view after moving the string, including inline payloads.
     auto keep_alive = shared_from_this();
-    detail::WriteAwaiter write{connection_.get(), data, timeout_};
+    detail::WriteSucceeded write{connection_.get(), data, timeout_};
     if (gather) write.queue_chunk();
     else write.offset = offset;
     write.request.swap(queued_write_);
-    const bool success = !(co_await write);
+    const bool success = co_await write;
     write.request.swap(queued_write_);
     if (!success) open_ = false;
     co_return success;
@@ -463,7 +478,7 @@ private:
   Task<bool> write_async(std::string data) {
     auto keep_alive = shared_from_this();
     bool success;
-    if (data.size() <= 64 * 1024) {
+    if (data.size() <= block_limit) {
       if (chunked_) detail::frame_stream_chunk(data);
       success = !(co_await connection_->start_write(data, timeout_));
     } else {
@@ -484,7 +499,9 @@ private:
 
 } // namespace
 
-class ServerRequestBodySource final : public RequestBodyStream::Source {
+class ServerRequestBodySource final
+    : public detail::ServerBodySource,
+      public std::enable_shared_from_this<ServerRequestBodySource> {
 public:
   ServerRequestBodySource(std::shared_ptr<detail::Connection> connection,
                           detail::RequestBodyState state,
@@ -500,39 +517,11 @@ public:
   }
 
   Task<ErrorInfo> consume(AsyncBodyConsumer consumer) override {
-    if (consumed_.exchange(true))
-      co_return complete_
-                    ? ErrorInfo{Error::invalid_argument,
-                                "Request body stream was already consumed"}
-                    : ErrorInfo{Error::cancelled,
-                                "Request body stream is no longer available"};
-    if (complete_) co_return ErrorInfo{};
-    if (cancelled_)
-      co_return ErrorInfo{Error::cancelled, "Request body stream cancelled"};
-    if (state_.content_length &&
-        *state_.content_length > limits_.max_body_size) {
-      error_ = {Error::body_too_large,
-                "Request body exceeds the stream route limit"};
-      co_return error_;
-    }
-    options_.cancelled = [this] { return cancelled_.load(); };
-    options_.on_data =
-        [this, consumer = std::move(consumer)](
-            std::string_view data) mutable -> Task<bool> {
-      if (cancelled_) co_return false;
-      received_ += data.size();
-      const bool accepted = co_await consumer(data);
-      co_return accepted;
-    };
-    auto body = co_await detail::read_request_body(connection_, connection_->http_input,
-                                                   state_, options_);
-    if (!body) {
-      error_ = body.error();
-      co_return error_;
-    }
-    complete_ = true;
-    if (request_) request_->headers = state_.headers;
-    co_return ErrorInfo{};
+    return read(std::move(consumer));
+  }
+
+  Task<ErrorInfo> consume_sync(BodyConsumer consumer) override {
+    return read(detail::SyncUpload{std::move(consumer)});
   }
 
   void cancel() noexcept override {
@@ -554,10 +543,86 @@ public:
   void detach_request() noexcept { request_ = nullptr; }
 
 private:
+  using Consumer = std::variant<AsyncBodyConsumer, detail::SyncUpload>;
+
+  static Task<ErrorInfo> completed(ErrorInfo error = {}) { co_return error; }
+
+  Task<ErrorInfo> read(Consumer consumer) {
+    if (consumed_.exchange(true))
+      return completed(complete_
+          ? ErrorInfo{Error::invalid_argument, "Request body stream was already consumed"}
+          : ErrorInfo{Error::cancelled, "Request body stream is no longer available"});
+    if (complete_) return completed();
+    if (cancelled_) return completed({Error::cancelled, "Request body stream cancelled"});
+    if (state_.content_length && *state_.content_length > limits_.max_body_size) {
+      error_ = {Error::body_too_large, "Request body exceeds the stream route limit"};
+      return completed(error_);
+    }
+    // Keep one owning copy for the lifetime of the source. There is no
+    // need to carry a moved-from callback in the reader's coroutine.
+    consumer_ = std::move(consumer);
+    return consume_body();
+  }
+
+  Task<ErrorInfo> consume_body() {
+    // A handler can release its RequestBodyStream before a pending read ends.
+    auto keep_alive = shared_from_this();
+    const bool plain = !state_.expect_continue &&
+                       (!limits_.auto_decompress ||
+                        !detail::find_header(state_.headers, "Content-Encoding"));
+    options_.cancelled = [this] { return cancelled_.load(); };
+    const auto *sync = std::get_if<detail::SyncUpload>(&consumer_);
+    if (sync && plain && connection_->on_loop_thread()) {
+      options_.on_data = detail::SyncUpload{[this, sync](std::string_view data) {
+        if (!receive(data)) return false;
+        return !sync->consume || sync->consume(data);
+      }};
+    } else {
+      options_.on_data = [this](std::string_view data) {
+        if (!receive(data)) return rejected();
+        return std::visit([data](const auto &callback) { return callback(data); },
+                          consumer_);
+      };
+    }
+    auto &buffer = connection_->http_input;
+    const bool buffered = plain && !state_.chunked &&
+                          state_.content_length.value_or(0) <= buffer.size();
+    if (buffered && options_.awaited() && connection_->on_loop_thread()) {
+      const auto count = static_cast<std::size_t>(state_.content_length.value_or(0));
+      if (auto error = co_await detail::deliver_buffered(
+              connection_, options_, buffer.view().substr(0, count))) {
+        error_ = std::move(error);
+        co_return error_;
+      }
+      buffer.consume(count);
+    } else {
+      auto body = buffered && !options_.awaited()
+          ? detail::HeadInput{}.read_body(buffer, state_.content_length, options_)
+          : co_await (plain ? detail::read_stream_body(connection_, state_, options_)
+                            : detail::read_request_body(connection_, buffer, state_, options_));
+      if (!connection_->on_loop_thread()) co_await detail::resume_on(connection_->runtime());
+      if (!body) {
+        error_ = body.error();
+        co_return error_;
+      }
+    }
+    complete_ = true;
+    if (request_) request_->headers = state_.headers;
+    co_return ErrorInfo{};
+  }
+
+  bool receive(std::string_view data) {
+    if (cancelled_) return false;
+    received_ += data.size();
+    return true;
+  }
+  static Task<bool> rejected() { co_return false; }
+
   std::shared_ptr<detail::Connection> connection_;
   detail::RequestBodyState state_;
   const detail::HttpReadLimits limits_;
   detail::HttpReadOptions options_;
+  Consumer consumer_;
   Request *request_{nullptr};
   std::atomic_uint64_t received_{0};
   std::atomic_bool consumed_{false};
@@ -782,8 +847,19 @@ public:
     }
   }
 
-  Task<void> try_mount(Request &request, Response &response, bool &served) {
-    return detail::run_file_io([&] { served = serve_static(request, response); });
+  struct FileTransfer;
+  // Resolve and open the file in one job only when no hook
+  // can change the selected file or headers after routing.
+  Task<void> try_mount(Request &request, Response &response, bool &served,
+                        std::unique_ptr<FileTransfer> &prepared) {
+    return detail::run_file_io([&, prepare = !post_routing] {
+      served = serve_static(request, response);
+      if (served && prepare) {
+        auto file = std::make_unique<FileTransfer>();
+        file->open(request, response);
+        prepared = std::move(file);
+      }
+    });
   }
 
   Task<void> serve(std::shared_ptr<detail::Connection> connection) {
@@ -859,7 +935,7 @@ public:
         Response response;
         if (stream) {
           incoming.keep_tail(buffer);
-          auto &entry = stream_routes[*stream];
+          const auto &entry = *stream;
           // Stream handlers observe the fields before the body is consumed.
           request.headers = parsed.body.headers;
           const auto body_limit = entry.options.max_body_size == 0
@@ -933,9 +1009,9 @@ public:
             }
             auto &entry = websocket_routes[*route];
             auto selected = select_protocol(entry, request);
-            auto handshake = co_await detail::websocket_server_handshake(
-                connection, request, selected, options.request_timeout);
-            if (handshake) break;
+            if (co_await detail::websocket_server_handshake(
+                    connection, request, selected, options.request_timeout))
+              break;
             auto channel = open_websocket(connection, std::move(selected));
             WebSocket socket(channel);
             bool handler_failed = false;
@@ -952,12 +1028,13 @@ public:
           }
         }
 
+        std::unique_ptr<FileTransfer> prepared;
         response.version = request.version;
         response.keep_alive = request.keep_alive;
         try {
           if (!pre_routing || !pre_routing(request, response)) {
             if (stream) {
-              co_await stream_routes[*stream].handler(request, body, response);
+              co_await stream->handler(request, body, response);
             } else if (const auto route = find_route(request)) {
               auto &entry = routes[*route];
               if (entry.async)
@@ -968,7 +1045,7 @@ public:
             } else {
               bool served = false;
               if (!mounts.empty())
-                co_await try_mount(request, response, served);
+                co_await try_mount(request, response, served, prepared);
               if (!served) {
                 response.status = 404;
                 (error_handler ? error_handler : default_error_handler)(request, response);
@@ -982,7 +1059,11 @@ public:
         }
         if (!runtime->on_loop_thread()) co_await detail::resume_on(runtime);
         if (source) source->detach_request();
-        if (!connection->open()) break;
+        if (!connection->open()) {
+          if (prepared && prepared->input.is_open())
+            co_await prepared->close();
+          break;
+        }
         if (source) {
           request.headers = source->headers();
           if (source->error() && response.status == 200 && response.body.empty() &&
@@ -997,7 +1078,14 @@ public:
         }
         if (request_count + 1 >= options.keep_alive_max_requests || stopping)
           response.keep_alive = false;
-        auto error = co_await send_response(connection, request, response);
+        // A slow peer need not pin a buffered upload during the reply.
+        // The logger and stream producers can still inspect the request.
+        if (request.body.capacity() > std::string{}.capacity() && !logger &&
+            !source && !response.is_streaming()) {
+          std::string{}.swap(request.body);
+          if (!request.files.empty()) MultipartForm{}.swap(request.files);
+        }
+        auto error = co_await send_response(connection, request, response, prepared.get());
         // A close-delimited stream or a failed file open can disable keep-alive
         // while generating the response. Send EOF as soon as the write finishes.
         const bool reusable = response.keep_alive && request.keep_alive &&
@@ -1156,19 +1244,19 @@ public:
     return matched;
   }
 
-  std::optional<std::size_t> find_stream_route(Request &request) const {
+  const StreamRoute *find_stream_route(Request &request) const {
     // Almost every server declares no stream routes; skip the method key and the
     // two lookup buffers entirely when the table is empty.
-    if (stream_routes_by_method.empty()) return std::nullopt;
+    if (stream_routes_by_method.empty()) return nullptr;
     const MethodKey key(request.method);
     PathParams parameters;
     PatternCaptures captures;
     const auto matched =
         locate_route(bucket_for(stream_routes_by_method, key.view()), nullptr,
                      request.path, parameters, captures, stream_routes);
-    if (!matched) return std::nullopt;
+    if (!matched) return nullptr;
     request.path_params = std::move(parameters);
-    return matched;
+    return &stream_routes[*matched];
   }
 
   std::optional<std::size_t> find_ws_route(Request &request) const {
@@ -1206,7 +1294,7 @@ public:
       if (!std::filesystem::is_regular_file(status) ||
           !detail::path_is_within_canonical(mount.root, path))
         return false;
-      response.set_file(path);
+      response.set_file(std::move(path));
       for (const auto &[name, value] : mount.headers)
         response.headers.set(name, value);
       response.headers.set("Accept-Ranges", "bytes");
@@ -1215,28 +1303,42 @@ public:
     return false;
   }
 
-  Task<ErrorInfo> send_file(const std::shared_ptr<detail::Connection> &connection,
-                            const Request &request, Response &response) {
-    const auto &path = *ServerAccess::file(response);
+  // One transfer owns both the file on the worker and the bytes lent
+  // to the transport. Only refill the block after the write has finished.
+  struct FileTransfer {
+    static constexpr std::size_t block_size = 256 * 1024;
     std::ifstream input;
-    std::uint64_t size = 0;
-    bool opened = false;
-    co_await detail::run_file_io([&] {
-      input.open(path, std::ios::binary | std::ios::ate);
-      if (!input) return;
-      const auto end = input.tellg();
-      if (end < 0) { input.close(); return; }
-      size = static_cast<std::uint64_t>(end);
-      opened = true;
-    });
-    if (!opened) {
-      response.status = 500;
-      response.keep_alive = false;
-      response.set_content("Unable to open response file");
-      co_return co_await detail::write_response(connection, request, response,
-                                                options.request_timeout);
+    std::uint64_t length{};
+    std::uint64_t remaining{};
+    std::unique_ptr<char[]> bytes;
+    std::size_t count{};
+    bool send_head{};
+    bool truncated{};
+
+    Task<void> close() {
+      return detail::run_file_io([this] { input.close(); });
     }
-    auto transfer = [&]() -> Task<ErrorInfo> {
+
+    void read_block() {
+      count = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, block_size));
+      if (!bytes) bytes = std::make_unique_for_overwrite<char[]>(count);
+      input.read(bytes.get(), static_cast<std::streamsize>(count));
+      truncated = input.bad() || input.gcount() != static_cast<std::streamsize>(count);
+      remaining -= count;
+      if (truncated || !remaining) input.close();
+    }
+
+    void open(const Request &request, Response &response) {
+      input.open(*ServerAccess::file(response), std::ios::binary | std::ios::ate);
+      const auto end = input.tellg();
+      if (!input || end < 0) {
+        if (input.is_open()) input.close();
+        response.status = 500;
+        response.keep_alive = false;
+        response.set_content("Unable to open response file");
+        return;
+      }
+      const auto size = static_cast<std::uint64_t>(end);
       std::uint64_t first = 0;
       std::uint64_t last = size == 0 ? 0 : size - 1;
       // Borrow the request and response fields: a conditional file request must
@@ -1258,8 +1360,8 @@ public:
           response.status = 416;
           response.headers.set("Content-Range", "bytes */" + std::to_string(size));
           response.body.clear();
-          co_return co_await detail::write_response(connection, request, response,
-                                                     options.request_timeout);
+          input.close();
+          return;
         }
         first = range->first;
         last = range->last;
@@ -1268,66 +1370,102 @@ public:
                              "bytes " + std::to_string(first) + "-" +
                                  std::to_string(last) + "/" + std::to_string(size));
       }
-      const auto length = size == 0 ? 0 : last - first + 1;
-      auto error = co_await detail::write_response_head(
-          connection, request, response, false, length, options.request_timeout);
-      if (error || detail::iequals(request.method, "HEAD") || length == 0 ||
+      length = size == 0 ? 0 : last - first + 1;
+      send_head = true;
+      if (!length || detail::iequals(request.method, "HEAD") ||
           (response.status >= 100 && response.status < 200) ||
-          response.status == 204 || response.status == 205 || response.status == 304)
-        co_return error;
-      std::uint64_t remaining = length;
-      bool seek = true;
-      // Each iteration costs a filesystem-pool hop plus a socket write, so larger
-      // transfers are read in blocks that amortise both.
-      constexpr std::uint64_t block_size = 256 * 1024;
-      std::string chunk;
-      while (remaining > 0) {
-        if (!connection->open())
-          co_return ErrorInfo{Error::write, "File transfer connection closed"};
-        bool read_failed = false;
-        co_await detail::run_file_io([&] {
-          if (seek) {
-            input.seekg(static_cast<std::streamoff>(first));
-            seek = false;
-          }
-          chunk.resize(static_cast<std::size_t>(
-              std::min<std::uint64_t>(remaining, block_size)));
-          input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-          read_failed = input.bad() ||
-              input.gcount() != static_cast<std::streamsize>(chunk.size());
-          // The buffer survives closing the descriptor on the file worker.
-          if (read_failed || chunk.size() == remaining) input.close();
-        });
-        if (read_failed)
-          co_return ErrorInfo{Error::read, "Static file read was truncated"};
-        remaining -= chunk.size();
-        // Wait for the transport to release the block before refilling it.
-        error = co_await connection->start_write(chunk, options.request_timeout);
-        if (error) co_return error;
+          response.status == 204 || response.status == 205 || response.status == 304) {
+        input.close();
+        return;
       }
-      co_return ErrorInfo{};
+      remaining = length;
+      input.seekg(static_cast<std::streamoff>(first));
+      // Avoid a second worker dispatch for small files. For larger
+      // responses, flush the headers before waiting on the first read.
+      if (length <= 4096) read_block();
+    }
+  };
+
+  detail::Connection::BufferedWrite send_prepared(
+      const std::shared_ptr<detail::Connection> &connection,
+      const Request &request, Response &response, FileTransfer &file) {
+    if (!file.send_head)
+      return detail::write_response(connection, request, response, options.request_timeout);
+    if (file.truncated || file.remaining)
+      return send_blocks(connection, request, response, file);
+    if (file.count)
+      return detail::write_response_payload(
+          connection, request, response, {file.bytes.get(), file.count}, options.request_timeout);
+    return detail::write_response_head(connection, request, response, false,
+                                        file.length, options.request_timeout);
+  }
+
+  Task<ErrorInfo> send_file(const std::shared_ptr<detail::Connection> &connection,
+                            const Request &request, Response &response) {
+    FileTransfer file;
+    auto open = [&] {
+      try {
+        file.open(request, response);
+      } catch (...) {
+        if (file.input.is_open()) file.input.close();
+        throw;
+      }
     };
+    co_await detail::run_file_io(std::ref(open));
+    co_return co_await send_prepared(connection, request, response, file);
+  }
+
+  Task<ErrorInfo> send_blocks(const std::shared_ptr<detail::Connection> &connection,
+                              const Request &request, Response &response, FileTransfer &file) {
     ErrorInfo error;
     std::exception_ptr exception;
     try {
-      error = co_await transfer();
+      error = co_await detail::write_response_head(connection, request, response, false,
+                                                   file.length, options.request_timeout);
+      std::unique_ptr<uv_write_t> pending;
+      // Refill the buffer only once the preceding block has left
+      // the socket queue.
+      while (!error) {
+        if (!connection->open()) {
+          error = {Error::write, "File transfer connection closed"};
+          break;
+        }
+        if (!file.count)
+          co_await detail::run_file_io([&] { file.read_block(); });
+        if (file.truncated) {
+          error = {Error::read, "Static file read was truncated"};
+          break;
+        }
+        const std::string_view block{file.bytes.get(), file.count};
+        if (connection->secure()) {
+          error = co_await connection->start_write(block, options.request_timeout);
+        } else {
+          detail::WriteAwaiter write{connection.get(), block, options.request_timeout};
+          write.request = std::move(pending);
+          error = co_await write;
+          pending = std::move(write.request);
+        }
+        if (!file.remaining) break;
+        file.count = 0;
+      }
     } catch (...) {
       exception = std::current_exception();
     }
-    // Early exits can leave the file open before the final read is reached.
-    if (input.is_open())
-      co_await detail::run_file_io([&] { input.close(); });
+    if (file.input.is_open())
+      co_await file.close();
     if (exception) std::rethrow_exception(exception);
     co_return error;
   }
 
   detail::Connection::BufferedWrite send_response(
       const std::shared_ptr<detail::Connection> &connection,
-      const Request &request, Response &response) {
+      const Request &request, Response &response, FileTransfer *prepared) {
+    if (prepared) return send_prepared(connection, request, response, *prepared);
     if (ServerAccess::file(response))
       return send_file(connection, request, response);
     if (response.is_streaming())
       return send_stream(connection, request, response);
+#ifdef CHHTTP_HAS_COMPRESSION
     if (options.auto_compress_response &&
         response.body.size() >= options.compression_threshold &&
         !response.headers.contains("Content-Encoding") &&
@@ -1342,6 +1480,7 @@ public:
       if (!encoding.empty())
         return send_compressed(connection, request, response, std::move(encoding));
     }
+#endif
     return detail::write_response(connection, request, response, options.request_timeout);
   }
 
@@ -1382,23 +1521,28 @@ public:
     co_return error;
   }
 
+#ifdef CHHTTP_HAS_COMPRESSION
   Task<ErrorInfo> send_compressed(
       const std::shared_ptr<detail::Connection> &connection,
       const Request &request, Response &response, std::string encoding) {
-    Result<std::string> compressed{ErrorInfo{Error::internal, "Compression pending"}};
-    co_await workers->execute([&] {
-      compressed = detail::compress(response.body, encoding);
+    detail::CompressedBlock block;
+    bool compressed = false;
+    // The logger observes the wire representation in response.body.
+    co_await workers->execute([&, separate = logger ? nullptr : &block] {
+      compressed = detail::compress_response(response.body, encoding, separate);
     });
     if (compressed) {
-      response.body = std::move(*compressed);
       response.headers.set("Content-Encoding", encoding);
       if (!detail::has_token(response.headers, "Vary", "Accept-Encoding") &&
           !detail::has_token(response.headers, "Vary", "*"))
         response.headers.add("Vary", "Accept-Encoding");
     }
-    co_return co_await detail::write_response(connection, request, response,
-                                               options.request_timeout);
+    const std::string_view payload = block.bytes
+        ? std::string_view{block.bytes.get(), block.size} : std::string_view{response.body};
+    co_return co_await detail::write_response_payload(connection, request, response, payload,
+                                                       options.request_timeout);
   }
+#endif
 
   ServerOptions options;
   Headers spare_headers;

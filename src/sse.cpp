@@ -7,6 +7,13 @@
 namespace chhttp {
 
 namespace {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+uint8x16_t line_breaks(uint8x16_t chars) noexcept {
+  return vorrq_u8(vceqq_u8(chars, vdupq_n_u8('\r')),
+                  vceqq_u8(chars, vdupq_n_u8('\n')));
+}
+#endif
+
 // For transport fragments use overlapping loads on a short tail. Large
 // batches commonly start with a short field, so check the first blocks
 // before scanning four at a time. Never load outside the borrowed bytes.
@@ -15,13 +22,9 @@ std::size_t find_line_break(std::string_view bytes) noexcept {
   std::size_t offset = 0;
   if constexpr (std::endian::native == std::endian::little) {
     const auto *input = reinterpret_cast<const std::uint8_t *>(bytes.data());
-    const auto matches = [](uint8x16_t chars) {
-      return vorrq_u8(vceqq_u8(chars, vdupq_n_u8('\r')),
-                      vceqq_u8(chars, vdupq_n_u8('\n')));
-    };
     const auto mask = [&](uint8x16_t chars) {
       // Narrow each matching byte to four bits, in input order.
-      const auto nibbles = vshrn_n_u16(vreinterpretq_u16_u8(matches(chars)), 4);
+      const auto nibbles = vshrn_n_u16(vreinterpretq_u16_u8(line_breaks(chars)), 4);
       return vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
     };
     if (bytes.size() >= 16) {
@@ -33,8 +36,8 @@ std::size_t find_line_break(std::string_view bytes) noexcept {
         }
         while (bytes.size() - offset >= 64) {
           const auto *p = input + offset;
-          const auto lo = vorrq_u8(matches(vld1q_u8(p)), matches(vld1q_u8(p + 16)));
-          const auto hi = vorrq_u8(matches(vld1q_u8(p + 32)), matches(vld1q_u8(p + 48)));
+          const auto lo = vorrq_u8(line_breaks(vld1q_u8(p)), line_breaks(vld1q_u8(p + 16)));
+          const auto hi = vorrq_u8(line_breaks(vld1q_u8(p + 32)), line_breaks(vld1q_u8(p + 48)));
           if (vmaxvq_u8(vorrq_u8(lo, hi))) break;
           offset += 64;
         }
@@ -62,112 +65,174 @@ std::size_t find_line_break(std::string_view bytes) noexcept {
 #endif
   return detail::find_byte_pair<'\r', '\n'>(bytes);
 }
+
+// Continuations of a fragmented line only need a yes/no answer. Two
+// overlapping loads cover all 16 to 32 bytes, without scanning the tail.
+bool short_fragment(std::string_view bytes) noexcept {
+  if (bytes.size() < 16 || bytes.size() > 32) return false;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const auto *p = reinterpret_cast<const std::uint8_t *>(bytes.data());
+  return !vmaxvq_u8(vorrq_u8(line_breaks(vld1q_u8(p)),
+                              line_breaks(vld1q_u8(p + bytes.size() - 16))));
+#else
+  return find_line_break(bytes) == std::string_view::npos;
+#endif
+}
 } // namespace
 
 class SseParser::Impl {
 public:
   explicit Impl(SseParserOptions value_options)
-      : options(std::move(value_options)), last_id(options.last_event_id) {}
+      : options(std::move(value_options)), storage{.id = options.last_event_id} {}
 
-  static void clear_buffer(std::string &buffer) {
-    if (buffer.capacity() > 64 * 1024) std::string{}.swap(buffer);
+  static constexpr std::size_t reuse_limit = 64 * 1024;
+  static constexpr std::size_t event_name_limit = 256;
+
+  static void clear_buffer(std::string &buffer, std::size_t limit = reuse_limit) {
+    if (buffer.capacity() > limit) std::string{}.swap(buffer);
     else buffer.clear();
   }
 
+  // Dispatch directly from the parser's event buffers. A handler may feed,
+  // finish or reset the parser recursively. Only then does it need a new
+  // event, carrying the last ID but leaving the current callback's data intact.
+  struct Dispatch {
+    Impl &parser;
+    SseEvent &event;
+    Dispatch *parent;
+    std::optional<SseEvent> nested;
+
+    Dispatch(Impl &owner, SseEvent &value)
+        : parser(owner), event(value), parent(std::exchange(owner.dispatching, this)) {}
+
+    ~Dispatch() {
+      parser.dispatching = parent;
+      if (nested) {
+        event = std::move(*nested);
+      } else {
+        clear_buffer(event.data);
+        clear_buffer(event.event, event_name_limit);
+        event.retry.reset();
+      }
+    }
+  };
+
+  SseEvent &next_event() {
+    if (!dispatching) return storage;
+    if (!dispatching->nested)
+      dispatching->nested.emplace(SseEvent{.id = dispatching->event.id});
+    return *dispatching->nested;
+  }
+
+  const std::string &last_id() const {
+    if (!dispatching) return storage.id;
+    return dispatching->nested ? dispatching->nested->id : dispatching->event.id;
+  }
+
   void reset() {
+    auto &event = next_event();
     clear_buffer(line);
-    clear_buffer(data);
-    clear_buffer(event_type);
-    last_id = std::string(options.last_event_id);
-    retry_delay.reset();
-    event_retry.reset();
+    clear_buffer(event.data);
+    clear_buffer(event.event, event_name_limit);
+    event.id = std::string(options.last_event_id);
+    has_retry = false;
+    event.retry.reset();
     first_line = true;
     skip_lf = false;
     failed = {};
   }
 
-  void dispatch() {
-    if (data.empty()) {
-      clear_buffer(event_type);
-      event_retry.reset();
+  void dispatch(SseEvent &event) {
+    if (event.data.empty()) {
+      clear_buffer(event.event, event_name_limit);
+      event.retry.reset();
       return;
     }
-    data.pop_back();
-    SseEvent event{.data = std::move(data),
-                   .event = event_type.empty() ? std::string("message") : std::move(event_type),
-                   .id = last_id,
-                   .retry = event_retry};
-    data.clear();
-    clear_buffer(event_type);
-    event_retry.reset();
+    event.data.pop_back();
+    deliver(event);
+  }
+
+  void deliver(SseEvent &event) {
+    if (event.event.empty()) event.event = "message";
+    Dispatch guard(*this, event);
     try {
       if (message_handler) message_handler(event);
       if (!event_handlers.empty()) {
         const auto found = event_handlers.find(event.event);
         if (found != event_handlers.end()) found->second(event);
       }
+      // A successful outer callback supersedes any nested parser error.
+      if (failed) failed = {};
     } catch (const std::exception &exception) {
       failed = {Error::internal,
                 "SSE callback failed: " + std::string(exception.what())};
-      return;
     } catch (...) {
       failed = {Error::internal, "SSE callback failed"};
-      return;
-    }
-    // A callback may re-enter feed(). As before, a successful outer
-    // dispatch supersedes a nested error when the callback returns.
-    if (failed) failed = {};
-    // Reuse common-sized event storage without retaining an unusually large
-    // event for the entire lifetime of a long-running stream.
-    if (event.data.capacity() <= 64 * 1024) {
-      data = std::move(event.data);
-      data.clear();
     }
   }
 
-  void process_line(std::string_view value, bool has_lf, bool last_field) {
+  static std::string_view data_field(std::string_view value) {
+    auto field = value.size() == 4 ? std::string_view{} : value.substr(5);
+    if (field.starts_with(' ')) field.remove_prefix(1);
+    return field;
+  }
+
+  bool accepts_data(const SseEvent &event, std::size_t size) {
+    if (size < options.max_event_size &&
+        !exceeds_event_limit(event.data.size(), event.event.size(), event.id.size(), size + 1))
+      return true;
+    failed = {Error::body_too_large, "SSE event exceeds configured limit"};
+    return false;
+  }
+
+  template <bool Fragmented>
+  void process_line(SseEvent &event, std::string_view value, bool has_lf) {
     if (first_line) {
       first_line = false;
       if (value.starts_with("\xEF\xBB\xBF")) value.remove_prefix(3);
     }
-    if (value.empty()) return dispatch();
+    if (value.empty()) return dispatch(event);
     if (value.front() == ':') return;
-    const auto exceeds_event_limit = [&](std::size_t data_size,
-                                         std::size_t type_size,
-                                         std::size_t id_size) {
-      auto remaining = options.max_event_size;
-      for (auto size : {data_size, type_size, id_size}) {
-        if (size > remaining) return true;
-        remaining -= size;
-      }
-      return false;
-    };
     if (value.starts_with("data:") || value == "data") {
-      auto field_value = value.size() == 4 ? std::string_view{} : value.substr(5);
-      if (!field_value.empty() && field_value.front() == ' ')
-        field_value.remove_prefix(1);
-      if (field_value.size() >= options.max_event_size ||
-          data.size() > options.max_event_size - field_value.size() - 1 ||
-          exceeds_event_limit(data.size() + field_value.size() + 1,
-                               event_type.size(), last_id.size())) {
-        failed = {Error::body_too_large, "SSE event exceeds configured limit"};
-        return;
-      }
+      const auto field_value = data_field(value);
+      if (!accepts_data(event, field_value.size())) return;
       if (has_lf && !field_value.empty()) {
         // A borrowed LF-terminated line already includes the separator.
-        data.append(field_value.data(), field_value.size() + 1);
-      } else if (last_field && data.empty() && field_value.size() > data.capacity()) {
-        // A fragmented single-field event owns the whole line. Reuse its
-        // storage only when the next line is known to be empty.
-        line.erase(0, line.size() - field_value.size());
-        data.swap(line);
-        data.push_back('\n');
+        event.data.append(field_value.data(), field_value.size() + 1);
       } else {
-        if (!field_value.empty()) data.append(field_value);
+        auto &data = event.data;
+        if (Fragmented && data.empty() && field_value.size() >= data.capacity()) {
+          // Reuse a completed fragment, including enough room for the LF.
+          // If growth overshot the cache limit, retain space for a whole
+          // line of this size so the next event can reuse it.
+          if (line.capacity() > reuse_limit && line.size() < reuse_limit) {
+            data.reserve(line.size());
+            data.append(field_value);
+          } else {
+            line.erase(0, line.size() - field_value.size());
+            data.swap(line);
+          }
+        } else if (!field_value.empty()) {
+          data.append(field_value);
+        }
         data.push_back('\n');
       }
       return;
     }
+    metadata(event, value);
+  }
+
+  bool exceeds_event_limit(std::size_t data_size, std::size_t type_size,
+                           std::size_t id_size, std::size_t extra = 0) const {
+    auto remaining = options.max_event_size;
+    for (auto size : {data_size, type_size, id_size}) {
+      if (size > remaining) return true;
+      remaining -= size;
+    }
+    return extra > remaining;
+  }
+
+  void metadata(SseEvent &event, std::string_view value) {
     const auto colon = value.find(':');
     const auto field = value.substr(0, colon);
     auto field_value = colon == std::string_view::npos
@@ -176,18 +241,18 @@ public:
     if (!field_value.empty() && field_value.front() == ' ')
       field_value.remove_prefix(1);
     if (field == "event") {
-      if (exceeds_event_limit(data.size(), field_value.size(), last_id.size())) {
+      if (exceeds_event_limit(event.data.size(), field_value.size(), event.id.size())) {
         failed = {Error::body_too_large, "SSE event exceeds configured limit"};
         return;
       }
-      event_type = field_value;
+      event.event = field_value;
     } else if (field == "id" &&
                field_value.find('\0') == std::string_view::npos) {
-      if (exceeds_event_limit(data.size(), event_type.size(), field_value.size())) {
+      if (exceeds_event_limit(event.data.size(), event.event.size(), field_value.size())) {
         failed = {Error::body_too_large, "SSE event ID exceeds configured limit"};
         return;
       }
-      last_id = field_value;
+      event.id = field_value;
     } else if (field == "retry") {
       std::uint64_t milliseconds = 0;
       const auto converted = std::from_chars(
@@ -198,9 +263,17 @@ public:
           milliseconds <= static_cast<std::uint64_t>(
                               std::chrono::milliseconds::max().count())) {
         retry_delay = std::chrono::milliseconds(milliseconds);
-        event_retry = retry_delay;
+        has_retry = true;
+        event.retry = retry_delay;
       }
     }
+  }
+
+  void consume_break(std::string_view &bytes, std::size_t end) {
+    const bool cr = bytes[end] == '\r';
+    bytes.remove_prefix(end + 1);
+    skip_lf = cr && bytes.empty();
+    if (cr && bytes.starts_with('\n')) bytes.remove_prefix(1);
   }
 
   ErrorInfo feed(std::string_view bytes) {
@@ -209,75 +282,90 @@ public:
       skip_lf = false;
       if (bytes.front() == '\n') bytes.remove_prefix(1);
     }
-    if (bytes.size() == 1 && bytes.front() != '\r' && bytes.front() != '\n' &&
-        line.size() < options.max_line_size) {
-      line.push_back(bytes.front());
-      return {};
+    auto &event = dispatching ? next_event() : storage;
+    // Only the first line may span the previous chunk.
+    if (!line.empty() && !bytes.empty()) {
+      const auto end = find_line_break(bytes);
+      const auto count = std::min(bytes.size(), end);
+      if (count > options.max_line_size - line.size()) return line_too_large();
+      line.append(bytes.substr(0, count));
+      if (end == std::string_view::npos) return {};
+      process_line<true>(event, line, false);
+      if (failed) return failed;
+      clear_buffer(line);
+      consume_break(bytes, end);
     }
     while (!bytes.empty()) {
-      std::size_t end = 0;
-      if (line.empty() && (bytes.front() == '\n' || bytes.front() == '\r')) {
+      if (bytes.front() == '\n' || bytes.front() == '\r') {
         first_line = false;
-        dispatch();
+        dispatch(event);
+        if (failed) return failed;
+        if (!line.empty()) clear_buffer(line);
+        consume_break(bytes, 0);
       } else {
-        end = find_line_break(bytes);
-        const auto count = end == std::string_view::npos ? bytes.size() : end;
-        if (count > options.max_line_size ||
-            line.size() > options.max_line_size - count) {
-          failed = {Error::body_too_large, "SSE line exceeds configured limit"};
-          return failed;
-        }
+        const auto end = find_line_break(bytes);
         if (end == std::string_view::npos) {
-          if (line.empty() && data.empty() && data.capacity() > line.capacity() &&
+          if (bytes.size() > options.max_line_size) return line_too_large();
+          if (event.data.empty() && event.data.capacity() > line.capacity() &&
               bytes.starts_with("data:"))
-            line.swap(data);
+            line.swap(event.data);
           line.append(bytes);
           break;
         }
-        const auto segment = bytes.substr(0, count);
-        // Complete lines can be parsed directly from the caller's chunk.
-        if (line.empty()) {
-          process_line(segment, bytes[end] == '\n', false);
+        if (end > options.max_line_size) return line_too_large();
+        const auto value = bytes.substr(0, end);
+        const bool lf = bytes[end] == '\n';
+        consume_break(bytes, end);
+        if (event.data.empty() && !bytes.empty() &&
+            (bytes.front() == '\r' || bytes.front() == '\n') && value.starts_with("data:")) {
+          // A complete single-line payload followed by an empty line can
+          // go directly to the handler. Still charge the implicit LF
+          // against max_event_size, even though it need not be stored.
+          const auto field = data_field(value);
+          if (!accepts_data(event, field.size())) return failed;
+          first_line = false;
+          event.data.assign(field);
+          deliver(event);
+          if (failed) return failed;
+          if (!line.empty()) clear_buffer(line);
+          consume_break(bytes, 0);
         } else {
-          line.append(segment);
-          auto rest = bytes.substr(end + 1);
-          if (bytes[end] == '\r' && rest.starts_with('\n')) rest.remove_prefix(1);
-          process_line(line, false, rest.starts_with('\n') || rest.starts_with('\r'));
+          process_line<false>(event, value, lf);
+          if (failed) return failed;
         }
       }
-      if (failed) return failed;
-      if (!line.empty()) clear_buffer(line);
-      const bool cr = bytes[end] == '\r';
-      bytes.remove_prefix(end + 1);
-      skip_lf = cr && bytes.empty();
-      if (cr && bytes.starts_with('\n')) bytes.remove_prefix(1);
     }
     return {};
   }
 
+  ErrorInfo line_too_large() {
+    failed = {Error::body_too_large, "SSE line exceeds configured limit"};
+    return failed;
+  }
+
   ErrorInfo finish() {
     if (failed) return failed;
+    auto &event = next_event();
     // EOF is not an event delimiter. A final event is dispatched only after an
     // empty line; any partial line or accumulated data is intentionally lost.
     clear_buffer(line);
-    clear_buffer(data);
-    clear_buffer(event_type);
-    event_retry.reset();
+    clear_buffer(event.data);
+    clear_buffer(event.event, event_name_limit);
+    event.retry.reset();
     skip_lf = false;
     return {};
   }
 
   SseParserOptions options;
+  bool first_line{true};
+  bool skip_lf{false};
+  bool has_retry{false};
   MessageHandler message_handler;
   std::unordered_map<std::string, MessageHandler> event_handlers;
   std::string line;
-  std::string data;
-  std::string event_type;
-  std::string last_id;
-  std::optional<std::chrono::milliseconds> retry_delay;
-  std::optional<std::chrono::milliseconds> event_retry;
-  bool first_line{true};
-  bool skip_lf{false};
+  SseEvent storage;
+  Dispatch *dispatching{};
+  std::chrono::milliseconds retry_delay{};
   ErrorInfo failed;
 };
 
@@ -299,6 +387,18 @@ SseParser &SseParser::on_event(std::string event, MessageHandler handler) {
 
 ErrorInfo SseParser::feed(std::string_view bytes) {
   if (!impl_) return {Error::internal, "Empty SSE parser"};
+  if (bytes.size() == 1 && bytes.front() != '\r' && bytes.front() != '\n' &&
+      !impl_->failed && impl_->line.size() < impl_->options.max_line_size) {
+    impl_->skip_lf = false;
+    impl_->line.push_back(bytes.front());
+    return {};
+  }
+  if (!impl_->line.empty() && !impl_->failed &&
+      bytes.size() <= impl_->options.max_line_size - impl_->line.size() &&
+      short_fragment(bytes)) {
+    impl_->line.append(bytes);
+    return {};
+  }
   return impl_->feed(bytes);
 }
 
@@ -312,11 +412,12 @@ void SseParser::reset() {
 }
 
 std::string SseParser::last_event_id() const {
-  return impl_ ? impl_->last_id : std::string{};
+  return impl_ ? impl_->last_id() : std::string{};
 }
 
 std::optional<std::chrono::milliseconds> SseParser::retry() const {
-  return impl_ ? impl_->retry_delay : std::nullopt;
+  if (impl_ && impl_->has_retry) return impl_->retry_delay;
+  return std::nullopt;
 }
 
 class SseClient::Impl {

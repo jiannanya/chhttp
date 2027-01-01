@@ -7,10 +7,13 @@ struct TransportPair {
   std::shared_ptr<chhttp::detail::Connection> sender;
   std::shared_ptr<chhttp::detail::Connection> receiver;
 
-  void connect() {
+  std::shared_ptr<chhttp::detail::Runtime> peer_runtime;
+
+  void connect(bool separate_loops = false) {
+    if (separate_loops) peer_runtime = std::make_shared<chhttp::detail::Runtime>();
     std::promise<std::shared_ptr<chhttp::detail::Connection>> accepted;
     auto created = chhttp::detail::Listener::create(
-        runtime, "127.0.0.1", 0, 16,
+        peer_runtime ? peer_runtime : runtime, "127.0.0.1", 0, 16,
         [&](auto connection) { accepted.set_value(std::move(connection)); }, false);
     CHECK(created);
     listener = *created;
@@ -34,6 +37,7 @@ struct TransportPair {
     if (receiver) receiver->close();
     if (listener) listener->close();
     runtime->stop();
+    if (peer_runtime) peer_runtime->stop();
   }
 };
 
@@ -98,6 +102,137 @@ TEST(connect_cancellation_before_and_after_start_preserves_loop_lifetime) {
 }
 
 #ifdef CHHTTP_HAS_COMPRESSION
+TEST(compressed_responses_keep_the_encoded_bytes_for_writes_and_loggers) {
+  const std::string small(1024, 'a');
+  std::string large(256 * 1024, 'b');
+  for (std::size_t i = 0; i < large.size(); ++i)
+    large[i] = static_cast<char>((i * 7 + i / 41) % 251);
+  for (bool log : {false, true}) {
+    std::atomic<int> verified{};
+    chhttp::Server server({.compression_threshold = 0});
+    server.get("/", [&](const auto &request, auto &response) {
+      response.body = request.headers.contains("X-Large") ? large : small;
+    });
+    if (log) {
+      server.set_logger([&](const auto &request, const auto &response) {
+        auto decoded = chhttp::detail::decompress(
+            response.body, response.headers.get("Content-Encoding"), large.size());
+        if (decoded && *decoded == (request.headers.contains("X-Large") ? large : small))
+          ++verified;
+      });
+    }
+    CHECK(server.start("127.0.0.1", 0));
+    chhttp::Client client("http://127.0.0.1:" + std::to_string(server.port()),
+                          {.auto_decompress = false});
+    for (const auto *coding : {"gzip", "deflate", "zstd", "br"}) {
+      for (bool use_large : {false, true}) {
+        chhttp::Headers headers{{"Accept-Encoding", coding}};
+        if (use_large) headers.set("X-Large", "yes");
+        auto wire = client.get("/", std::move(headers));
+        auto expected = chhttp::detail::compress(use_large ? large : small, coding);
+        CHECK(wire && expected && wire->body == *expected);
+        CHECK(wire->headers.get("Content-Encoding") == coding);
+        CHECK(wire->headers.get("Content-Length") == std::to_string(expected->size()));
+      }
+    }
+    server.stop();
+    CHECK(verified == (log ? 8 : 0));
+  }
+}
+
+TEST(direct_encoded_responses_preserve_the_pipeline_and_rejected_wire_bytes) {
+  using namespace chhttp::detail;
+  TransportPair pair;
+  pair.connect();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await resume_on(pair.runtime);
+    const std::string next = "HTTP/1.1 204 No Content\r\n\r\n";
+    const auto send = [&](std::string_view bytes) {
+      CHECK(pair.receiver->pending_read_);
+      pair.receiver->finish_read(Connection::ReadChunk::copy_of(bytes));
+    };
+    HttpReadLimits limits;
+    limits.auto_decompress = true;
+    for (const std::string coding : {"gzip", "zstd"}) {
+      const std::string text(81000, 'a');
+      auto encoded = compress(text, coding);
+      CHECK(encoded);
+      const std::string head = "HTTP/1.1 200 OK\r\nContent-Encoding: " + coding +
+          "\r\nContent-Length: " + std::to_string(encoded->size()) + "\r\n\r\n";
+      for (const bool awaited : {false, true}) {
+        for (const bool reject : {false, true}) {
+          ReadBuffer input;
+          HttpReadOptions options{.limits = limits};
+          std::string output;
+          auto consume = [&](std::string_view part) {
+            output.append(part);
+            return !reject;
+          };
+          if (awaited) {
+            options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
+              co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+              co_return consume(part);
+            };
+          } else options.on_data = consume;
+          auto response = read_response(pair.receiver, input, "GET", options);
+          send(head + *encoded + next);
+          auto result = co_await std::move(response);
+          if (reject) {
+            CHECK(!result && result.error().code == chhttp::Error::cancelled);
+            CHECK(input.view() == *encoded + next);
+          } else {
+            CHECK(result && result->body.empty() && output == text && input.view() == next);
+          }
+        }
+      }
+      ReadBuffer input;
+      HttpReadOptions options{.limits = limits};
+      auto response = read_response(pair.receiver, input, "GET", options);
+      send(head + encoded->substr(0, 3));
+      CHECK(!response.ready());
+      send(encoded->substr(3) + next);
+      auto result = co_await std::move(response);
+      CHECK(result && result->body == text && input.view() == next);
+    }
+
+    // Many small chunks can finish without producing any data. A later
+    // callback may suspend on a different loop and still borrow its bytes.
+    auto other = std::make_shared<Runtime>();
+    std::mt19937 random(36);
+    std::string text(8193, '\0');
+    for (auto &byte : text) byte = static_cast<char>(random());
+    auto encoded = compress(text, "zstd");
+    CHECK(encoded);
+    ReadBuffer input;
+    input.append_view("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                      "Content-Encoding: zstd\r\n\r\n");
+    std::string_view bytes = *encoded;
+    while (!bytes.empty()) {
+      const auto part = bytes.substr(0, 256);
+      char digits[16];
+      const auto end = std::to_chars(digits, digits + sizeof(digits), part.size(), 16).ptr;
+      input.append_view({digits, static_cast<std::size_t>(end - digits)});
+      input.append_view("\r\n");
+      input.append_view(part);
+      input.append_view("\r\n");
+      bytes.remove_prefix(part.size());
+    }
+    input.append_view("0\r\n\r\n" + next);
+    std::string received;
+    HttpReadOptions options{.limits = limits};
+    options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
+      co_await resume_on(other);
+      received.append(part);
+      co_return true;
+    };
+    auto response = co_await read_response(pair.receiver, input, "GET", options);
+    CHECK(response && response->body.empty() && received == text && input.view() == next);
+    CHECK(pair.runtime->on_loop_thread());
+    other->stop();
+  };
+  run().get();
+}
+
 TEST(decoded_blocks_keep_callback_boundaries_across_await_and_truncation) {
   auto runtime = std::make_shared<chhttp::detail::Runtime>();
   auto connection = std::make_shared<chhttp::detail::Connection>(runtime);
@@ -162,7 +297,7 @@ TEST(response_storage_reuse_preserves_replay_progress_and_pipeline) {
     const auto head = [&](int status) {
       return "HTTP/1.1 " + std::to_string(status) + " Status\r\nContent-Length: 4096\r\n\r\n";
     };
-    for (int status : {200, 201, 307, 308, 401}) {
+    for (int status : {200, 201, 301, 302, 303, 307, 308, 400, 401, 413, 500}) {
       std::string upload(content.size(), 'u');
       chhttp::detail::ReadBuffer buffer;
       buffer.append("HTTP/1.1 100 Continue\r\n\r\n" + head(status) + content + "next");
@@ -177,14 +312,14 @@ TEST(response_storage_reuse_preserves_replay_progress_and_pipeline) {
           pair.receiver, buffer, "POST", options, &upload);
       CHECK(response && response->body == content && buffer.view() == "next");
       CHECK(delivery.started && delivery.head_accepted);
-      if (status < 300) CHECK(upload.empty());
+      if (status < 300 || (status >= 400 && status != 401)) CHECK(upload.empty());
       else CHECK(upload == std::string(content.size(), 'u'));
     }
 
     for (bool streaming : {false, true}) {
       std::string upload(streaming ? 128 * 1024 : content.size(), 'u');
       chhttp::detail::ReadBuffer buffer;
-      buffer.append(head(200) + content.substr(0, 17));
+      buffer.append(head(streaming ? 413 : 200) + content.substr(0, 17));
       chhttp::detail::HttpReadOptions options;
       std::vector<std::uint64_t> progress;
       std::string bytes;
@@ -239,26 +374,110 @@ TEST(direct_http_reads_preserve_pipeline_bytes_and_rejected_prefixes) {
       auto followup = co_await chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
       CHECK(followup && followup->status == 204 && buffer.empty());
     }
-    for (const bool reject_head : {false, true}) {
+    enum class Refusal { head, head_throw, data, data_throw, progress };
+    for (const auto failure : {Refusal::head, Refusal::head_throw, Refusal::data,
+                               Refusal::data_throw, Refusal::progress}) {
+      const bool reject_head = failure == Refusal::head || failure == Refusal::head_throw;
+      const bool throws = failure == Refusal::head_throw || failure == Refusal::data_throw;
       for (const std::string prefix : {"bo", "body"}) {
         chhttp::detail::ReadBuffer buffer;
         chhttp::RequestOptions request;
         chhttp::detail::ResponseDelivery delivery{&request.on_response_head};
         chhttp::detail::HttpReadOptions options;
         options.delivery = &delivery;
-        if (reject_head) request.on_response_head = [](const auto &) { return false; };
         chhttp::detail::DownloadProgress download;
-        if (!reject_head) {
+        if (reject_head) {
+          request.on_response_head = [&](const auto &) {
+            if (throws) throw std::runtime_error("head");
+            return false;
+          };
+        } else if (failure == Refusal::progress) {
           download.update = [](const auto &) { return false; };
           options.progress = &download;
+        } else {
+          options.on_data = [&](std::string_view) {
+            if (throws) throw std::runtime_error("data");
+            return false;
+          };
         }
         auto task = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
-        send(head + prefix);
+        const auto tail = prefix + (prefix.size() == 4 ? next : "");
+        send(head + tail);
         CHECK(task.ready());
         auto result = co_await std::move(task);
-        CHECK(!result && result.error().code == chhttp::Error::cancelled);
+        CHECK(!result && result.error().code ==
+                             (throws ? chhttp::Error::internal : chhttp::Error::cancelled));
         CHECK(delivery.started && delivery.head_accepted == !reject_head);
-        CHECK(buffer.view() == prefix);
+        CHECK(buffer.view() == tail);
+      }
+    }
+  };
+  run().get();
+}
+
+TEST(awaited_response_prefix_survives_overlap_rejection_and_pipeline) {
+  using chhttp::detail::Connection;
+  TransportPair pair;
+  pair.connect();
+  const auto other = std::make_shared<chhttp::detail::Runtime>();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(pair.runtime);
+    // Give the reader one deterministic transport block, including the
+    // payload prefix, without depending on how TCP splits a write.
+    const auto send = [&](std::string_view data) {
+      CHECK(pair.receiver->pending_read_);
+      uv_buf_t block;
+      Connection::allocate(reinterpret_cast<uv_handle_t *>(&pair.receiver->tcp_),
+                           chhttp::detail::read_block_size, &block);
+      CHECK(block.base && block.len >= data.size());
+      std::memcpy(block.base, data.data(), data.size());
+      pair.receiver->finish_read(Connection::ReadChunk{
+          Connection::ReadChunk::Storage(block.base), data.size()});
+    };
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 512\r\n\r\n";
+    const std::string payload(512, 'x');
+    const std::string next = "HTTP/1.1 204 No Content\r\n\r\n";
+    for (bool complete : {false, true}) {
+      for (int failure = 0; failure <= 4; ++failure) {
+        auto gate = std::make_shared<HandoffGate>();
+        std::string received;
+        chhttp::detail::ReadBuffer buffer;
+        chhttp::detail::HttpReadOptions options;
+        options.on_data = [&](std::string_view part) -> chhttp::Task<bool> {
+          CHECK(pair.receiver->on_loop_thread());
+          if (received.empty()) co_await HandoffGateAwaiter{gate};
+          received.append(part);
+          if (complete) co_await chhttp::detail::resume_on(other);
+          if (failure == 2) throw std::runtime_error("data");
+          co_return failure != 1;
+        };
+        chhttp::detail::DownloadProgress download;
+        options.progress = &download;
+        download.update = [&](const auto &state) {
+          CHECK(pair.receiver->on_loop_thread() && state.transferred == received.size());
+          if (failure == 4) throw std::runtime_error("progress");
+          return failure != 3;
+        };
+        auto response = chhttp::detail::read_response(pair.receiver, buffer, "GET", options);
+        const auto first = complete ? payload + next : payload.substr(0, 128);
+        send(head + first);
+        CHECK(gate->armed.load() && !response.ready());
+        auto read = pair.receiver->read(std::chrono::seconds(5), true);
+        send(std::string(1024, 'z'));
+        auto overlapping = co_await std::move(read);
+        CHECK(overlapping && overlapping->size() == 1024);
+        gate->open();
+        if (!complete && !failure) send(payload.substr(128) + next);
+        auto result = co_await std::move(response);
+        if (!failure) {
+          CHECK(result && received == payload && result->body.empty());
+          CHECK(buffer.view() == next);
+        } else {
+          CHECK(!result && received == payload.substr(0, complete ? 512 : 128));
+          CHECK(result.error().code == (failure % 2 ? chhttp::Error::cancelled
+                                                     : chhttp::Error::internal));
+          CHECK(buffer.view() == first);
+        }
       }
     }
   };
@@ -466,7 +685,7 @@ TEST(owned_request_target_preserves_url_resolution_and_errors) {
     auto parsed = chhttp::detail::parse_url(std::string(input) + "://example.com?q");
     const bool secure = std::string_view(canonical) == "https" ||
                         std::string_view(canonical) == "wss";
-    CHECK(parsed && parsed->scheme == canonical && parsed->secure == secure);
+    CHECK(parsed && parsed->scheme() == canonical && parsed->secure == secure);
     CHECK(parsed->port == (secure ? 443 : 80) && parsed->target == "/?q");
   }
   const auto unsupported = chhttp::detail::parse_url("HtTp+X://example.com/");
@@ -678,7 +897,7 @@ TEST(immediate_read_checks_cancellation_before_consuming_bytes) {
 }
 
 TEST(immediate_read_isolates_overlapping_callbacks_on_independent_loops) {
-  std::array<TransportPair, 4> pairs;
+  std::array<TransportPair, 6> pairs;
   for (auto &pair : pairs) pair.connect();
   std::atomic_size_t arrived{0};
   std::promise<void> release;
@@ -687,7 +906,7 @@ TEST(immediate_read_isolates_overlapping_callbacks_on_independent_loops) {
     co_await chhttp::detail::resume_on(pair.runtime);
     constexpr auto timeout = std::chrono::seconds(5);
     if (co_await pair.sender->write(std::string(1, marker), timeout)) co_return false;
-    // Hold both scratch blocks until further readers have taken the owned
+    // Hold every scratch block until further readers have taken the owned
     // fallback. Every callback must still see its own byte after the overlap.
     auto result = co_await pair.receiver->read_immediate(timeout, [&](std::string_view input) {
       if (++arrived == pairs.size()) release.set_value();
@@ -701,6 +920,27 @@ TEST(immediate_read_isolates_overlapping_callbacks_on_independent_loops) {
   bool valid = true;
   for (auto &read : reads) valid &= read.get();
   CHECK(valid);
+}
+
+TEST(awaited_reads_retain_distinct_blocks_until_released_off_loop) {
+  TransportPair pair;
+  pair.connect();
+  constexpr auto timeout = std::chrono::seconds(5);
+  for (int round = 0; round < 2; ++round) {
+    // Keep more reads alive than there are scratch slots. The calling
+    // thread releases them before the next round reuses the same socket.
+    std::vector<chhttp::detail::Connection::ReadChunk> held;
+    const std::string input = round ? "another" : "example";
+    for (char byte : input) {
+      CHECK(!pair.sender->write(std::string(1, byte), timeout).get());
+      auto chunk = pair.receiver->read(timeout).get();
+      CHECK(chunk && !chunk->eof);
+      held.emplace_back(std::move(*chunk));
+    }
+    std::string result;
+    for (const auto &chunk : held) result.append(chunk.view());
+    CHECK(result == input);
+  }
 }
 
 TEST(immediate_read_preserves_awaited_body_across_another_read_on_the_loop) {
@@ -772,6 +1012,58 @@ TEST(redirect_chain_releases_request_inputs_before_result_collection) {
   CHECK(task.ready() && weak.expired());
   auto result = task.get();
   CHECK(result && result->body == "done" && hops == 13);
+}
+
+TEST(stream_upload_redirects_replay_then_release_the_producer) {
+  chhttp::Server server;
+  server.post("/start", [](const auto &request, auto &response) {
+    CHECK(request.body == "stream");
+    response.set_redirect("/again", 307);
+  });
+  server.post("/again", [](const auto &request, auto &response) {
+    CHECK(request.body == "stream");
+    response.set_redirect("/done", 303);
+  });
+  server.get("/done", [](const auto &request, auto &response) {
+    CHECK(request.body.empty() && !request.has_header("Transfer-Encoding"));
+    response.body = "ok";
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+  for (bool forwarded : {false, true}) {
+    std::stop_source stop;
+    unsigned writes = 0;
+    std::uint64_t downloaded = 0;
+    std::weak_ptr<std::string> producer;
+    chhttp::Task<chhttp::ResponseResult> pending;
+    {
+      auto block = std::make_shared<std::string>("stream");
+      producer = block;
+      chhttp::Request request;
+      request.method = "POST";
+      request.target = "/start";
+      if (forwarded) request.path = "/original";
+      request.set_stream_body([block](auto &writer) -> chhttp::Task<void> {
+        CHECK(co_await writer.write(*block));
+      }, forwarded ? std::optional<std::uint64_t>(block->size()) : std::nullopt);
+      chhttp::RequestOptions options;
+      options.idle_timeout = std::chrono::seconds(5);
+      options.stop_token = stop.get_token();
+      options.on_upload_progress = [&](const auto &update) {
+        CHECK(update.transferred == 6);
+        ++writes;
+        return true;
+      };
+      options.on_progress = [&](std::uint64_t current, std::uint64_t) {
+        downloaded = current;
+        return true;
+      };
+      pending = client.request(std::move(request), std::move(options));
+    }
+    const auto result = pending.get();
+    CHECK(result && result->body == "ok" && writes == 2 && downloaded == 2);
+    CHECK(producer.expired());
+  }
 }
 
 TEST(client_pool_preserves_origins_across_out_of_order_releases) {
@@ -875,6 +1167,143 @@ TEST(server_sessions_survive_out_of_order_disconnects_and_restart) {
       CHECK(response && response->body == "ok");
     }
     server.stop();
+  }
+}
+
+TEST(upload_consumers_preserve_custom_source_errors_and_empty_callbacks) {
+  struct ThrowingSource : FileTestBodySource {
+    chhttp::Task<chhttp::ErrorInfo> consume(chhttp::AsyncBodyConsumer) override {
+      throw std::runtime_error("source failure");
+    }
+  };
+  const auto fails = [](chhttp::Task<chhttp::ErrorInfo> task, std::string_view message) {
+    try {
+      (void)task.get();
+    } catch (const std::runtime_error &error) {
+      return std::string_view(error.what()) == message;
+    }
+    return false;
+  };
+  chhttp::RequestBodyStream throwing(std::make_shared<ThrowingSource>());
+  CHECK(fails(throwing.discard(), "source failure"));
+  CHECK(fails(throwing.consume([](std::string_view) { return true; }), "source failure"));
+  CHECK(throwing.consume(chhttp::BodyConsumer{}).get().code == chhttp::Error::invalid_argument);
+  chhttp::RequestBodyStream custom(std::make_shared<FileTestBodySource>());
+  CHECK(fails(custom.consume([](std::string_view) -> bool {
+    throw std::runtime_error("consumer failure");
+  }), "consumer failure"));
+  CHECK(custom.consume([](std::string_view) { return false; }).get().code ==
+        chhttp::Error::cancelled);
+  CHECK(!custom.discard().get() && custom.complete());
+}
+
+TEST(upload_consumers_preserve_chunks_trailers_and_errors) {
+  chhttp::Server server;
+  server.post_stream("/{mode}", [](auto &request, auto &body, auto &response) -> chhttp::Task<void> {
+    std::string seen;
+    auto error = co_await body.consume([&](std::string_view bytes) {
+      seen.append(bytes);
+      CHECK(body.received() == seen.size());
+      if (request.path == "/throw") throw std::runtime_error("stop");
+      return request.path != "/reject";
+    });
+    CHECK(body.consumed() && body.complete() == !error);
+    const auto second = co_await body.discard();
+    CHECK(second.code == (error ? chhttp::Error::cancelled : chhttp::Error::invalid_argument));
+    if (request.path == "/reject") CHECK(error.code == chhttp::Error::cancelled);
+    if (request.path == "/throw") CHECK(error.code == chhttp::Error::internal);
+    response.body = error ? error.message : seen + "/" + request.get_header("X-End");
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  const auto replies = raw_http_exchange(
+      server.port(), "POST /read HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                     "3\r\none\r\n3\r\ntwo\r\n0\r\nX-End: done\r\n\r\n"
+                     "POST /next HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n"
+                     "Connection: close\r\n\r\nend");
+  const auto first = replies.find("onetwo/done");
+  const auto second = replies.find("end/");
+  CHECK(first < second && second != std::string::npos);
+  chhttp::Client client("http://127.0.0.1:" + std::to_string(server.port()));
+  auto rejected = client.post("/reject", "abc", "text/plain");
+  CHECK(rejected && rejected->body == "HTTP async body callback cancelled the transfer");
+  auto failed = client.post("/throw", "abc", "text/plain");
+  CHECK(failed && failed->body == "HTTP body callback failed: stop");
+}
+
+TEST(upload_writes_keep_pending_bytes_and_report_only_payload_progress) {
+  constexpr std::array sizes{1u, 23u, 64u, 1023u, 1024u, 1025u, 4096u, 8192u, 8193u, 16384u};
+  std::string expected;
+  std::vector<std::size_t> offsets;
+  for (unsigned i = 0; i < 144; ++i) {
+    expected.append(sizes[i % sizes.size()], static_cast<char>(i));
+    offsets.push_back(expected.size());
+  }
+  chhttp::Server server;
+  server.post_async("/", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+    response.status = request.body == expected ? 204 : 400;
+    co_return;
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+  for (bool fixed : {false, true}) {
+    chhttp::Request request;
+    request.method = "POST";
+    request.set_stream_body([&](auto &writer) -> chhttp::Task<void> {
+      std::string data;
+      CHECK(co_await writer.write(""));
+      for (unsigned i = 0; i < offsets.size(); ++i) {
+        data.assign(sizes[i % sizes.size()], static_cast<char>(i));
+        auto pending = writer.write(data);
+        std::fill(data.begin(), data.end(), '!');
+        CHECK(co_await std::move(pending));
+      }
+      CHECK(co_await writer.flush());
+    }, fixed ? std::optional<std::uint64_t>(expected.size()) : std::nullopt);
+    std::size_t count = 0;
+    chhttp::RequestOptions options;
+    options.on_upload_progress = [&](const auto &progress) {
+      CHECK(count < offsets.size() && progress.transferred == offsets[count]);
+      CHECK(fixed ? progress.total == expected.size() : !progress.total);
+      ++count;
+      return true;
+    };
+    auto result = client.request(std::move(request), std::move(options)).get();
+    CHECK(result && result->status == 204 && count == offsets.size());
+  }
+}
+
+TEST(upload_writer_detaches_progress_when_a_producer_leaves_a_write_pending) {
+  for (bool throws : {false, true}) {
+    TransportPair pair;
+    pair.connect();
+    chhttp::StreamWriter retained;
+    const auto run = [&]() -> chhttp::Task<void> {
+      co_await chhttp::detail::resume_on(pair.runtime);
+      chhttp::detail::OutgoingRequest request;
+      request.method = "POST";
+      chhttp::detail::OutgoingRequest::Stream stream{.length = 64};
+      request.stream = &stream;
+      chhttp::Task<bool> pending;
+      unsigned callbacks = 0;
+      stream.produce = [&](auto &writer) -> chhttp::Task<void> {
+        retained = writer;
+        // Force the transport to queue this block until the loop runs again.
+        pair.sender->immediate_writes_ = 64;
+        pending = writer.write(std::string(64, 'x'));
+        if (throws) throw std::runtime_error("producer stopped");
+        co_return;
+      };
+      const auto error = co_await chhttp::detail::write_request(
+          pair.sender, request, "/", std::chrono::seconds(5),
+          [&](const auto &) { ++callbacks; return true; });
+      CHECK(error.code == (throws ? chhttp::Error::internal : chhttp::Error::protocol));
+      CHECK(error.transfer && error.transfer->uploaded == 0);
+      CHECK(!pending.ready() && !retained.open());
+      CHECK(co_await std::move(pending));
+      CHECK(callbacks == 0 && !pair.sender->pending_write_);
+    };
+    run().get();
+    CHECK(!retained.write("late").get() && !retained.flush().get());
   }
 }
 
@@ -1008,7 +1437,8 @@ TEST(websocket_pending_send_owns_input_before_the_caller_reuses_it) {
     auto two = co_await receiver.read();
     CHECK(one && two && one->data == "first" && two->data == "second");
     pair.limit_buffers();
-    for (const auto size : {125u, 126u, 4096u, 65535u, 65536u, 65537u}) {
+    for (const auto size : {32u, 64u, 125u, 126u, 4096u, 16383u, 16384u,
+                            65535u, 65536u, 65537u, 131073u}) {
       std::string expected(size, 'x');
       for (std::size_t i = 0; i < size; ++i) expected[i] = static_cast<char>(i * 37);
       std::string data = expected;
@@ -1030,6 +1460,58 @@ TEST(websocket_pending_send_owns_input_before_the_caller_reuses_it) {
     }
   };
   exercise().get();
+
+  // Pause the loop while the caller overwrites inline and heap-backed
+  // masked frames. Both must own the bytes before posting the write.
+  for (const auto size : {4u, 32u, 64u, 65u, 126u, 65539u}) {
+    std::promise<void> release;
+    pair.runtime->post([gate = release.get_future().share()] {
+      gate.wait_for(std::chrono::seconds(5));
+    });
+    std::string text(size, 'a');
+    auto pending = receiver.send_text(text);
+    const auto ready = pending.ready();
+    text.assign(size, 'b');
+    release.set_value();
+    CHECK(!ready);
+    auto message = sender.read().get();
+    CHECK(pending.get());
+    CHECK(message && message->data == std::string(size, 'a'));
+  }
+}
+
+TEST(websocket_partial_server_frames_survive_caller_buffer_reuse) {
+  std::shared_ptr<chhttp::WebSocket::Channel> server, client;
+  TransportPair pair;
+  pair.connect(/*separate_loops=*/true);
+  constexpr auto timeout = std::chrono::seconds(5);
+  server = chhttp::detail::make_websocket_channel(pair.sender, {}, false, {}, timeout);
+  client = chhttp::detail::make_websocket_channel(pair.receiver, {}, true, {}, timeout);
+  chhttp::WebSocket sender(server), receiver(client);
+  const auto run = [&]() -> chhttp::Task<void> {
+    for (auto size : {262144u, 262145u, 524288u, 1048576u, 1048577u}) {
+      co_await chhttp::detail::resume_on(pair.runtime);
+      CHECK(pair.sender->sole_socket());
+      if (size == 524288) {
+        int limit = 4096;
+        CHECK(uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&pair.sender->tcp_), &limit) == 0);
+      }
+      std::string expected(size, 'x');
+      for (std::size_t i = 0; i < size; ++i)
+        expected[i] = static_cast<char>(i * 41 + i / 65536);
+      auto bytes = expected;
+      auto pending = sender.send_binary(std::as_bytes(std::span(bytes)));
+      std::fill(bytes.begin(), bytes.end(), 'y');
+      auto message = co_await receiver.read();
+      CHECK(co_await std::move(pending));
+      CHECK(message && message->type == chhttp::WebSocket::MessageType::binary);
+      CHECK(message->data == expected);
+    }
+    CHECK(co_await sender.send_text("done"));
+    auto next = co_await receiver.read();
+    CHECK(next && next->data == "done");
+  };
+  run().get();
 }
 
 TEST(websocket_frame_growth_defers_allocation_and_keeps_coalesced_bytes) {
@@ -1039,18 +1521,22 @@ TEST(websocket_frame_growth_defers_allocation_and_keeps_coalesced_bytes) {
     buffer.reserve_frame(64 * 1024 * 1024, block - 1, block);
     CHECK(!buffer.large_for_idle());
   }
-  CHECK(!buffer.append_frame("x", 64 * 1024 * 1024, message));
+  bool handoff = false;
+  constexpr auto block = chhttp::detail::read_block_size;
+  CHECK(!buffer.append_frame("x", 64 * 1024 * 1024, message, block, handoff));
   CHECK(buffer.view() == "x" && !buffer.large_for_idle());
   const std::string data(32 * 1024, 'x');
   const std::string next(512, 'y');
-  for (const auto frame_size : {80 * 1024 + 10, 300 * 1024 + 14}) {
+  for (const auto frame_size : {48 * 1024 + 4, 65520, 80 * 1024 + 10, 300 * 1024 + 14}) {
+    handoff = false;
     buffer.clear();
     buffer.append_view("old" + data);
     buffer.consume(3);
     while (buffer.size() + data.size() < static_cast<std::size_t>(frame_size))
-      CHECK(!buffer.append_frame(data, frame_size, message));
+      CHECK(!buffer.append_frame(data, frame_size, message, block, handoff));
     const auto rest = frame_size - buffer.size();
-    if (!buffer.append_frame(std::string(rest, 'x') + next, frame_size, message)) {
+    if (!buffer.append_frame(std::string(rest, 'x') + next, frame_size, message,
+                             block, handoff)) {
       CHECK(!buffer.detach_frame(message, frame_size));
       message.assign(buffer.data(), frame_size);
       buffer.consume(frame_size);
@@ -1064,16 +1550,19 @@ TEST(websocket_frame_growth_defers_allocation_and_keeps_coalesced_bytes) {
 TEST(large_websocket_frame_ownership_masking_and_trailing_bytes) {
   constexpr std::array<unsigned char, 4> key{0x31, 0xee, 0xa5, 0x00};
   for (bool masked : {false, true}) {
-    const auto frame = [&](unsigned char tag, std::string_view data) {
+    const auto frame = [&](unsigned char tag, std::string_view data,
+                           unsigned char salt = 0) {
+      auto mask = key;
+      for (auto &byte : mask) byte ^= salt;
       std::string wire(1, static_cast<char>(tag));
       const unsigned length = data.size() < 126 ? static_cast<unsigned>(data.size())
                               : data.size() < 65536 ? 126 : 127;
       wire.push_back(static_cast<char>(length | (masked ? 128 : 0)));
       for (int n = length == 127 ? 8 : length == 126 ? 2 : 0; n > 0; --n)
         wire.push_back(static_cast<char>(std::uint64_t(data.size()) >> (8 * (n - 1))));
-      if (masked) wire.append(reinterpret_cast<const char *>(key.data()), 4);
+      if (masked) wire.append(reinterpret_cast<const char *>(mask.data()), 4);
       for (std::size_t i = 0; i < data.size(); ++i)
-        wire.push_back(static_cast<char>(data[i] ^ (masked ? key[i % 4] : 0)));
+        wire.push_back(static_cast<char>(data[i] ^ (masked ? mask[i % 4] : 0)));
       return wire;
     };
     const auto reader = [&](std::string_view bytes) {
@@ -1084,7 +1573,31 @@ TEST(large_websocket_frame_ownership_masking_and_trailing_bytes) {
       return chhttp::detail::make_websocket_channel(
           connection, std::move(buffer), !masked, {}, std::chrono::seconds(5));
     };
-    for (auto size : {65535u, 65536u, 65537u, 131103u, 524288u}) {
+    for (auto size : {1u, 125u, 126u, 257u, 4096u, 65535u}) {
+      const std::string first(size, '\0'), middle(size, 'b'), last(size, 'c');
+      auto channel = reader(frame(0x02, first) + frame(0x00, middle, 73) +
+                            frame(0x80, last, 229) + frame(0x81, "next"));
+      auto message = channel->read().get();
+      auto next = channel->read().get();
+      CHECK(message && message->type == chhttp::WebSocket::MessageType::binary);
+      CHECK(message->data == first + middle + last && next && next->data == "next");
+    }
+    {
+      auto valid = reader(frame(0x01, "a\xe2") + frame(0x80, "\x82\xac", 42));
+      auto message = valid->read().get();
+      CHECK(message && message->data == "a\xe2\x82\xac");
+      auto invalid = reader(frame(0x01, "a\xe2") + frame(0x80, "xy", 7));
+      auto rejected = invalid->read().get();
+      CHECK(!rejected && rejected.error().code == chhttp::Error::protocol);
+    }
+    {
+      auto channel = reader(frame(0x01, "ab") + frame(0x8a, "ok") + frame(0x80, "cd", 81));
+      auto pong = channel->read().get();
+      auto message = channel->read().get();
+      CHECK(pong && pong->type == chhttp::WebSocket::MessageType::pong && pong->data == "ok");
+      CHECK(message && message->data == "abcd");
+    }
+    for (auto size : {16385u, 32768u, 49152u, 65520u, 65535u, 65536u, 65537u, 131103u, 524288u}) {
       std::string payload(size, '\0');
       for (std::size_t i = 0; i < size; ++i)
         payload[i] = static_cast<char>(i * 73 + 3);
@@ -1103,7 +1616,8 @@ TEST(large_websocket_frame_ownership_masking_and_trailing_bytes) {
     // Exercise growth from real transport blocks as well as preloaded input.
     // A separate header bypasses the first-block length hint.
     for (const bool split : {false, true}) {
-      for (auto size : {65535u, 65536u, 65537u, 81920u, 131105u}) {
+      for (auto size : {32767u, 32768u, 49152u, 65520u, 65535u, 65536u, 65537u,
+                        81920u, 131105u}) {
         std::shared_ptr<chhttp::WebSocket::Channel> channel;
         TransportPair pair;
         pair.connect();
@@ -1160,9 +1674,9 @@ TEST(stream_write_can_complete_after_producer_returns) {
   server.get_async("/early", [&](const auto &, auto &response) -> chhttp::Task<void> {
     response.set_stream("application/octet-stream",
         [&](chhttp::StreamWriter &writer) -> chhttp::Task<void> {
-          // A large chunk is queued even on an idle socket. Leave the
-          // handler while libuv still owns the submitted buffers.
-          writing.set_value(writer.write(std::string(65536, 'x')));
+          // Exceed the synchronous write budget even on an idle socket.
+          // Leave the handler while libuv still owns the submitted buffers.
+          writing.set_value(writer.write(std::string(1024 * 1024, 'x')));
           co_return;
         });
     co_return;
@@ -1181,11 +1695,196 @@ TEST(stream_write_can_complete_after_producer_returns) {
   CHECK(next && next->body == "ok");
 }
 
+TEST(owned_chunk_writes_resume_inside_the_header_payload_and_trailer) {
+  using namespace std::chrono_literals;
+  TransportPair pair;
+  pair.connect();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(pair.runtime);
+    const std::string payload = "0123456789abcdef";
+    const std::string wire = "10\r\n" + payload + "\r\n";
+    for (std::size_t sent = 0; sent < wire.size(); ++sent) {
+      chhttp::detail::WriteAwaiter write{pair.sender.get(), payload, 5s};
+      write.queue_chunk();
+      write.offset = sent;
+      CHECK(!(co_await write));
+      std::string received;
+      while (received.size() < wire.size() - sent) {
+        auto chunk = co_await pair.receiver->read(5s);
+        CHECK(chunk && !chunk->eof);
+        received.append(chunk->view());
+      }
+      CHECK(received == std::string_view(wire).substr(sent));
+    }
+  };
+  run().get();
+}
+
+TEST(large_sse_writes_preserve_chunk_boundaries_after_mutating_the_input) {
+  chhttp::Server server;
+  server.get("/", [](const auto &, auto &response) {
+    response.set_sse([](chhttp::SseWriter &out) -> chhttp::Task<void> {
+      // Place the two final LFs on opposite sides of a 64 KiB boundary.
+      std::string data(65529, 'A');
+      auto sent = out.data(data);
+      data.assign(data.size(), 'x');
+      CHECK(co_await std::move(sent));
+      chhttp::SseEvent event{.data = std::string(131072, 'B'), .id = "id"};
+      sent = out.send(event);
+      event = {};
+      CHECK(co_await std::move(sent));
+    });
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  const auto first = "data: " + std::string(65529, 'A') + "\n\n";
+  const auto second = "id: id\ndata: " + std::string(131072, 'B') + "\n\n";
+  for (bool chunked : {true, false}) {
+    const auto wire = raw_http_exchange(server.port(),
+        std::string("GET / HTTP/1.") + (chunked ? "1" : "0") +
+        "\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    const auto end = wire.find("\r\n\r\n");
+    CHECK(end != std::string::npos);
+    std::string expected;
+    if (chunked) {
+      expected = "10000\r\n" + first.substr(0, 65536) + "\r\n1\r\n\n\r\n";
+      expected += "10000\r\n" + second.substr(0, 65536) + "\r\n";
+      expected += "10000\r\n" + second.substr(65536, 65536) + "\r\n";
+      expected += "f\r\n" + second.substr(131072) + "\r\n0\r\n\r\n";
+    } else {
+      expected = first + second;
+    }
+    CHECK(std::string_view(wire).substr(end + 4) == expected);
+  }
+}
+
+TEST(stream_short_writes_own_only_the_unsent_wire_bytes) {
+  const std::string payload(65536, 'x');
+  const std::string wire = "10000\r\n" + payload + "\r\n";
+  for (bool chunked : {false, true}) {
+    chhttp::detail::WriteAwaiter probe{nullptr, payload, std::chrono::seconds(1)};
+    if (chunked) probe.queue_chunk();
+    const auto &expected = chunked ? wire : payload;
+    for (std::size_t i : {0u, 1u, 5u, 6u, 7u, 8u, 32768u, 65535u, 65536u,
+                          65542u, 65543u, 65544u, 65545u}) {
+      if (i > expected.size()) continue;
+      probe.offset = i;
+      CHECK(probe.stream_suffix() == std::string_view(expected).substr(i));
+      if (chunked)
+        CHECK(probe.stream_suffix("following") == expected.substr(i) + "following");
+    }
+  }
+}
+
+TEST(json_stream_uses_original_chunks_and_progress_even_when_writes_are_joined) {
+  using namespace std::chrono_literals;
+  TransportPair pair;
+  pair.connect();
+  const auto run = [&]() -> chhttp::Task<void> {
+    co_await chhttp::detail::resume_on(pair.runtime);
+    for (bool fixed : {false, true}) {
+      for (unsigned stop : {0u, 1u, 2u, 3u, 4u}) {
+        chhttp::detail::OutgoingRequest request;
+        request.method = "POST";
+        chhttp::detail::OutgoingRequest::Stream stream;
+        if (fixed) stream.length = 5;
+        request.stream = &stream;
+        unsigned count = 0;
+        chhttp::ProgressHandler progress;
+        if (stop) progress = [&](const auto &update) {
+          constexpr std::uint64_t expected[] = {1, 4, 5};
+          CHECK(count < 3 && update.transferred == expected[count]);
+          CHECK(update.total == stream.length);
+          return ++count != stop;
+        };
+        const bool cancelled = stop && stop <= 3;
+        stream.produce = [&](auto &writer) -> chhttp::Task<void> {
+          chhttp::JsonStreamWriter json(writer);
+          pair.sender->immediate_writes_ = 64;
+          CHECK((co_await json.string("x\n")) == !cancelled);
+        };
+        auto error = co_await chhttp::detail::write_request(
+            pair.sender, request, "/", 5s, std::move(progress));
+        CHECK(count == std::min(stop, 3u));
+        if (cancelled) {
+          CHECK(error.code == chhttp::Error::cancelled && error.transfer);
+          CHECK(error.transfer->uploaded == (stop == 1 ? 1 : stop == 2 ? 4 : 5));
+        } else CHECK(!error);
+        std::string body = fixed ? "\"" : "1\r\n\"\r\n";
+        if (stop != 1) body += fixed ? "x\\n" : "3\r\nx\\n\r\n";
+        if (stop != 1 && stop != 2) body += fixed ? "\"" : "1\r\n\"\r\n";
+        if (!fixed && !cancelled) body += "0\r\n\r\n";
+        std::string raw;
+        std::size_t head;
+        do {
+          auto bytes = co_await pair.receiver->read(5s);
+          CHECK(bytes && !bytes->eof);
+          raw.append(bytes->view());
+          head = raw.find("\r\n\r\n");
+        } while (head == std::string::npos || raw.size() - head - 4 < body.size());
+        CHECK(raw.substr(head + 4) == body);
+      }
+    }
+  };
+  run().get();
+}
+
+TEST(generated_sse_and_json_fields_preserve_boundaries_and_binary_data) {
+  std::vector<chhttp::SseEvent> events;
+  std::string expected;
+  for (unsigned n : {0u, 1u, 15u, 16u, 255u, 256u, 1024u, 1025u, 16364u, 16365u, 65536u}) {
+    const std::string text(n, 'x');
+    chhttp::SseEvent event{.data = text + std::string("\0\n", 2),
+                           .event = "tick", .id = "42",
+                           .retry = std::chrono::milliseconds(15)};
+    expected += "\"" + text + "\"" + chhttp::format_sse(event);
+    expected += ": " + text + "\n\n" + chhttp::format_sse({.data = text});
+    events.push_back(std::move(event));
+  }
+  const auto produce = [&](chhttp::StreamWriter &writer) -> chhttp::Task<void> {
+    chhttp::SseWriter sse(writer);
+    chhttp::JsonStreamWriter json(writer);
+    for (const auto &event : events) {
+      const auto text = std::string_view(event.data).substr(0, event.data.size() - 2);
+      CHECK(co_await json.string(text));
+      CHECK(co_await sse.send(event));
+      CHECK(co_await sse.comment(text));
+      CHECK(co_await sse.data(text));
+    }
+  };
+  chhttp::Server server({.auto_compress_response = false});
+  server.post_async("/", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+    CHECK(request.body == expected);
+    response.set_stream("application/octet-stream", produce);
+    co_return;
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+  for (bool fixed : {false, true}) {
+    for (bool report : {false, true}) {
+      chhttp::Request request;
+      request.method = "POST";
+      request.set_stream_body(produce, fixed ? std::optional<std::uint64_t>(expected.size())
+                                             : std::nullopt);
+      chhttp::RequestOptions options;
+      std::uint64_t uploaded = 0;
+      if (report) options.on_upload_progress = [&](const auto &progress) {
+        // The first string is empty and still has two distinct quote writes.
+        if (uploaded < 2) CHECK(progress.transferred == uploaded + 1);
+        uploaded = progress.transferred;
+        return true;
+      };
+      auto result = client.request(std::move(request), std::move(options)).get();
+      CHECK(result && result->status == 200 && result->body == expected);
+      CHECK(!report || uploaded == expected.size());
+    }
+  }
+}
+
 TEST(stream_sinks_preserve_plain_tcp_frames_and_upload_progress) {
   std::vector<std::string> parts;
   std::string expected;
-  for (const auto size : {0u, 1u, 15u, 16u, 31u, 32u, 255u, 256u, 16384u,
-                          65535u, 65536u, 65537u}) {
+  for (const auto size : {0u, 1u, 15u, 16u, 31u, 32u, 255u, 256u, 1024u, 1025u,
+                          16376u, 16377u, 16384u, 16385u, 32768u, 65535u, 65536u, 65537u}) {
     auto &part = parts.emplace_back(size, '\0');
     for (std::size_t i = 0; i < size; ++i) part[i] = static_cast<char>(i);
     expected.append(part);
@@ -1348,6 +2047,18 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
     CHECK(bytes == expected);
   };
   chhttp::detail::OutgoingRequest request;
+  const auto oversized = std::string(300, 'h') + ".test:65535";
+  for (const auto &authority : {std::string("example.test"), std::string("[::1]"),
+                                std::string("[2001:db8::2]:1234"), oversized}) {
+    const auto url = chhttp::detail::parse_url("https://" + authority + "/");
+    CHECK(url && url->authority() == authority && url->origin() == "https://" + authority);
+    pair.sender->immediate_writes_ = 64;
+    auto write = chhttp::detail::write_request(
+        pair.sender, request, "/", timeout, {}, {.url = &*url});
+    co_await receive("GET / HTTP/1.1\r\nHost: " + authority +
+                     "\r\nContent-Length: 0\r\nConnection: keep-alive\r\nUser-Agent: chhttp/0.4\r\n\r\n");
+    CHECK(!(co_await std::move(write)));
+  }
   request.method = "POST";
   request.headers.add("content-length", "0");
   request.headers.add("Transfer-Encoding", "chunked");
@@ -1355,7 +2066,7 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
   chhttp::Request peer;
   peer.method = request.method;
   chhttp::Response response;
-  for (auto size : {0u, 4u, 400u, 512u, 1023u, 1024u, 16384u, 49152u, 65536u, 65537u}) {
+  for (auto size : {0u, 4u, 400u, 512u, 1023u, 1024u, 16384u, 49152u, 65536u, 65537u, 131073u}) {
     const std::string pad(size == 400 ? 1024 : size == 49152 ? 18000 : 1, 'p');
     request.headers.set("X-Pad", pad);
     request.body.assign(size, 'b');
@@ -1376,7 +2087,7 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
     const auto error = co_await std::move(upload);
     if (size) {
       // The separate body reports each block. Cancel on the last callback.
-      CHECK(callbacks == (size > 65536 ? 2 : 1) && error.code == chhttp::Error::cancelled);
+      CHECK(callbacks == (size + 65535) / 65536 && error.code == chhttp::Error::cancelled);
       CHECK(error.transfer && error.transfer->phase == chhttp::TransferPhase::request_body &&
             error.transfer->uploaded == size);
     } else CHECK(!error && callbacks == 0);
@@ -1395,6 +2106,88 @@ chhttp::Task<void> check_http_writes(TransportPair &pair) {
   co_await receive("HTTP/1.1 200 OK\r\nServer: chhttp/0.4\r\nConnection: keep-alive\r\n"
                    "Transfer-Encoding: chunked\r\n\r\n");
   CHECK(!(co_await std::move(head)));
+}
+
+TEST(buffered_upload_stays_alive_for_response_producers_and_loggers) {
+  const std::string payload(131073, 'p');
+  const auto [type, wire] = chhttp::make_multipart(
+      {{.name = "file", .filename = "upload.bin", .content = payload}}, "test-boundary");
+  for (bool log : {false, true}) {
+    std::atomic<unsigned> logged{};
+    chhttp::Server server({.auto_compress_response = false});
+    const auto valid = [&](const chhttp::Request &request) {
+      return request.body == wire && request.files.size() == 1 &&
+             request.files[0].content == payload;
+    };
+    server.post_async("/plain", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+      CHECK(valid(request));
+      response.body = request.files[0].content;
+      co_return;
+    });
+    server.post_async("/stream", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+      response.set_stream("application/octet-stream", [&](auto &writer) -> chhttp::Task<void> {
+        co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+        CHECK(valid(request));
+        CHECK(co_await writer.write(request.files[0].content));
+      });
+      co_return;
+    });
+    if (log) server.set_logger([&](const auto &request, const auto &) {
+      if (valid(request)) ++logged;
+    });
+    CHECK(server.start("127.0.0.1", 0));
+    chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+    for (const auto target : {"/plain", "/stream"}) {
+      auto response = client.post(target, wire, type).get();
+      CHECK(response && response->status == 200 && response->body == payload);
+    }
+    server.stop();
+    CHECK(logged == (log ? 2u : 0u));
+  }
+}
+
+TEST(queued_http_writes_preserve_fairness_busy_and_close_results) {
+  for (bool separate : {false, true}) {
+    TransportPair pair;
+    pair.connect(separate);
+    const auto run = [&]() -> chhttp::Task<void> {
+      co_await chhttp::detail::resume_on(pair.runtime);
+      CHECK(pair.sender->sole_socket() == separate);
+      constexpr auto timeout = std::chrono::seconds(5);
+      // A real socket read is already a yield, unlike processing more
+      // pipelined requests from one read buffer.
+      pair.sender->immediate_writes_ = 64;
+      auto wake = pair.receiver->write("r", timeout);
+      auto byte = co_await pair.sender->read(timeout);
+      CHECK(byte && byte->view() == "r" && pair.sender->immediate_writes_ == 0);
+      CHECK(!(co_await std::move(wake)));
+      co_await chhttp::detail::resume_on(pair.runtime);
+      int size = 4096;
+      CHECK(uv_send_buffer_size(reinterpret_cast<uv_handle_t *>(&pair.sender->tcp_), &size) == 0);
+      chhttp::Request request;
+      chhttp::Response response;
+      response.body.assign(131073, 'r');
+      pair.sender->immediate_writes_ = 64;
+      auto reply = chhttp::detail::write_response(pair.sender, request, response, timeout);
+      CHECK(!reply.await_ready() && pair.sender->pending_write_);
+      // Sharing a loop keeps large responses on the bounded block writer.
+      CHECK(pair.sender->pending_write_->tail.size() == (separate ? response.body.size() : 0));
+
+      chhttp::detail::OutgoingRequest upload;
+      upload.method = "POST";
+      upload.body.assign(16384, 'p');
+      unsigned progress = 0;
+      auto busy = co_await chhttp::detail::write_request(
+          pair.sender, upload, "/", timeout, [&](const auto &) { ++progress; return true; });
+      CHECK(busy.code == chhttp::Error::write && progress == 0);
+      CHECK(busy.transfer && busy.transfer->phase == chhttp::TransferPhase::request_body &&
+            busy.transfer->uploaded == 0);
+      pair.sender->close();
+      const auto cancelled = co_await std::move(reply);
+      CHECK(cancelled.code == chhttp::Error::cancelled && !pair.sender->pending_write_);
+    };
+    run().get();
+  }
 }
 
 TEST(http_writes_keep_queued_headers_body_and_progress_intact) {
@@ -1421,6 +2214,45 @@ TEST(http_writes_keep_queued_headers_body_and_progress_intact) {
     CHECK(!pair.sender->pending_write_);
   };
   run().get();
+}
+
+TEST(response_consumers_start_each_redirect_with_the_original_capture) {
+  chhttp::Server server;
+  server.get("/hop", [](const auto &, auto &response) {
+    response.set_redirect("/end", 307);
+    response.body = "first";
+  });
+  server.get("/end", [](const auto &, auto &response) { response.body = "second"; });
+  CHECK(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("http://127.0.0.1:" + std::to_string(server.port()));
+  for (bool async : {false, true}) {
+    for (bool with_head : {false, true}) {
+      std::size_t position = 0;
+      std::string received;
+      auto consume = [&, local = std::size_t{}](std::string_view part) mutable {
+        if (!with_head && received.size() == 5) position = 0;
+        if (position != local) return false;
+        position += part.size();
+        local += part.size();
+        received.append(part);
+        return true;
+      };
+      chhttp::RequestOptions options;
+      if (with_head)
+        options.on_response_head = [&](const auto &) { position = 0; return true; };
+      if (async) {
+        options.on_data_async = [consume](std::string_view part) mutable -> chhttp::Task<bool> {
+          co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+          co_return consume(part);
+        };
+      } else {
+        options.on_data = consume;
+      }
+      auto result = client.get("/hop", {}, std::move(options)).get();
+      CHECK(result && result->status == 200 && result->body.empty());
+      CHECK(received == "firstsecond" && position == 6);
+    }
+  }
 }
 
 TEST(client_generated_headers_preserve_order_and_update_host_on_redirect) {
@@ -1453,6 +2285,39 @@ TEST(client_generated_headers_preserve_order_and_update_host_on_redirect) {
   CHECK(plain && plain->body == "Host: " + destination + "\n" + tail);
   auto custom = client.get("/first", {{"Accept-Encoding", "identity"}, {"Host", "old"}});
   CHECK(custom && custom->body == "Accept-Encoding: identity\nHost: " + origin + "\n" + tail);
+  const chhttp::Headers supplied{{"X-First", "a"}, {"host", "old"}, {"X-Next", "b"},
+                                 {"HOST", "again"}, {"User-Agent", "custom"}};
+  const std::string prefix = "X-First: a\nX-Next: b\nUser-Agent: custom\n";
+  const std::string generated = "Content-Length: 0\nConnection: keep-alive\n";
+  auto fields = client.get("/first", supplied);
+  CHECK(fields && fields->body == prefix + "Host: " + origin + "\n" + encoding + generated);
+  auto redirected = client.get("/next", supplied);
+  CHECK(redirected && redirected->body == prefix + encoding + "Host: " + destination +
+                                              "\n" + generated);
+  auto kept = client.get("/next", {{"aCCEPT-Encoding", "identity"}, {"x", "ok"}});
+  CHECK(kept && kept->body == "aCCEPT-Encoding: identity\nx: ok\nHost: " + destination +
+                                "\n" + tail);
+
+  chhttp::ClientOptions options;
+  options.default_headers = {{"X-Marker", "default"}, {"User-Agent", "mine"},
+                             {"Cookie", "id=1"}, {"Authorization", "my-token"}};
+  chhttp::Client configured("http://" + origin, options);
+  const std::string credentials = "Cookie: id=1\nAuthorization: my-token\n";
+  const std::string defaults = "X-Marker: default\nUser-Agent: mine\n";
+  auto inherited = configured.get("/first");
+  CHECK(inherited && inherited->body == defaults + credentials + "Host: " + origin +
+                                         "\n" + encoding + generated);
+  chhttp::Headers mixed{{"x-marker", "a"}, {"HOST", "old"}, {"X-Marker", "b"}};
+  const std::string merged = "x-marker: a\nX-Marker: b\nUser-Agent: mine\n";
+  auto combined = configured.get("/first", mixed);
+  CHECK(combined && combined->body == merged + credentials + "Host: " + origin +
+                                       "\n" + encoding + generated);
+  auto followed = configured.get("/next", mixed);
+  CHECK(followed && followed->body == merged + encoding + "Host: " + destination +
+                                       "\n" + generated);
+  options.default_headers.add("x-marker", "ignored");
+  auto duplicate = chhttp::Client("http://" + origin, options).get("/first");
+  CHECK(duplicate && duplicate->body == inherited->body);
 }
 
 TEST(transport_buffered_close_releases_bytes_before_resuming_owner) {
@@ -1524,7 +2389,8 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
           SSL_set_mode(fresh.sender->ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE);
           CHECK(SSL_set_max_send_fragment(fresh.sender->ssl_, 4096) == 1);
         }
-        for (auto size : {0u, 16376u, 16377u, 65535u, 65536u}) {
+        for (auto size : {0u, 16376u, 16377u, 24576u, 32769u, 49152u, 65520u,
+                          65535u, 65536u, 65537u, 131073u}) {
           std::string expected(size, 'x');
           for (std::size_t i = 0; i < size; ++i) expected[i] = static_cast<char>(i * 37);
           auto bytes = expected;
@@ -1702,6 +2568,8 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     co_await chhttp::detail::resume_on(pair.runtime);
     CHECK(!pair.sender->cleanup_scheduled_ && !pair.receiver->cleanup_scheduled_);
     CHECK(BIO_ctrl_pending(input) == pending_bytes);
+    CHECK(BIO_ctrl_pending(output) == 0);
+    CHECK(storage_of(output)->max < chhttp::detail::tls_record_size);
     int checks = 0;
     const std::function<bool()> stop_after_read = [&] { return ++checks == 2; };
     auto first_read = pair.receiver->start_read(timeout, true);
@@ -1844,6 +2712,12 @@ TEST(tls_stream_preserves_overwritten_blocks_for_chunked_and_close_delimited_res
     blocks.emplace_back(sizes[i % sizes.size()], static_cast<char>(i));
     expected += blocks.back();
   }
+  // Cross a record at each side of the chunk header and trailing CRLF.
+  for (const auto size : {16375u, 16376u, 16383u, 16384u, 16385u, 32760u, 32761u,
+                          32762u, 49146u, 65527u, 65528u, 65535u, 65536u, 65537u, 131073u}) {
+    blocks.emplace_back(size, static_cast<char>(size));
+    expected += blocks.back();
+  }
   for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) reversed += *it;
   server.get_async("/", [&](const auto &request, auto &response) -> chhttp::Task<void> {
     const bool reverse = request.get_param("reverse") == "1";
@@ -1855,6 +2729,10 @@ TEST(tls_stream_preserves_overwritten_blocks_for_chunked_and_close_delimited_res
         CHECK(co_await std::move(pending));
       }
     });
+    co_return;
+  });
+  server.post_async("/upload", [&](const auto &request, auto &response) -> chhttp::Task<void> {
+    response.status = request.body == expected ? 204 : 400;
     co_return;
   });
   CHECK(server.start("127.0.0.1", 0));
@@ -1875,6 +2753,21 @@ TEST(tls_stream_preserves_overwritten_blocks_for_chunked_and_close_delimited_res
   // Both producers cross the loop's immediate write limit and reuse their
   // inputs before awaiting completion. Pending writes must stay independent.
   chhttp::AsyncClient concurrent(url, client_options);
+  for (bool fixed : {false, true}) {
+    chhttp::Request upload;
+    upload.method = "POST";
+    upload.target = "/upload";
+    upload.set_stream_body([&](auto &writer) -> chhttp::Task<void> {
+      for (const auto &block : blocks) {
+        auto temporary = block;
+        auto pending = writer.write(temporary);
+        temporary.assign(temporary.size(), '!');
+        CHECK(co_await std::move(pending));
+      }
+    }, fixed ? std::optional<std::uint64_t>(expected.size()) : std::nullopt);
+    auto result = concurrent.request(std::move(upload)).get();
+    CHECK(result && result->status == 204);
+  }
   auto forward = concurrent.get("/");
   auto backward = concurrent.get("/?reverse=1");
   auto first = forward.get();
@@ -1928,14 +2821,20 @@ TEST(transport_pending_writes_keep_timeout_and_close_semantics) {
       auto writing = pair.sender->write(std::string(4 * 1024 * 1024, 'x'),
                                          std::chrono::milliseconds(30));
       CHECK(!writing.ready());
+      auto busy = co_await pair.sender->write("concurrent", std::chrono::seconds(1));
+      CHECK(busy.code == chhttp::Error::write && busy.system_code == 0);
+      CHECK(busy.message == "Concurrent writes are not supported");
       if (close) pair.sender->close();
       auto error = co_await std::move(writing);
       CHECK(error.code == (close ? chhttp::Error::cancelled : chhttp::Error::timeout));
+      CHECK(error.message == (close ? "Connection closed" : "Socket write timed out"));
+      CHECK(error.system_code == (close ? 0 : UV_ETIMEDOUT));
     };
     run().get();
     // Synchronize after the timeout callback finishes closing its TCP handle.
     auto error = pair.sender->write("closed", std::chrono::seconds(1)).get();
     CHECK(error.code == chhttp::Error::write);
+    CHECK(error.message == "Connection is closed" && error.system_code == 0);
   }
 }
 
@@ -2987,6 +3886,40 @@ TEST(buffered_head_checks_names_and_values_across_word_boundaries) {
   CHECK(many->body.headers.get("Y") == "last" && input.view() == "next");
 }
 
+TEST(sse_nested_callbacks_keep_fields_stable_and_preserve_the_latest_id) {
+  const std::string outer_id(96, 'x'), inner_id(96, 'y'), type(48, 't');
+  chhttp::SseParser parser({.last_event_id = "initial"});
+  std::vector<std::string> order;
+  parser.on_event(type, [&](const auto &event) {
+    CHECK(event.data == "outer" && event.id == outer_id);
+    order.push_back("named");
+  });
+  parser.on_message([&](const auto &event) {
+    order.push_back(event.data);
+    if (event.data == "outer") {
+      CHECK(parser.last_event_id() == outer_id);
+      CHECK(!parser.feed("id: " + inner_id + "\nretry: 0\ndata: inner\n\n"));
+      CHECK(event.data == "outer" && event.id == outer_id && event.event == type);
+      CHECK(event.retry == std::chrono::milliseconds(15));
+    } else {
+      CHECK(event.id == inner_id && event.event == "message");
+      if (event.data == "inner") {
+        CHECK(event.retry == std::chrono::milliseconds(0));
+        CHECK(!parser.finish());
+      } else {
+        CHECK(!event.retry);
+        parser.reset();
+        CHECK(event.id == inner_id && event.data == "last");
+      }
+    }
+  });
+  CHECK(!parser.feed("id: " + outer_id + "\nevent: " + type + "\nretry: 15\ndata: outer\n\n"));
+  CHECK(parser.last_event_id() == inner_id && parser.retry() == std::chrono::milliseconds(0));
+  CHECK(!parser.feed("data: last\r\r"));
+  CHECK(order == std::vector<std::string>({"outer", "inner", "named", "last"}));
+  CHECK(parser.last_event_id() == "initial" && !parser.retry());
+}
+
 TEST(sse_word_scanner_preserves_delimiters_limits_and_fragments) {
   // A bare data field adds an empty line, and only one leading space
   // after the colon is optional. Similar field names stay unrecognized.
@@ -3166,6 +4099,28 @@ TEST(base64_bulk_decode_preserves_invalid_and_padded_quartets) {
   }
 }
 
+TEST(query_encoding_checks_each_byte_after_unescaped_blocks) {
+  for (unsigned byte = 0; byte < 256; ++byte) {
+    const std::string unit(1, static_cast<char>(byte));
+    for (std::size_t offset = 0; offset < 16; ++offset) {
+      // Exercise each possible escape position in the cached query
+      // prefix and in a field that requires an exact size pass.
+      const std::string lead(16 + offset, ' ');
+      const std::string tail(16, 'a');
+      const auto cached = lead + unit + tail;
+      const auto expected = std::string(lead.size(), '+') + chhttp::url_encode(unit, true) + tail;
+      CHECK(chhttp::make_query({{cached, cached}, {"z", "+"}}) ==
+            expected + "=" + expected + "&z=%2B");
+      const std::string prefix(256 + offset, 'a');
+      const auto value = prefix + unit + " z";
+      CHECK(chhttp::url_encode(value, false) == prefix + chhttp::url_encode(unit, false) + "%20z");
+      const auto encoded = prefix + chhttp::url_encode(unit, true) + "+z";
+      CHECK(chhttp::url_encode(value, true) == encoded);
+      CHECK(chhttp::make_query({{"k", value}, {value, "x"}}) == "k=" + encoded + "&" + encoded + "=x");
+    }
+  }
+}
+
 TEST(query_escape_positions_survive_invalid_and_empty_fields) {
   // Compare a fully cached prefix, a prefix followed by a large field
   // and an oversized first field with independent URL encoding.
@@ -3207,6 +4162,83 @@ TEST(query_escape_positions_survive_invalid_and_empty_fields) {
     for (const std::size_t length : {31u, 32u, 33u})
       CHECK(chhttp::parse_query(sample + std::string(length - sample.size(), '&')) == fields);
   }
+}
+
+TEST(multipart_callbacks_keep_awaited_data_and_metadata_across_split_delimiters) {
+  struct Slices : FileTestBodySource {
+    std::size_t width = 512;
+    chhttp::Task<chhttp::ErrorInfo> consume(chhttp::AsyncBodyConsumer consumer) override {
+      std::string_view remaining(payload);
+      while (!remaining.empty()) {
+        std::string temporary(remaining.substr(0, width));
+        remaining.remove_prefix(temporary.size());
+        const bool accepted = co_await consumer(temporary);
+        std::fill(temporary.begin(), temporary.end(), '#');
+        if (!accepted)
+          co_return chhttp::ErrorInfo{chhttp::Error::cancelled, "Rejected"};
+      }
+      done = true;
+      co_return chhttp::ErrorInfo{};
+    }
+  };
+  const std::string file = std::string(4097, 'p') + "\r\n--sliceXX\r\n--sli\r" +
+                           std::string(65537, '\0') + "\r";
+  const chhttp::MultipartForm parts{
+      {.name = "empty"}, {.name = "file", .filename = "a.bin", .content = file},
+      {.name = "last", .content = "end"}};
+  const auto [type, wire] = chhttp::make_multipart(parts, "slice");
+  for (unsigned width : {1u, 7u, 64u, 511u, 512u, 1024u, 65536u, 131072u}) {
+    auto source = std::make_shared<Slices>();
+    source->payload = wire;
+    source->width = width;
+    chhttp::RequestBodyStream stream(source);
+    std::string received;
+    std::size_t index = 0;
+    bool active = false;
+    auto error = chhttp::consume_multipart(stream, type, {
+      .on_part_begin = [&](const chhttp::MultipartPart &part) -> chhttp::Task<bool> {
+        if (width == 131072) co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+        CHECK(!active && index < parts.size() && part.name == parts[index].name);
+        CHECK(part.filename == parts[index].filename);
+        active = true;
+        co_return true;
+      },
+      .on_part_data = [&](std::string_view data) -> chhttp::Task<bool> {
+        if (width == 131072 || (width == 512 && received.size() < 1024))
+          co_await chhttp::sleep_for(std::chrono::milliseconds(1));
+        CHECK(active && !data.empty());
+        received.append(data);
+        co_return true;
+      },
+      .on_part_end = [&](const chhttp::MultipartPart &part) -> chhttp::Task<bool> {
+        CHECK(active && part.name == parts[index].name && received == parts[index].content);
+        active = false;
+        received.clear();
+        ++index;
+        co_return true;
+      }}, {.max_parts = parts.size(), .max_part_size = file.size(),
+           .max_total_size = file.size() + 3}).get();
+    CHECK(!error && source->done && !active && index == parts.size());
+  }
+
+  // Suppressing events must not skip validation or byte accounting.
+  const auto run = [&](std::string bytes, chhttp::MultipartCallbacks callbacks,
+                       chhttp::MultipartParserOptions limits = {}) {
+    auto source = std::make_shared<Slices>();
+    source->payload = std::move(bytes);
+    chhttp::RequestBodyStream stream(source);
+    return chhttp::consume_multipart(stream, type, std::move(callbacks), limits).get();
+  };
+  CHECK(run(wire, {}, {.max_parts = 2}).code == chhttp::Error::multipart);
+  CHECK(run(wire, {}, {.max_part_size = file.size() - 1}).code == chhttp::Error::body_too_large);
+  CHECK(run(wire, {}, {.max_total_size = file.size() + 2}).code == chhttp::Error::body_too_large);
+  CHECK(run("--slice\r\nContent-Disposition: attachment\r\n\r\nx\r\n--slice--\r\n", {}).code ==
+        chhttp::Error::multipart);
+  unsigned calls = 0;
+  auto cancelled = run(wire, {.on_part_data = [&](std::string_view) -> chhttp::Task<bool> {
+    co_return ++calls < 2;
+  }});
+  CHECK(cancelled.code == chhttp::Error::cancelled && calls == 2);
 }
 
 TEST(multipart_metadata_retains_quoted_delimiters_and_owned_events) {
@@ -3518,6 +4550,53 @@ TEST(websocket_utf8_boundaries_in_fragmented_messages) {
       }
     }
   }
+}
+
+TEST(mounted_files_preserve_ranges_hooks_and_logger_across_block_boundaries) {
+  Round2TestDirectory directory;
+  std::string data(256 * 1024 + 1, 'x');
+  data.front() = 'A';
+  data.back() = 'Z';
+  std::ofstream(directory.path / "data", std::ios::binary) << data;
+  std::ofstream(directory.path / "other", std::ios::binary) << "changed";
+  std::atomic<int> logged{};
+  chhttp::Server server;
+  server.mount("/static", directory.path, {{"ETag", "\"tag\""}});
+  server.set_logger([&](const auto &, const auto &response) {
+    if (response.body.empty()) ++logged;
+  });
+  CHECK(server.start("127.0.0.1", 0));
+  {
+    chhttp::Client client("http://127.0.0.1:" + std::to_string(server.port()));
+    auto first = client.get("/static/data", {{"Range", "bytes=0-262143"}});
+    CHECK(first && first->status == 206 && first->body == data.substr(0, data.size() - 1));
+    auto tail = client.get("/static/data", {{"Range", "bytes=-2"}, {"If-Range", "\"tag\""}});
+    CHECK(tail && tail->status == 206 && tail->body == "xZ");
+    auto full = client.get("/static/data", {{"Range", "bytes=1-3"}, {"If-Range", "\"old\""}});
+    CHECK(full && full->status == 200 && full->body == data);
+    auto past_end = client.get("/static/data", {{"Range", "bytes=262145-"}});
+    CHECK(past_end && past_end->status == 416 && past_end->body.empty());
+    auto head = client.head("/static/data");
+    CHECK(head && head->body.empty() && head->headers.get("Content-Length") == "262145");
+  }
+  server.stop();
+  CHECK(logged == 5);
+
+  chhttp::Server hooked;
+  hooked.mount("/static", directory.path);
+  hooked.set_post_routing_handler([&](const auto &request, auto &response) {
+    if (request.path == "/static/data")
+      response.set_file(directory.path / "other");
+    else
+      response.set_content("replaced");
+    return false;
+  });
+  CHECK(hooked.start("127.0.0.1", 0));
+  chhttp::Client client("http://127.0.0.1:" + std::to_string(hooked.port()));
+  auto changed = client.get("/static/data", {{"Range", "bytes=1-3"}});
+  CHECK(changed && changed->status == 206 && changed->body == "han");
+  auto replaced = client.get("/static/other");
+  CHECK(replaced && replaced->status == 200 && replaced->body == "replaced");
 }
 
 TEST(websocket_client_appends_unmasked_fragments_across_control_messages) {

@@ -225,15 +225,10 @@ Task<bool> failed_stream_operation(std::exception_ptr error = {}) {
 Task<bool> StreamWriter::write(std::string_view data) {
   try {
     if (!sink_) return failed_stream_operation();
-#ifdef __cpp_rtti
-    // Keep custom sinks and no-RTTI builds on the owning interface.
-    if (!data.empty() && data.size() <= detail::SmallStreamSink::limit) {
-      const auto *type = detail::SmallStreamSink::response_type.load(std::memory_order_relaxed);
-      auto *sink = sink_.get();
-      if (type && &typeid(*sink) == type)
-        return static_cast<detail::SmallStreamSink *>(sink)->write_small(data);
+    if (!data.empty()) {
+      if (auto *sink = detail::BorrowedStreamSink::get(sink_.get()))
+        return sink->write_view(data);
     }
-#endif
     // Sink takes ownership before returning its eager task. Forward that task
     // without allocating another coroutine for each producer write.
     return sink_->write(std::string(data));
@@ -395,11 +390,43 @@ constexpr auto url_bytes = [] {
   return modes;
 }();
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// Each low nibble selects the high nibbles that need no percent
+// escaping. All bytes outside ASCII fall back to the locale check.
+constexpr auto plain_url_bytes = [] {
+  std::array<std::array<std::uint8_t, 16>, 2> masks{};
+  for (unsigned mode = 0; mode != 2; ++mode) {
+    for (unsigned i = 0; i < 128; ++i)
+      if (url_bytes[mode][i].length == 1)
+        masks[mode][i & 15] |= static_cast<std::uint8_t>(1u << (i >> 4));
+  }
+  return masks;
+}();
+
+uint8x16_t plain_url_mask(uint8x16_t bytes, bool space_as_plus) noexcept {
+  static constexpr std::uint8_t bits[16] = {1, 2, 4, 8, 16, 32, 64, 128};
+  const auto masks = vld1q_u8(plain_url_bytes[space_as_plus].data());
+  const auto allowed = vqtbl1q_u8(masks, vandq_u8(bytes, vdupq_n_u8(15)));
+  const auto positions = vqtbl1q_u8(vld1q_u8(bits), vshrq_n_u8(bytes, 4));
+  return vtstq_u8(allowed, positions);
+}
+#endif
+
 std::size_t url_encoded_size(std::string_view value, bool space_as_plus,
                              std::size_t available) {
   const auto &table = url_bytes[space_as_plus];
+  auto tail = value;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (tail.size() >= 16 && table[static_cast<unsigned char>(tail.front())].length == 1) {
+    do {
+      const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(tail.data()));
+      if (!vminvq_u8(plain_url_mask(bytes, space_as_plus))) break;
+      tail.remove_prefix(16);
+    } while (tail.size() >= 16);
+  }
+#endif
   std::size_t escapes = 0;
-  for (const unsigned char ch : value)
+  for (const unsigned char ch : tail)
     escapes += table[ch].length == 3 && !std::isalnum(ch);
   if (value.size() > available || escapes > (available - value.size()) / 2)
     throw std::length_error("Encoded URL exceeds the string size limit");
@@ -418,6 +445,37 @@ char *write_url_encoded(char *out, std::string_view value, bool space_as_plus) {
     }
   }
   return out;
+}
+
+// The cached prefix often contains short, mixed fields. Use the plain
+// run up to the first escape there. On the exact-size pass through long
+// fields only test whole blocks, just as in url_encoded_size.
+template <bool Cached = false>
+char *write_query_field(char *out, std::string_view value) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  while (value.size() >= 16) {
+    const auto bytes = vld1q_u8(reinterpret_cast<const std::uint8_t *>(value.data()));
+    const auto plain = plain_url_mask(bytes, true);
+    unsigned count = 16;
+    if constexpr (Cached) {
+      static constexpr std::uint8_t lanes[16]{
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+      const auto index = vminvq_u8(vorrq_u8(plain, vld1q_u8(lanes)));
+      if (index < 8) break;
+      count = std::min<unsigned>(index, 16);
+    } else if (!vminvq_u8(plain)) {
+      break;
+    }
+    // Encoding never shrinks the input. Any bytes stored past the plain
+    // run fit and are overwritten by the scalar encoder.
+    const auto plus = vbslq_u8(vceqq_u8(bytes, vdupq_n_u8(' ')), vdupq_n_u8('+'), bytes);
+    vst1q_u8(reinterpret_cast<std::uint8_t *>(out), plus);
+    out += count;
+    value.remove_prefix(count);
+    if (count != 16) break;
+  }
+#endif
+  return write_url_encoded(out, value, true);
 }
 
 void write_percent_triplets(char *out, std::string_view value) {
@@ -670,22 +728,20 @@ std::string make_query(const Params &params) {
   // Cache complete pairs while their worst-case encoding fits. This
   // avoids scanning the same bytes twice, even for a longer query whose
   // suffix still needs an exact size pass.
-  const auto encode = [](char *out, const auto &field) {
-    out = write_url_encoded(out, field.first, true);
-    *out++ = '=';
-    return write_url_encoded(out, field.second, true);
-  };
   std::array<char, 768> prefix;
   auto *end = prefix.data();
   auto remaining = std::span(params);
   while (!remaining.empty()) {
     const auto space = static_cast<std::size_t>(prefix.data() + prefix.size() - end);
+    const std::string_view key = remaining.front().first;
+    const std::string_view value = remaining.front().second;
     if (space < 2) break;
     const auto limit = (space - 2) / 3;
-    const auto &[key, value] = remaining.front();
     if (key.size() > limit || value.size() > limit - key.size()) break;
     if (end != prefix.data()) *end++ = '&';
-    end = encode(end, remaining.front());
+    end = write_query_field<true>(end, key);
+    *end++ = '=';
+    end = write_query_field<true>(end, value);
     remaining = remaining.subspan(1);
   }
   const auto used = static_cast<std::size_t>(end - prefix.data());
@@ -705,7 +761,9 @@ std::string make_query(const Params &params) {
   char *out = output.data() + used;
   for (const auto &field : remaining) {
     if (out != output.data()) *out++ = '&';
-    out = encode(out, field);
+    out = write_query_field(out, field.first);
+    *out++ = '=';
+    out = write_query_field(out, field.second);
   }
   return output;
 }
@@ -788,7 +846,7 @@ Result<std::string> detail::multipart_boundary_parameter(std::string_view conten
 
 namespace detail {
 namespace {
-ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &part,
+ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart *part,
                                       bool require_form_data) {
   // The writer's two common forms need only a single quoted-string scan.
   // Leave escapes, extensions and non-canonical spacing to the general parser.
@@ -800,14 +858,14 @@ ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &par
     if (end != std::string_view::npos && fields[end] == '"') {
       const auto rest = fields.substr(end + 1);
       if (rest.empty()) {
-        part.name = std::string(fields.substr(0, end));
+        if (part) part->name = std::string(fields.substr(0, end));
         return {};
       }
       if (rest.starts_with(file) && rest.size() > file.size() && rest.back() == '"') {
         const auto filename = rest.substr(file.size(), rest.size() - file.size() - 1);
         if (find_byte_pair<'"', '\\'>(filename) == std::string_view::npos) {
-          part.name = std::string(fields.substr(0, end));
-          part.filename = std::string(filename);
+          if (part) part->name = std::string(fields.substr(0, end));
+          if (part) part->filename = std::string(filename);
           return {};
         }
       }
@@ -820,8 +878,11 @@ ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &par
     const auto equal = token->find('=');
     if (equal == std::string_view::npos) continue;
     const auto key = trim_whitespace(token->substr(0, equal));
-    auto *output = iequals(key, "name") ? &part.name
-                 : iequals(key, "filename") ? &part.filename : nullptr;
+    std::string *output = nullptr;
+    if (part) {
+      if (iequals(key, "name")) output = &part->name;
+      else if (iequals(key, "filename")) output = &part->filename;
+    }
     if (!decode_header_parameter(token->substr(equal + 1), output))
       return {Error::multipart, "Unterminated quoted parameter"};
   }
@@ -831,12 +892,12 @@ ErrorInfo parse_multipart_disposition(std::string_view value, MultipartPart &par
 // Streaming enforces one form-data disposition and an unambiguous
 // content type. The buffered reader has historically been more permissive.
 template <bool Strict>
-ErrorInfo parse_part_head(std::string_view input, MultipartPart &part) {
+ErrorInfo parse_part_head(std::string_view input, MultipartPart *part) {
   auto lf = input.find('\n');
-  if (!input.empty() && input.size() <= 4096) {
+  if (part && !input.empty() && input.size() <= 4096) {
     const auto count = lf == std::string_view::npos ? 1 :
         2 + count_byte<'\n'>(input.substr(lf + 1));
-    part.headers.reserve(count);
+    part->headers.reserve(count);
   }
   std::size_t dispositions = 0;
   std::size_t content_types = 0;
@@ -860,10 +921,10 @@ ErrorInfo parse_part_head(std::string_view input, MultipartPart &part) {
     if ((!is_disposition && !is_type && !valid_header_name(name)) ||
         !valid_header_value(value))
       return ErrorInfo{Error::multipart, "Invalid multipart header"};
-    part.headers.add(std::string(name), std::string(value));
+    if (part) ServerAccess::append(part->headers, name, value);
     if (is_type) {
       ++content_types;
-      part.content_type = std::string(value);
+      if (part) part->content_type = std::string(value);
     } else if (is_disposition) {
       ++dispositions;
       if (auto error = parse_multipart_disposition(value, part, Strict))
@@ -884,7 +945,7 @@ ErrorInfo parse_part_head(std::string_view input, MultipartPart &part) {
 
 } // namespace
 
-ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart &part) {
+ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart *part) {
   return parse_part_head<true>(fields, part);
 }
 } // namespace detail
@@ -994,7 +1055,7 @@ Result<MultipartForm> parse_multipart(std::string_view body,
     }
     MultipartPart part;
     const auto fields = body.substr(begin, header_end - begin);
-    if (auto error = detail::parse_part_head<false>(fields, part)) return error;
+    if (auto error = detail::parse_part_head<false>(fields, &part)) return error;
     const auto content_begin = header_end + 4;
     const auto length = detail::find_multipart_delimiter(
         body.substr(content_begin), delimiter);
@@ -1598,26 +1659,26 @@ Result<std::string> digest_auth(
 }
 
 namespace {
-std::string format_sse_fields(std::string_view data, std::string_view type,
-                              std::string_view id,
-                              std::optional<std::chrono::milliseconds> retry_delay,
-                              std::size_t end) {
-  std::string output;
-  // Reserve the data and its line prefixes up front. Checked additions retain
-  // string's length_error behavior instead of wrapping for oversized inputs.
-  std::size_t capacity = 1;
+template <bool Stream = false>
+auto format_sse_fields(std::string_view data, std::string_view type,
+                       std::string_view id,
+                       std::optional<std::chrono::milliseconds> retry_delay,
+                       std::size_t end, detail::BorrowedStreamSink *sink = nullptr) {
+  // One data prefix and two trailing LFs. Each embedded LF adds one
+  // more "data: " prefix. Check the total before writing any bytes.
+  std::size_t capacity = 8;
+  const auto maximum = std::string{}.max_size();
   const auto add = [&](std::size_t size) {
-    if (size > output.max_size() - capacity)
+    if (size > maximum - capacity)
       throw std::length_error("SSE event is too large");
     capacity += size;
   };
   const auto newlines = end == std::string_view::npos ? 0 :
       1 + detail::count_byte<'\n'>(data.substr(end + 1));
-  add(data.size() - newlines);
-  const auto lines = newlines + 1;
-  if (lines > (output.max_size() - capacity) / 7)
+  add(data.size());
+  if (newlines > (maximum - capacity) / 6)
     throw std::length_error("SSE event is too large");
-  add(lines * 7);
+  capacity += newlines * 6;
   if (!type.empty()) { add(8); add(type.size()); }
   if (!id.empty()) { add(5); add(id.size()); }
   using Rep = std::chrono::milliseconds::rep;
@@ -1630,54 +1691,72 @@ std::string format_sse_fields(std::string_view data, std::string_view type,
     add(8);
     add(retry.size());
   }
-  // Compose the measured bytes directly. Leave a large single-line
-  // payload out of resize() so it only has to be written once.
-  const bool append_data = data.size() > 1024 && !newlines;
-  output.reserve(capacity);
-  output.resize(append_data ? capacity - data.size() - 2 : capacity);
-  auto *out = output.data();
-  const auto copy = [&](std::string_view value) {
-    if (value.empty()) return;
-    std::memcpy(out, value.data(), value.size());
-    out += value.size();
+  const auto compose = [&](char *out, bool header_only) {
+    const auto copy = [&](std::string_view value) {
+      if (value.empty()) return;
+      std::memcpy(out, value.data(), value.size());
+      out += value.size();
+    };
+    if (!type.empty()) {
+      copy("event: ");
+      copy(type);
+      *out++ = '\n';
+    }
+    if (!id.empty()) {
+      copy("id: ");
+      copy(id);
+      *out++ = '\n';
+    }
+    if (retry_delay) {
+      copy("retry: ");
+      copy(retry);
+      *out++ = '\n';
+    }
+    copy("data: ");
+    if (header_only) return;
+    if (newlines > data.size() / 12) {
+      for (const char ch : data) {
+        if (ch == '\n') copy("\ndata: ");
+        else *out++ = ch;
+      }
+      copy("\n\n");
+    } else {
+      std::size_t start = 0;
+      while (end != std::string_view::npos) {
+        copy(data.substr(start, end - start));
+        copy("\ndata: ");
+        start = end + 1;
+        end = data.find('\n', start);
+      }
+      copy(data.substr(start));
+      copy("\n\n");
+    }
   };
-  if (!type.empty()) {
-    copy("event: ");
-    copy(type);
-    *out++ = '\n';
+  if constexpr (Stream) {
+    if (capacity <= detail::PreparedField::limit) {
+      return sink->generate(capacity, false, [&](char *out) { compose(out, false); });
+    }
+    if (!newlines && capacity <= detail::BorrowedStreamSink::event_limit) {
+      std::array<char, detail::BorrowedStreamSink::event_prefix> head;
+      const auto length = capacity - data.size() - 2;
+      if (length <= head.size()) {
+        compose(head.data(), true);
+        if (auto sent = sink->try_event({head.data(), length}, data))
+          return std::move(*sent);
+      }
+    }
   }
-  if (!id.empty()) {
-    copy("id: ");
-    copy(id);
-    *out++ = '\n';
-  }
-  if (retry_delay) {
-    copy("retry: ");
-    copy(retry);
-    *out++ = '\n';
-  }
-  copy("data: ");
+  // Leave a large single-line payload out of resize() so it is written once.
+  const bool append_data = data.size() > 1024 && !newlines;
+  std::string output(append_data ? 0 : capacity, '\0');
   if (append_data) {
-    output.append(data);
-    output.append("\n\n");
-  } else if (newlines > data.size() / 12) {
-    for (const char ch : data) {
-      if (ch == '\n') copy("\ndata: ");
-      else *out++ = ch;
-    }
-    copy("\n\n");
-  } else {
-    std::size_t start = 0;
-    while (end != std::string_view::npos) {
-      copy(data.substr(start, end - start));
-      copy("\ndata: ");
-      start = end + 1;
-      end = data.find('\n', start);
-    }
-    copy(data.substr(start));
-    copy("\n\n");
+    output.reserve(capacity);
+    output.resize(capacity - data.size() - 2);
   }
-  return output;
+  compose(output.data(), append_data);
+  if (append_data) output.append(data).append("\n\n");
+  if constexpr (Stream) return sink->write(std::move(output));
+  else return output;
 }
 
 std::string format_sse_data(std::string_view data) {
@@ -1708,7 +1787,11 @@ std::string format_sse(const SseEvent &event) {
 
 Task<bool> SseWriter::send(const SseEvent &event) {
   try {
-    return writer_.write_owned(format_sse(event));
+    if (auto *sink = detail::BorrowedStreamSink::get(writer_.sink_.get()))
+      return format_sse_fields<true>(event.data, event.event, event.id, event.retry,
+                                      event.data.find('\n'), sink);
+    if (!writer_.sink_) return failed_stream_operation();
+    return writer_.sink_->write(format_sse(event));
   } catch (...) {
     return failed_stream_operation(std::current_exception());
   }
@@ -1716,7 +1799,12 @@ Task<bool> SseWriter::send(const SseEvent &event) {
 
 Task<bool> SseWriter::data(std::string_view value) {
   try {
-    return writer_.write_owned(format_sse_data(value));
+    if (value.size() <= detail::BorrowedStreamSink::event_limit - 8) {
+      if (auto *sink = detail::BorrowedStreamSink::get(writer_.sink_.get()))
+        return format_sse_fields<true>(value, {}, {}, {}, value.find('\n'), sink);
+    }
+    if (!writer_.sink_) return failed_stream_operation();
+    return writer_.sink_->write(format_sse_data(value));
   } catch (...) {
     return failed_stream_operation(std::current_exception());
   }
@@ -1724,6 +1812,18 @@ Task<bool> SseWriter::data(std::string_view value) {
 
 Task<bool> SseWriter::comment(std::string_view value) {
   try {
+    if (value.size() <= detail::BorrowedStreamSink::event_limit - 4) {
+      if (auto *sink = detail::BorrowedStreamSink::get(writer_.sink_.get())) {
+        if (value.size() <= detail::PreparedField::limit - 4) {
+          return sink->generate(value.size() + 4, false, [&](char *out) {
+            std::memcpy(out, ": ", 2);
+            if (!value.empty()) std::memcpy(out + 2, value.data(), value.size());
+            std::memcpy(out + 2 + value.size(), "\n\n", 2);
+          });
+        }
+        if (auto sent = sink->try_event(": ", value)) return std::move(*sent);
+      }
+    }
     std::string line;
     if (value.size() > line.max_size() - 4)
       throw std::length_error("SSE comment is too large");
@@ -1862,14 +1962,14 @@ Result<ParsedUrl> relative_url(const ParsedUrl &base, std::string_view reference
                                std::string *owned = nullptr) {
   reference = reference.substr(0, reference.find('#'));
   if (reference.starts_with("//"))
-    return parse_url(base.scheme + ":" + std::string(reference));
+    return parse_url(std::string(base.scheme()).append(":").append(reference));
   auto target = resolve_target(base.target, reference, owned);
   if (invalid_url_bytes(target))
     return ErrorInfo{Error::invalid_url, "URL contains whitespace or control characters"};
   // A bracket inside a bracketed host can change meaning when serialized.
   // Reparse its wire form to preserve the canonical authority checks.
   if (base.host.starts_with('[')) return parse_url(base.origin() + target);
-  return ParsedUrl{base.scheme, base.host, base.port, std::move(target), base.secure};
+  return ParsedUrl{base, std::move(target)};
 }
 
 Result<ParsedUrl> absolute_url(std::string_view complete, std::size_t colon) {
@@ -1882,18 +1982,17 @@ Result<ParsedUrl> absolute_url(std::string_view complete, std::size_t colon) {
   if (scheme_end == std::string::npos || scheme_end == 0)
     return ErrorInfo{Error::invalid_url, "Malformed URL scheme"};
   ParsedUrl result;
-  // Match the supported schemes directly and store the canonical spelling.
+  // Only four schemes are accepted. Store the transport and protocol
+  // flags and materialize the canonical spelling when serializing a URL.
   const auto scheme = complete.substr(0, scheme_end);
   if (iequals(scheme, "https")) {
-    result.scheme = "https";
     result.secure = true;
   } else if (iequals(scheme, "http")) {
-    result.scheme = "http";
+    result.secure = false;
   } else if (iequals(scheme, "wss")) {
-    result.scheme = "wss";
-    result.secure = true;
+    result.websocket = result.secure = true;
   } else if (iequals(scheme, "ws")) {
-    result.scheme = "ws";
+    result.websocket = true;
   } else {
     return ErrorInfo{Error::invalid_url, "Unsupported URL scheme: " + lower(scheme)};
   }
@@ -1988,36 +2087,63 @@ Result<ParsedUrl> parse_owned_url_from_base(std::string input, const ParsedUrl &
   return resolve_from_base(input, base, &input);
 }
 
-std::string ParsedUrl::authority() const {
-  const bool bracketed = host.find(':') != std::string::npos;
-  const bool default_port = (secure && port == 443) || (!secure && port == 80);
-  std::string value;
-  value.reserve(host.size() + (bracketed ? 2 : 0) + (default_port ? 0 : 6));
-  if (bracketed) value.push_back('[');
-  value += host;
-  if (bracketed) value.push_back(']');
-  if (!default_port) {
-    value.push_back(':');
-    value += std::to_string(port);
+namespace {
+
+// Render host and optional port directly into either the wire scratch
+// buffer or the owning string used by redirects and proxies.
+template <bool Borrow = false>
+std::string_view format_authority(const ParsedUrl &url, std::string &storage,
+                                  std::string_view scheme = {}, std::span<char> scratch = {}) {
+  const bool bracketed = url.host.find(':') != std::string::npos;
+  const bool default_port = url.port == (url.secure ? 443 : 80);
+  if (Borrow && !bracketed && default_port) return url.host;
+  const auto capacity = (scheme.empty() ? 0 : scheme.size() + 3) + url.host.size() +
+                        (bracketed ? 2 : 0) + (default_port ? 0 : 6);
+  const bool owning = !Borrow || capacity > scratch.size();
+  if (owning) {
+    storage.resize(capacity);
+    scratch = storage;
   }
+  auto *out = scratch.data();
+  const auto append = [&](std::string_view bytes) {
+    std::memcpy(out, bytes.data(), bytes.size());
+    out += bytes.size();
+  };
+  if (!scheme.empty()) {
+    append(scheme);
+    append("://");
+  }
+  if (bracketed) *out++ = '[';
+  append(url.host);
+  if (bracketed) *out++ = ']';
+  if (!default_port) {
+    *out++ = ':';
+    out = std::to_chars(out, out + 5, url.port).ptr;
+  }
+  const auto size = static_cast<std::size_t>(out - scratch.data());
+  if (owning) {
+    storage.resize(size);
+    return storage;
+  }
+  return {scratch.data(), size};
+}
+
+} // namespace
+
+std::string_view ParsedUrl::authority(std::span<char> scratch,
+                                      std::string &fallback) const {
+  return format_authority<true>(*this, fallback, {}, scratch);
+}
+
+std::string ParsedUrl::authority() const {
+  std::string value;
+  format_authority(*this, value);
   return value;
 }
 
 std::string ParsedUrl::origin() const {
-  const bool bracketed = host.find(':') != std::string::npos;
-  const bool default_port = (secure && port == 443) || (!secure && port == 80);
   std::string value;
-  value.reserve(scheme.size() + host.size() + (bracketed ? 2 : 0) +
-                (default_port ? 3 : 9));
-  value += scheme;
-  value += "://";
-  if (bracketed) value.push_back('[');
-  value += host;
-  if (bracketed) value.push_back(']');
-  if (!default_port) {
-    value.push_back(':');
-    value += std::to_string(port);
-  }
+  format_authority(*this, value, scheme());
   return value;
 }
 
@@ -2376,9 +2502,22 @@ bool path_is_within_canonical(const std::filesystem::path &canonical_root,
 }
 
 #ifdef CHHTTP_HAS_COMPRESSION
-static Result<std::string> zlib_transform(std::string_view input, bool encode,
-                                          int window_bits,
-                                          std::size_t max_output) {
+// This is called only after a successful one-shot encode. Reuse the source
+// string when the output fits without pinning a disproportionately large buffer.
+static std::string encoded_bytes(const char *data, std::size_t size,
+                                 std::string *reuse, std::size_t max_capacity) {
+  if (reuse && size > std::string{}.capacity() && size <= reuse->capacity() &&
+      reuse->capacity() <= max_capacity) {
+    reuse->assign(data, size);
+    return std::move(*reuse);
+  }
+  return std::string(data, size);
+}
+
+template <bool encode>
+static Result<std::string> zlib_transform(std::string_view input,
+                                          int window_bits, std::size_t max_output,
+                                          std::string *reuse = nullptr) {
   z_stream stream{};
   int init = encode ? deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
                                    window_bits, 8, Z_DEFAULT_STRATEGY)
@@ -2386,9 +2525,8 @@ static Result<std::string> zlib_transform(std::string_view input, bool encode,
   if (init != Z_OK) return ErrorInfo{Error::compression, "zlib initialization failed"};
   struct Guard {
     z_stream *stream;
-    bool encode;
     ~Guard() { encode ? deflateEnd(stream) : inflateEnd(stream); }
-  } guard{&stream, encode};
+  } guard{&stream};
   stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(input.data()));
   stream.avail_in = static_cast<uInt>(std::min<std::size_t>(input.size(), UINT_MAX));
   std::string output;
@@ -2409,67 +2547,122 @@ static Result<std::string> zlib_transform(std::string_view input, bool encode,
         !(encode && result == Z_BUF_ERROR)) {
       return ErrorInfo{Error::compression, stream.msg ? stream.msg : "zlib failure"};
     }
-    output.append(buffer.data(), buffer.size() - stream.avail_out);
+    const auto size = buffer.size() - stream.avail_out;
+    if (encode && output.empty()) {
+      if (result == Z_STREAM_END)
+        return encoded_bytes(buffer.data(), size, reuse, 2 * size);
+      // A second block is needed. Include wrapper and block overhead
+      // without reserving for the entire input.
+      const auto portion = std::min(input.size(), 2 * buffer.size());
+      output.reserve(deflateBound(&stream, static_cast<uLong>(portion)));
+    }
+    output.append(buffer.data(), size);
     if (output.size() > max_output) {
       return ErrorInfo{Error::body_too_large, "Decompressed body exceeds limit"};
     }
   } while (result != Z_STREAM_END);
   return output;
 }
+
+static std::size_t block_bound(std::size_t size, bool brotli) {
+  return brotli ? BrotliEncoderMaxCompressedSize(size) : ZSTD_compressBound(size);
+}
+
+static Result<std::size_t> encode_block(std::string_view input, bool brotli,
+                                        std::span<char> output) {
+  if (brotli) {
+    auto size = output.size();
+    if (BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW,
+                              BROTLI_MODE_GENERIC, input.size(),
+                              reinterpret_cast<const uint8_t *>(input.data()), &size,
+                              reinterpret_cast<uint8_t *>(output.data())) != BROTLI_TRUE)
+      return ErrorInfo{Error::compression, "Brotli compression failed"};
+    return size;
+  }
+  const auto size = ZSTD_compress(output.data(), output.size(), input.data(), input.size(), 3);
+  if (ZSTD_isError(size)) return ErrorInfo{Error::compression, ZSTD_getErrorName(size)};
+  return size;
+}
+
+// Keep the bounded scratch block off the stack for large and zlib inputs.
+template <std::size_t N>
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+static Result<std::string> encode_short(std::string_view input, bool brotli,
+                                        std::size_t bound, std::string *reuse) {
+  std::array<char, N> buffer;
+  auto size = encode_block(input, brotli, {buffer.data(), bound});
+  if (!size) return size.error();
+  return encoded_bytes(buffer.data(), *size, reuse, bound);
+}
+
+static Result<std::string> compress_block(std::string_view input, bool brotli,
+                                          std::string *reuse, CompressedBlock *separate) {
+  const auto bound = block_bound(input.size(), brotli);
+  constexpr auto small = ZSTD_COMPRESSBOUND(2048);
+  if (bound <= small) return encode_short<small>(input, brotli, bound, reuse);
+  constexpr auto medium = ZSTD_COMPRESSBOUND(16 * 1024);
+  if (bound <= medium) return encode_short<medium>(input, brotli, bound, reuse);
+  if (separate) {
+    auto bytes = std::make_unique_for_overwrite<char[]>(bound);
+    auto size = encode_block(input, brotli, {bytes.get(), bound});
+    if (!size) return size.error();
+    // Inline results need no separate backing allocation during the send.
+    if (*size <= std::string{}.capacity()) return std::string(bytes.get(), *size);
+    separate->bytes = std::move(bytes);
+    separate->size = *size;
+    return std::string{};
+  }
+  std::string output(bound, '\0');
+  auto size = encode_block(input, brotli, {output.data(), bound});
+  if (!size) return size.error();
+  output.resize(*size);
+  return output;
+}
+
+static Result<std::string> compress_impl(std::string_view input, std::string_view encoding,
+                                         std::string *reuse, CompressedBlock *separate) {
+  constexpr auto unlimited = std::numeric_limits<std::size_t>::max();
+  if (iequals(encoding, "gzip"))
+    return zlib_transform<true>(input, MAX_WBITS + 16, unlimited, reuse);
+  if (iequals(encoding, "deflate"))
+    return zlib_transform<true>(input, MAX_WBITS, unlimited, reuse);
+  const bool brotli = iequals(encoding, "br");
+  if (brotli || iequals(encoding, "zstd"))
+    return compress_block(input, brotli, reuse, separate);
+  return ErrorInfo{Error::compression, "Unsupported content encoding"};
+}
+
+bool compress_response(std::string &body, std::string_view encoding,
+                       CompressedBlock *separate) {
+  auto result = compress_impl(body, encoding, &body, separate);
+  if (!result) return false;
+  // With a separate block the result is empty. Release the input before
+  // suspending on a slow write in either case.
+  body.swap(*result);
+  return true;
+}
 #endif
 
 Result<std::string> compress(std::string_view input, std::string_view encoding) {
 #ifdef CHHTTP_HAS_COMPRESSION
-  const auto normalized = lower(encoding);
-  if (normalized == "gzip") {
-    return zlib_transform(input, true, MAX_WBITS + 16,
-                          std::numeric_limits<std::size_t>::max());
-  }
-  if (normalized == "deflate") {
-    return zlib_transform(input, true, MAX_WBITS,
-                          std::numeric_limits<std::size_t>::max());
-  }
-  if (normalized == "br") {
-    size_t output_size = BrotliEncoderMaxCompressedSize(input.size());
-    std::string output(output_size, '\0');
-    if (BrotliEncoderCompress(BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW,
-                              BROTLI_MODE_GENERIC, input.size(),
-                              reinterpret_cast<const uint8_t *>(input.data()),
-                              &output_size,
-                              reinterpret_cast<uint8_t *>(output.data())) != BROTLI_TRUE) {
-      return ErrorInfo{Error::compression, "Brotli compression failed"};
-    }
-    output.resize(output_size);
-    return output;
-  }
-  if (normalized == "zstd") {
-    // Short frames can fit directly in the returned string's inline storage.
-    if (input.size() <= 64) {
-      std::array<char, ZSTD_COMPRESSBOUND(64)> buffer;
-      const auto size = ZSTD_compress(buffer.data(), buffer.size(), input.data(), input.size(), 3);
-      if (ZSTD_isError(size)) return ErrorInfo{Error::compression, ZSTD_getErrorName(size)};
-      return std::string(buffer.data(), size);
-    }
-    std::string output(ZSTD_compressBound(input.size()), '\0');
-    const auto size = ZSTD_compress(output.data(), output.size(), input.data(), input.size(), 3);
-    if (ZSTD_isError(size)) return ErrorInfo{Error::compression, ZSTD_getErrorName(size)};
-    output.resize(size);
-    return output;
-  }
+  return compress_impl(input, encoding, nullptr, nullptr);
 #else
   (void)input;
   (void)encoding;
-#endif
   return ErrorInfo{Error::compression, "Unsupported content encoding"};
+#endif
 }
 
 Result<std::string> decompress(std::string_view input, std::string_view encoding,
                                std::size_t max_output) {
 #ifdef CHHTTP_HAS_COMPRESSION
-  const auto normalized = lower(encoding);
-  if (normalized == "gzip") return zlib_transform(input, false, MAX_WBITS + 16, max_output);
-  if (normalized == "deflate") return zlib_transform(input, false, MAX_WBITS, max_output);
-  if (normalized == "br") {
+  if (iequals(encoding, "gzip"))
+    return zlib_transform<false>(input, MAX_WBITS + 16, max_output);
+  if (iequals(encoding, "deflate"))
+    return zlib_transform<false>(input, MAX_WBITS, max_output);
+  if (iequals(encoding, "br")) {
     BrotliDecoderState *state = BrotliDecoderCreateInstance(nullptr, nullptr, nullptr);
     if (!state) return ErrorInfo{Error::compression, "Brotli allocation failed"};
     struct Guard { BrotliDecoderState *state; ~Guard() { BrotliDecoderDestroyInstance(state); } } guard{state};
@@ -2492,7 +2685,7 @@ Result<std::string> decompress(std::string_view input, std::string_view encoding
         return ErrorInfo{Error::compression, "Invalid Brotli body"};
     }
   }
-  if (normalized == "zstd") {
+  if (iequals(encoding, "zstd")) {
     const auto declared = ZSTD_getFrameContentSize(input.data(), input.size());
     if (declared != ZSTD_CONTENTSIZE_UNKNOWN && declared != ZSTD_CONTENTSIZE_ERROR) {
       if (declared > max_output)

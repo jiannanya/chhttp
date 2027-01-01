@@ -448,8 +448,10 @@ On the server, `MultipartParser::feed()` exposes owned `part_begin`, `part_data`
 and `part_end` events and retains only delimiter/header look-behind. The
 `consume_multipart()` convenience function dispatches those events to awaited
 callbacks and enforces independent part count, header, per-part and total-data
-limits. It is suitable for routing file chunks directly to temporary files or
-object storage.
+limits. The `string_view` passed to `on_part_data` can refer directly to the
+incoming body. It remains valid until the callback finishes, including across
+suspension. Chunk boundaries may vary. Copy any bytes you need to keep after
+the callback returns.
 
 For providers that require Base64 embedded in JSON, `JsonStreamWriter` combines
 JSON escaping with `Base64Encoder`'s two-byte carry buffer:
@@ -600,10 +602,10 @@ avoids type-erased closures and coroutine frames on paths that never suspend.
 - Buffered and synchronous body consumers are fed without a coroutine frame per
   block, and a received block is delivered straight from the read chunk whenever
   no pipelined bytes are pending, which removes one full copy from large bodies.
-- Short-lived reads can borrow one of two shared 32 KiB blocks. If both blocks
-  are busy, a read gets independent storage without waiting. An asynchronous
-  consumer can retain its input across suspension. TLS reads feed ciphertext
-  directly to OpenSSL and decrypt up to 16 KiB at a time.
+- Reads share five 32 KiB blocks across the process. At most one block can
+  stay with a suspended body consumer, leaving four for short-lived reads.
+  Readers that cannot borrow a block get independent storage without waiting.
+  TLS reads feed ciphertext directly to OpenSSL and decrypt up to 16 KiB at a time.
 - Idle HTTP connections can release empty parser buffers larger than 4 KiB and
   unused OpenSSL record buffers after 250 ms. Pipelined bytes stay available
   for the next request. Cleanup leaves the configured read timeout unchanged.
@@ -611,12 +613,15 @@ avoids type-erased closures and coroutine frames on paths that never suspend.
   field set in place, so a request or response no longer copies every header
   just to change `Connection`, `Content-Length` or `Transfer-Encoding`. A small
   buffered response body is coalesced with the head into one write.
-- Stream producers writing plain TCP blocks up to 64 KiB on the I/O loop can
-  await the transport directly. Queued writes own their bytes through completion
-  and keep the same timeout and fairness budget.
-- Static file responses are read from the filesystem pool in larger blocks and
-  only the candidate path is canonicalised per request, because mount roots are
-  canonicalised when they are registered.
+- Stream producers on the I/O loop can send plain TCP data directly from the
+  caller's buffer. Queued writes keep unsent bytes alive through completion.
+  The loop limits consecutive immediate writes and uses smaller blocks when
+  several sockets share it.
+- The filesystem worker reads file responses of up to 4 KiB when it opens
+  the file. For larger responses the server sends the headers before the
+  first read, then reuses a buffer of up to 256 KiB after each write completes.
+  Mount roots are canonicalised at registration, so each request only needs
+  to canonicalise the candidate path.
 - `Headers::reserve()` lets callers size a header set up front; the parser uses
   it internally so a request head is stored with a single allocation, and
   internal lookups borrow the stored value (`find_header`) instead of

@@ -147,38 +147,47 @@ StreamHandler make_file_producer(std::filesystem::path path,
   return [path = std::move(path), offset,
           length](StreamWriter &writer) -> Task<void> {
     std::ifstream input;
-    std::string chunk;
+    std::unique_ptr<char[]> chunk;
     std::uint64_t remaining = length;
-    std::exception_ptr exception;
-    try {
-      co_await detail::run_file_io([&] {
+    std::size_t count{};
+    const auto read = [&] {
+      if (!input.is_open()) {
         input.open(path, std::ios::binary);
         if (!input)
           throw detail::StreamError({Error::read, "Unable to open file request body"});
         input.seekg(static_cast<std::streamoff>(offset));
         if (!input)
           throw detail::StreamError({Error::read, "Unable to seek file request body"});
-      });
-      while (remaining != 0 && writer.open()) {
-        co_await detail::run_file_io([&] {
-          chunk.resize(static_cast<std::size_t>(
-              std::min<std::uint64_t>(remaining, 64 * 1024)));
-          input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-          if (input.bad())
-            throw detail::StreamError({Error::read, "Unable to read file request body"});
-          const auto count = input.gcount();
-          chunk.resize(count > 0 ? static_cast<std::size_t>(count) : 0);
-          if (chunk.empty())
-            throw detail::StreamError(
-                {Error::read, "File request body ended before its fixed length"});
-        });
-        remaining -= chunk.size();
-        if (!co_await writer.write(chunk)) break;
       }
+      if (remaining) {
+        const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, 64 * 1024));
+        if (!chunk) chunk = std::make_unique_for_overwrite<char[]>(size);
+        input.read(chunk.get(), static_cast<std::streamsize>(size));
+        const auto actual = input.gcount();
+        count = actual > 0 ? static_cast<std::size_t>(actual) : 0;
+      }
+      if (count == remaining) input.close();
+    };
+    std::exception_ptr exception;
+    try {
+      // Open with the first read, close with the last. A short read
+      // still reports all available bytes before the premature EOF.
+      do {
+        co_await detail::run_file_io(std::ref(read));
+        if (!remaining || (remaining == length && !writer.open())) break;
+        if (input.bad())
+          throw detail::StreamError({Error::read, "Unable to read file request body"});
+        if (!count)
+          throw detail::StreamError(
+              {Error::read, "File request body ended before its fixed length"});
+        remaining -= count;
+        if (!co_await writer.write(std::string_view{chunk.get(), count})) break;
+      } while (remaining && writer.open());
     } catch (...) {
       exception = std::current_exception();
     }
-    co_await detail::run_file_io([&] { input.close(); });
+    if (input.is_open())
+      co_await detail::run_file_io([&] { input.close(); });
     if (exception) std::rethrow_exception(exception);
   };
 }
@@ -338,7 +347,7 @@ void write_json_groups(char *&out, std::string_view &value) noexcept {
 }
 #endif
 
-std::string json_escape(std::string_view value, bool open_quote = false) {
+std::size_t json_escape_size(std::string_view value, bool open_quote = false) {
   const auto max_size = std::string{}.max_size();
   if (value.size() > max_size - open_quote)
     throw std::length_error("Escaped JSON string exceeds the string size limit");
@@ -353,18 +362,10 @@ std::string json_escape(std::string_view value, bool open_quote = false) {
     size += extra;
     rest.remove_prefix(block.size());
   }
-  if (size == value.size() + open_quote) {
-    if (!open_quote) return std::string(value);
-    std::string quoted;
-    quoted.reserve(value.size() + 1);
-    quoted.push_back('"');
-    quoted.append(value);
-    return quoted;
-  }
-  std::string output(size, '\0');
-  auto *out = output.data();
-  if (open_quote) *out++ = '"';
-  const auto extra = size - value.size() - open_quote;
+  return size;
+}
+
+void escape_json_to(char *out, std::string_view value, std::size_t extra) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
   if constexpr (std::endian::native == std::endian::little) {
     if (extra < value.size() / 8) write_json_literals(out, value);
@@ -397,7 +398,38 @@ std::string json_escape(std::string_view value, bool open_quote = false) {
     }
   }
   for (const unsigned char ch : value) write_json_byte(out, ch);
+}
+
+std::string json_escape(std::string_view value, bool open_quote = false) {
+  const auto size = json_escape_size(value, open_quote);
+  if (size == value.size() + open_quote) {
+    if (!open_quote) return std::string(value);
+    std::string quoted;
+    quoted.reserve(value.size() + 1);
+    quoted.push_back('"');
+    quoted.append(value);
+    return quoted;
+  }
+  std::string output(size, '\0');
+  auto *out = output.data();
+  if (open_quote) *out++ = '"';
+  const auto extra = size - value.size() - open_quote;
+  escape_json_to(out, value, extra);
   return output;
+}
+
+Task<bool> write_escaped(detail::BorrowedStreamSink &sink, std::string_view value,
+                         std::size_t extra, bool quoted) {
+  const auto size = value.size() + extra;
+  if (size <= detail::PreparedField::limit) {
+    return sink.generate(size, quoted, [&](char *out) {
+      if (extra) escape_json_to(out, value, extra);
+      else if (!value.empty()) std::memcpy(out, value.data(), value.size());
+    });
+  }
+  std::string encoded(size, '\0');
+  escape_json_to(encoded.data(), value, extra);
+  return sink.write(std::move(encoded));
 }
 
 } // namespace
@@ -673,29 +705,62 @@ std::uint64_t AsyncFileSink::position() const noexcept {
   return impl_ ? impl_->position.load(std::memory_order_relaxed) : 0;
 }
 
+static Task<bool> failed_callback(std::exception_ptr error = {}) {
+  if (error) std::rethrow_exception(error);
+  co_return false;
+}
+
+static Task<ErrorInfo> invalid_body_stream(const char *message) {
+  co_return ErrorInfo{Error::invalid_argument, message};
+}
+
+static Task<ErrorInfo> failed_body_stream(std::exception_ptr error) {
+  std::rethrow_exception(error);
+  co_return ErrorInfo{};
+}
+
 Task<ErrorInfo> RequestBodyStream::consume(AsyncBodyConsumer consumer) {
-  if (!source_)
-    co_return ErrorInfo{Error::invalid_argument,
-                        "Request body stream is not connected"};
-  if (!consumer)
-    co_return ErrorInfo{Error::invalid_argument,
-                        "Request body consumer is empty"};
-  co_return co_await source_->consume(std::move(consumer));
+  if (!source_) return invalid_body_stream("Request body stream is not connected");
+  if (!consumer) return invalid_body_stream("Request body consumer is empty");
+  try {
+    return source_->consume(std::move(consumer));
+  } catch (...) {
+    // A custom source can throw before it returns a task.
+    return failed_body_stream(std::current_exception());
+  }
+}
+
+Task<bool> detail::SyncUpload::operator()(std::string_view data) const {
+  try {
+    return (!consume || consume(data)) ? CompletedWrite::success() : failed_callback();
+  } catch (...) {
+    return failed_callback(std::current_exception());
+  }
 }
 
 Task<ErrorInfo> RequestBodyStream::consume(BodyConsumer consumer) {
-  if (!consumer)
-    co_return ErrorInfo{Error::invalid_argument,
-                        "Request body consumer is empty"};
-  co_return co_await consume(
-      [consumer = std::move(consumer)](std::string_view data) -> Task<bool> {
-        co_return consumer(data);
-      });
+  if (!consumer) return invalid_body_stream("Request body consumer is empty");
+  try {
+#ifdef __cpp_rtti
+    if (auto *source = dynamic_cast<detail::ServerBodySource *>(source_.get()))
+      return source->consume_sync(std::move(consumer));
+#endif
+    return consume(detail::SyncUpload{std::move(consumer)});
+  } catch (...) {
+    return failed_body_stream(std::current_exception());
+  }
 }
 
 Task<ErrorInfo> RequestBodyStream::discard() {
-  co_return co_await consume(
-      [](std::string_view) -> Task<bool> { co_return true; });
+  try {
+#ifdef __cpp_rtti
+    if (auto *source = dynamic_cast<detail::ServerBodySource *>(source_.get()))
+      return source->consume_sync({});
+#endif
+    return consume([](std::string_view) { return detail::CompletedWrite::success(); });
+  } catch (...) {
+    return failed_body_stream(std::current_exception());
+  }
 }
 
 Task<Result<StoredBody>>
@@ -799,12 +864,24 @@ bool RequestBodyStream::complete() const noexcept {
   return source_ && source_->complete();
 }
 
-class MultipartParser::Impl {
+namespace detail {
+
+// A part belongs to the parser until the part-end event takes ownership.
+// The begin callback can see it even when both events share one batch.
+using MultipartDelivery = std::variant<const MultipartPart *, std::unique_ptr<MultipartPart>,
+                                       std::string_view, std::string>;
+
+template <bool Streaming>
+class MultipartDecoder {
 public:
+  using Event = std::conditional_t<Streaming, MultipartDelivery, MultipartEvent>;
   enum class State { first_boundary, headers, body, boundary_suffix, complete };
 
-  Impl(std::string content_type, MultipartParserOptions parser_options)
-      : options(parser_options) {
+  MultipartDecoder(std::string content_type, MultipartParserOptions parser_options,
+                   const MultipartCallbacks *callbacks = nullptr)
+      : options(parser_options),
+        keep_parts(!callbacks || callbacks->on_part_begin || callbacks->on_part_end),
+        keep_data(!callbacks || callbacks->on_part_data) {
     auto parsed = detail::multipart_boundary_parameter(content_type);
     if (!parsed) {
       error = parsed.error();
@@ -817,11 +894,20 @@ public:
     delimiter = "\r\n--" + *parsed;
   }
 
-  Result<std::vector<MultipartEvent>> feed(std::string_view input) {
+  // A delimiter may be split at any byte, including the first CR.
+  // The validated boundary cannot itself contain a CR.
+  std::size_t boundary_suffix(std::string_view bytes) const {
+    const auto tail = bytes.substr(bytes.size() - std::min(bytes.size(), delimiter.size() - 1));
+    const auto last = tail.rfind('\r');
+    if (last == std::string_view::npos) return 0;
+    return delimiter.starts_with(tail.substr(last)) ? tail.size() - last : 0;
+  }
+
+  Result<std::vector<Event>> feed(std::string_view input) {
     if (error) return error;
-    std::vector<MultipartEvent> events;
-    // Events own their bytes. Only incomplete headers and boundaries need
-    // storage between calls.
+    std::vector<Event> events;
+    // The public parser returns owned events. During an awaited consume,
+    // slices of the input remain valid until dispatch has finished.
     while (!input.empty() && state != State::complete) {
       const auto count = std::min<std::size_t>(input.size(), 64 * 1024);
       auto bytes = input.substr(0, count);
@@ -831,14 +917,14 @@ public:
       // join. Emit it with the incoming payload and search the borrowed span.
       if (prefix.empty() || (state == State::body && count >= 512 &&
                              prefix.find('\r') == std::string_view::npos)) {
-        if (auto failed = parse_available(bytes, events, prefix)) return failed;
+        if (auto failed = parse_available(bytes, events, prefix, true)) return failed;
         buffer.clear();
         if (!bytes.empty()) buffer.append_view(bytes);
       } else {
         buffer.append_view(bytes);
         bytes = buffer.view();
         const auto size = bytes.size();
-        if (auto failed = parse_available(bytes, events)) return failed;
+        if (auto failed = parse_available(bytes, events, {}, false)) return failed;
         buffer.consume(size - bytes.size());
       }
     }
@@ -846,8 +932,8 @@ public:
   }
 
   ErrorInfo parse_available(std::string_view &bytes,
-                            std::vector<MultipartEvent> &events,
-                            std::string_view body_prefix = {}) {
+                            std::vector<Event> &events,
+                            std::string_view body_prefix, bool borrowed) {
     for (;;) {
       if (state == State::first_boundary) {
         const auto first_marker = std::string_view(delimiter).substr(2);
@@ -904,24 +990,35 @@ public:
         if (end > options.max_header_size)
           return fail("Multipart part headers exceed configured limit");
         MultipartPart part;
-        if (auto failure = detail::parse_multipart_head(bytes.substr(0, end), part))
+        auto *metadata = (!Streaming || keep_parts) ? &part : nullptr;
+        if (auto failure = detail::parse_multipart_head(bytes.substr(0, end), metadata))
           return fail(std::move(failure.message));
         if (part_count >= options.max_parts)
           return fail("Too many multipart parts");
-        current = std::move(part);
         current_size = 0;
         bytes.remove_prefix(end + 4);
-        if (events.empty() && bytes.size() >= delimiter.size() + 2) {
-          events.reserve(detail::multipart_reserve_hint(
-              bytes, delimiter, options.max_parts - part_count, true));
+        if ((!Streaming || keep_data || keep_parts) &&
+            events.empty() && bytes.size() >= delimiter.size() + 2) {
+          const bool all = !Streaming || (keep_parts && keep_data);
+          const auto hint = detail::multipart_reserve_hint(
+              bytes, delimiter, options.max_parts - part_count, all);
+          events.reserve(!all && keep_parts ? 2 * hint : hint);
         }
-        events.push_back({MultipartEventType::part_begin, part_count, current, {}});
+        if constexpr (Streaming) {
+          if (keep_parts) {
+            current = std::make_unique<MultipartPart>(std::move(part));
+            events.emplace_back(current.get());
+          }
+        } else {
+          current = std::move(part);
+          events.push_back({MultipartEventType::part_begin, part_count, current, {}});
+        }
         ++part_count;
         search_from = 0;
         state = State::body;
       } else if (state == State::body) {
         const auto emit = [&](std::size_t count) {
-          if (!emit_data(events, body_prefix, bytes.substr(0, count))) return false;
+          if (!emit_data(events, body_prefix, bytes.substr(0, count), borrowed)) return false;
           body_prefix = {};
           return true;
         };
@@ -940,14 +1037,19 @@ public:
             continue;
           }
           if (!emit(position)) return error;
-          auto &event = events.emplace_back();
-          event.type = MultipartEventType::part_end;
-          event.part_index = part_count - 1;
-          event.part = std::move(current);
+          if constexpr (Streaming) {
+            if (current) events.emplace_back(std::move(current));
+          } else {
+            auto &event = events.emplace_back();
+            event.type = MultipartEventType::part_end;
+            event.part_index = part_count - 1;
+            event.part = std::move(current);
+          }
           bytes.remove_prefix(suffix);
           state = State::boundary_suffix;
         } else {
-          const auto keep = delimiter.size() + 1;
+          std::size_t keep = delimiter.size() + 1;
+          if constexpr (Streaming) keep = boundary_suffix(bytes);
           if (bytes.size() <= keep) break;
           const auto count = bytes.size() - keep;
           if (!emit(count)) return error;
@@ -962,7 +1064,7 @@ public:
     return {};
   }
 
-  Result<std::vector<MultipartEvent>> finish() {
+  Result<std::vector<Event>> finish() {
     auto events = feed({});
     if (!events) return events;
     if (state != State::complete)
@@ -976,10 +1078,7 @@ public:
     return error;
   }
 
-  bool emit_data(std::vector<MultipartEvent> &events, std::string_view prefix,
-                 std::string_view bytes) {
-    const auto count = prefix.size() + bytes.size();
-    if (count == 0) return true;
+  bool account(std::size_t count) {
     if (count > options.max_part_size ||
         current_size > options.max_part_size - count) {
       error = {Error::body_too_large,
@@ -994,28 +1093,58 @@ public:
     }
     current_size += count;
     total_size += count;
+    return true;
+  }
+
+  bool emit_data(std::vector<Event> &events, std::string_view prefix,
+                 std::string_view bytes, bool borrowed) {
+    const auto count = prefix.size() + bytes.size();
+    if (count == 0) return true;
+    if (!account(count)) return false;
+    if constexpr (Streaming) {
+      if (!keep_data) return true;
+      // Only slices of the current feed survive while dispatch is suspended.
+      // The look-behind buffer can be compacted before dispatch begins.
+      if (borrowed && prefix.empty()) {
+        events.emplace_back(bytes);
+        return true;
+      }
+    }
     auto data = prefix.empty() ? std::string(bytes) : std::string{};
     if (!prefix.empty()) {
       data.reserve(count);
       data.append(prefix);
       data.append(bytes);
     }
-    auto &event = events.emplace_back();
-    event.part_index = part_count - 1;
-    event.data = std::move(data);
+    if constexpr (Streaming) {
+      events.emplace_back(std::move(data));
+    } else {
+      auto &event = events.emplace_back();
+      event.part_index = part_count - 1;
+      event.data = std::move(data);
+    }
     return true;
   }
 
   MultipartParserOptions options;
   ErrorInfo error;
   State state{State::first_boundary};
+  bool keep_parts;
+  bool keep_data;
   std::string delimiter;
   detail::ReadBuffer buffer;
   std::size_t search_from{0};
-  MultipartPart current;
+  std::conditional_t<Streaming, std::unique_ptr<MultipartPart>, MultipartPart> current;
   std::size_t part_count{0};
   std::uint64_t current_size{0};
   std::uint64_t total_size{0};
+};
+
+} // namespace detail
+
+class MultipartParser::Impl final : public detail::MultipartDecoder<false> {
+public:
+  using MultipartDecoder<false>::MultipartDecoder;
 };
 
 MultipartParser::MultipartParser(std::string content_type,
@@ -1042,30 +1171,50 @@ Task<ErrorInfo> consume_multipart(RequestBodyStream &body,
                                   std::string content_type,
                                   MultipartCallbacks callbacks,
                                   MultipartParserOptions options) {
-  MultipartParser parser(std::move(content_type), options);
+  using Decoder = detail::MultipartDecoder<true>;
+  Decoder parser(std::move(content_type), options, &callbacks);
   ErrorInfo parser_error;
-  auto dispatch = [&](Result<std::vector<MultipartEvent>> events) -> Task<bool> {
+  auto dispatch = [&](Result<std::vector<Decoder::Event>> events) -> Task<bool> {
     if (!events) {
       parser_error = events.error();
       co_return false;
     }
     for (auto &event : *events) {
       bool accepted = true;
-      if (event.type == MultipartEventType::part_begin &&
-          callbacks.on_part_begin)
-        accepted = co_await callbacks.on_part_begin(event.part);
-      else if (event.type == MultipartEventType::part_data &&
-               callbacks.on_part_data)
-        accepted = co_await callbacks.on_part_data(event.data);
-      else if (event.type == MultipartEventType::part_end &&
-               callbacks.on_part_end)
-        accepted = co_await callbacks.on_part_end(event.part);
+      if (auto *begin = std::get_if<const MultipartPart *>(&event)) {
+        if (callbacks.on_part_begin) accepted = co_await callbacks.on_part_begin(**begin);
+      } else if (auto *end = std::get_if<std::unique_ptr<MultipartPart>>(&event)) {
+        if (callbacks.on_part_end) accepted = co_await callbacks.on_part_end(**end);
+      } else if (callbacks.on_part_data) {
+        auto *view = std::get_if<std::string_view>(&event);
+        accepted = co_await callbacks.on_part_data(view ? *view : std::get<std::string>(event));
+      }
       if (!accepted) co_return false;
     }
     co_return true;
   };
-  auto consumed = co_await body.consume(
-      [&](std::string_view data) { return dispatch(parser.feed(data)); });
+  auto consume = [&](std::string_view data) -> Task<bool> {
+    // Forward a complete interior range directly. The request stream
+    // keeps it alive until the awaited data callback finishes.
+    if (parser.state == Decoder::State::body && parser.buffer.empty() &&
+        !data.empty() && data.size() <= 64 * 1024 && !parser.error && parser.boundary_suffix(data) == 0 &&
+        detail::find_multipart_delimiter(data, parser.delimiter) == std::string_view::npos) {
+      if (!parser.account(data.size())) {
+        parser_error = parser.error;
+        return failed_callback();
+      }
+      try {
+        return callbacks.on_part_data ? callbacks.on_part_data(data)
+                                      : detail::CompletedWrite::success();
+      } catch (...) {
+        return failed_callback(std::current_exception());
+      }
+    }
+    auto events = parser.feed(data);
+    if (events && events->empty()) return detail::CompletedWrite::success();
+    return dispatch(std::move(events));
+  };
+  auto consumed = co_await body.consume(consume);
   if (parser_error) co_return parser_error;
   if (consumed) co_return consumed;
   auto final_events = parser.finish();
@@ -1341,21 +1490,25 @@ base64_encoded_size(std::uint64_t input_size) noexcept {
   return groups * 4;
 }
 
-static Task<bool> failed_json_write(std::exception_ptr error = {}) {
-  if (error) std::rethrow_exception(error);
-  co_return false;
-}
-
 Task<bool> JsonStreamWriter::raw(std::string_view json) {
-  if (base64_string_open_) return failed_json_write();
+  if (base64_string_open_) return failed_callback();
   return writer_.write(json);
 }
 
 Task<bool> JsonStreamWriter::string(std::string_view value) {
-  if (base64_string_open_) return failed_json_write();
+  if (base64_string_open_) return failed_callback();
+  static constexpr auto quote = [](StreamWriter &out) {
+    if (!out.sink_) return failed_callback();
+    return out.sink_->write("\"");
+  };
   static constexpr auto block = [](StreamWriter &out, std::string_view &rest) {
     const auto bytes = rest.substr(0, 16 * 1024);
     rest.remove_prefix(bytes.size());
+    if (auto *sink = detail::BorrowedStreamSink::get(out.sink_.get())) {
+      const auto extra = json_escape_extra(bytes);
+      if (!extra) return sink->write_view(bytes);
+      return write_escaped(*sink, bytes, extra, false);
+    }
     return out.write_owned(json_escape(bytes));
   };
   static constexpr auto resume = [](StreamWriter &out, std::string_view rest,
@@ -1363,26 +1516,38 @@ Task<bool> JsonStreamWriter::string(std::string_view value) {
     if (!co_await std::move(pending)) co_return false;
     while (!rest.empty())
       if (!co_await block(out, rest)) co_return false;
-    co_return co_await out.write("\"");
+    co_return co_await quote(out);
   };
 
-  // Preserve the quote and block boundaries of a custom sink. Only a
-  // suspended write needs a coroutine to continue with the remaining input.
+  // The built-in sinks can frame a complete short string in one send.
+  // Custom sinks and upload progress callbacks observe the original writes.
   try {
-    auto pending = writer_.write("\"");
+    if (value.size() <= detail::PreparedField::limit) {
+      if (auto *sink = detail::BorrowedStreamSink::get(writer_.sink_.get())) {
+        const auto limit = sink->joined_size_limit();
+        if (value.size() + 2 <= limit) {
+          const auto extra = json_escape_extra(value);
+          if (value.size() + extra + 2 <= limit)
+            return write_escaped(*sink, value, extra, true);
+        }
+      }
+    }
+    // The two literal quotes each fit in an owning string. A separate
+    // write here is observable by custom sinks and progress handlers.
+    auto pending = quote(writer_);
     for (;;) {
       if (!pending.ready()) return resume(writer_, value, std::move(pending));
-      if (!pending.get()) return failed_json_write();
-      if (value.empty()) return writer_.write("\"");
+      if (!pending.get()) return failed_callback();
+      if (value.empty()) return quote(writer_);
       pending = block(writer_, value);
     }
   } catch (...) {
-    return failed_json_write(std::current_exception());
+    return failed_callback(std::current_exception());
   }
 }
 
 Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
-  if (base64_string_open_) return failed_json_write();
+  if (base64_string_open_) return failed_callback();
   static constexpr auto start = [](JsonStreamWriter *writer,
                                    Task<bool> pending) -> Task<bool> {
     if (!co_await std::move(pending)) co_return false;
@@ -1393,27 +1558,27 @@ Task<bool> JsonStreamWriter::begin_base64_string(std::string_view prefix) {
   try {
     auto pending = writer_.write_owned(json_escape(prefix, true));
     if (!pending.ready()) return start(this, std::move(pending));
-    if (!pending.get()) return failed_json_write();
+    if (!pending.get()) return failed_callback();
     base64_string_open_ = true;
     return detail::CompletedWrite::success();
   } catch (...) {
-    return failed_json_write(std::current_exception());
+    return failed_callback(std::current_exception());
   }
 }
 
 Task<bool> JsonStreamWriter::base64(std::span<const std::byte> data) {
-  if (!base64_string_open_) return failed_json_write();
+  if (!base64_string_open_) return failed_callback();
   try {
     auto encoded = base64_.update(data);
     if (encoded.empty()) return detail::CompletedWrite::success();
     return writer_.write_owned(std::move(encoded));
   } catch (...) {
-    return failed_json_write(std::current_exception());
+    return failed_callback(std::current_exception());
   }
 }
 
 Task<bool> JsonStreamWriter::end_base64_string() {
-  if (!base64_string_open_) return failed_json_write();
+  if (!base64_string_open_) return failed_callback();
   static constexpr auto finish = [](JsonStreamWriter *writer,
                                     Task<bool> pending) -> Task<bool> {
     if (!co_await std::move(pending)) co_return false;
@@ -1425,12 +1590,12 @@ Task<bool> JsonStreamWriter::end_base64_string() {
     if (!tail.empty()) {
       auto pending = writer_.write(tail);
       if (!pending.ready()) return finish(this, std::move(pending));
-      if (!pending.get()) return failed_json_write();
+      if (!pending.get()) return failed_callback();
     }
     base64_string_open_ = false;
     return writer_.write("\"");
   } catch (...) {
-    return failed_json_write(std::current_exception());
+    return failed_callback(std::current_exception());
   }
 }
 

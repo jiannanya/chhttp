@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <future>
@@ -95,47 +96,50 @@ public:
     storage_.append(bytes);
   }
 
-  // Plan the first allocation backwards from the wire length. Wait for
-  // a full input block, then reserve at most twice the bytes received
-  // plus the largest header. A length field alone never grows the buffer.
+  // Start only after a full block. Plan backwards from the wire size,
+  // halving its lower bound separately so rounding a header up cannot
+  // trigger an extra doubling. Only the final growth gets any slack.
   void reserve_frame(std::size_t frame_size, std::size_t received, std::size_t block_size) {
     if (frame_size <= reuse_limit || received < block_size ||
         received > reuse_limit || storage_.capacity() >= received) return;
-    // Only the final growth may exceed a doubling by the header size.
-    // Halve that allowance too, so rounding down an intermediate reserve
-    // cannot leave the last few wire bytes needing an extra doubling.
-    auto allowance = max_frame_header;
-    while (frame_size > 2 * received + allowance) {
-      frame_size = (frame_size + 1) / 2;
-      allowance /= 2;
+    auto target = frame_size;
+    auto minimum = frame_size - frame_slack;
+    while (minimum > 2 * received) {
+      minimum = (minimum + 1) / 2;
+      target = (target + 1) / 2;
     }
-    if (allowance != max_frame_header) frame_size = std::min(frame_size, 2 * received);
-    if (frame_size > received + max_frame_header) storage_.reserve(frame_size);
+    if (target != frame_size) target = std::min(target, 2 * received);
+    if (target > received) storage_.reserve(target);
   }
 
-  // A large data frame can take ownership of its receive storage. Keep
-  // growing geometrically until the payload is within one doubling.
-  // On a split at the frame boundary, copy only the next frame's prefix
-  // into a new buffer instead of growing the completed frame again.
+  // Keep small fragmented frames in reusable storage. Once the next
+  // doubling would exceed the reuse limit, reserve for the frame and
+  // remember whether that allocation can become the returned message.
   bool append_frame(std::string_view bytes, std::size_t frame_size, std::string &frame,
-                    std::size_t block_size = read_block_size) {
+                    std::size_t block_size, bool &handoff) {
     const auto capacity = storage_.capacity();
-    if (frame_size > reuse_limit && bytes.size() > capacity - size() &&
-        frame_size <= 2 * capacity + max_frame_header) {
-      if (offset_ != 0) {
-        storage_.erase(0, offset_);
-        offset_ = 0;
+    const auto needed = frame_size - size();
+    if (!handoff && bytes.size() > capacity - size()) {
+      if ((frame_size > reuse_limit ||
+           (capacity > reuse_limit / 2 && frame_size > capacity && bytes.size() <= needed)) &&
+          frame_size <= 2 * capacity + frame_slack) {
+        if (offset_) {
+          storage_.erase(0, offset_);
+          offset_ = 0;
+        }
+        if (!fits_frame(frame_size))
+          storage_.reserve(std::max(frame_size, size() + bytes.size()));
+        handoff = fits_frame(frame_size);
+      } else if (capacity < block_size / 2) {
+        reserve_frame(frame_size, size() + bytes.size(), block_size);
       }
-      if (fits_frame(frame_size) && frame.empty()) {
-        const auto needed = frame_size - size();
-        storage_.append(bytes.substr(0, needed));
-        storage_.swap(frame);
-        storage_.append(bytes.substr(needed));
-        return true;
-      }
-      storage_.reserve(std::max(frame_size, size() + bytes.size()));
-    } else if (capacity < block_size / 2 && bytes.size() > capacity - size()) {
-      reserve_frame(frame_size, size() + bytes.size(), block_size);
+    }
+    if (handoff && bytes.size() >= needed && frame.empty()) {
+      // Preserve a coalesced prefix of the next frame separately.
+      storage_.append(bytes.substr(0, needed));
+      storage_.swap(frame);
+      if (bytes.size() > needed) storage_.append(bytes.substr(needed));
+      return true;
     }
     append_view(bytes);
     return false;
@@ -144,7 +148,8 @@ public:
   // Hand off storage that clear() would discard. Keep coalesced frames
   // and avoid pinning excess capacity in the returned message.
   bool detach_frame(std::string &frame, std::size_t frame_size) noexcept {
-    if (size() != frame_size || !fits_frame(frame_size) || !frame.empty())
+    if (frame_size <= reuse_limit || size() != frame_size || !fits_frame(frame_size) ||
+        !frame.empty())
       return false;
     storage_.swap(frame);
     offset_ = 0;
@@ -152,10 +157,12 @@ public:
   }
 
 private:
-  static constexpr std::size_t max_frame_header = 14;
+  // The largest header is 14 bytes. Receiving it separately before
+  // the first full read can also shift the doubling point by 2 headers.
+  static constexpr std::size_t frame_slack = 3 * 14;
   static constexpr std::size_t reuse_limit = 64 * 1024;
   bool fits_frame(std::size_t frame_size) const noexcept {
-    return frame_size > reuse_limit && storage_.capacity() >= frame_size &&
+    return storage_.capacity() >= frame_size &&
            storage_.capacity() - frame_size <= frame_size / 1024;
   }
   std::string storage_;
@@ -175,16 +182,27 @@ private:
   ErrorInfo error_;
 };
 
-struct ParsedUrl {
-  std::string scheme;
+struct UrlOrigin {
   std::string host;
   std::uint16_t port{0};
-  std::string target{"/"};
   bool secure{false};
+  bool websocket{false};
 
-  [[nodiscard]] bool same_origin(const ParsedUrl &other) const noexcept {
-    return port == other.port && scheme == other.scheme && host == other.host;
+  [[nodiscard]] bool same_origin(const UrlOrigin &other) const noexcept {
+    return port == other.port && secure == other.secure &&
+           websocket == other.websocket && host == other.host;
   }
+};
+
+struct ParsedUrl : UrlOrigin {
+  std::string target{"/"};
+
+  [[nodiscard]] std::string_view scheme() const noexcept {
+    if (websocket) return secure ? "wss" : "ws";
+    return secure ? "https" : "http";
+  }
+  [[nodiscard]] std::string_view authority(std::span<char> scratch,
+                                           std::string &fallback) const;
   [[nodiscard]] std::string authority() const;
   [[nodiscard]] std::string origin() const;
 };
@@ -202,7 +220,8 @@ bool valid_multipart_boundary(std::string_view boundary) noexcept;
 std::size_t find_multipart_delimiter(std::string_view bytes, std::string_view delimiter) noexcept;
 std::size_t multipart_reserve_hint(std::string_view bytes, std::string_view delimiter,
                                     std::size_t limit, bool events) noexcept;
-ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart &part);
+// A null destination still performs the complete streaming validation.
+ErrorInfo parse_multipart_head(std::string_view fields, MultipartPart *part);
 // Borrows the stored value so internal callers do not materialize a std::string
 // for every header they merely inspect.
 const std::string *find_header(const Headers &headers,
@@ -221,6 +240,16 @@ bool header_value_has_token(std::string_view value,
 bool has_token(const Headers &headers, std::string_view name,
                std::string_view token);
 
+#ifdef CHHTTP_HAS_COMPRESSION
+// Without a logger the transport may borrow a separate compressed block
+// instead of materialising the entire capacity as a zero-filled string.
+struct CompressedBlock {
+  std::unique_ptr<char[]> bytes;
+  std::size_t size{};
+};
+bool compress_response(std::string &body, std::string_view encoding,
+                       CompressedBlock *separate);
+#endif
 Result<std::string> compress(std::string_view input,
                              std::string_view encoding);
 Result<std::string> decompress(std::string_view input,
@@ -321,6 +350,11 @@ private:
   std::thread::id thread_id_{};
   std::promise<void> ready_;
   std::atomic_bool stopping_{false};
+
+  // Only the loop thread touches this count, including during startup
+  // and failure cleanup. Listeners and timers do not contribute.
+  friend class Connection;
+  std::uint32_t sockets_{0};
 };
 
 Runtime *current_runtime() noexcept;
@@ -331,9 +365,9 @@ void stop_runtime(std::shared_ptr<Runtime> runtime) noexcept;
 // rather than a Task so that the common no-op case (the coroutine already runs
 // on the target loop) costs neither a coroutine frame nor a TaskState
 // allocation.
-class ResumeOnAwaiter {
+template <class Handle> class ResumeOnAwaiter {
 public:
-  explicit ResumeOnAwaiter(std::shared_ptr<Runtime> runtime)
+  explicit ResumeOnAwaiter(Handle runtime)
       : runtime_(std::move(runtime)) {}
   [[nodiscard]] bool await_ready() const noexcept {
     return runtime_->on_loop_thread();
@@ -344,11 +378,16 @@ public:
   void await_resume() const noexcept {}
 
 private:
-  std::shared_ptr<Runtime> runtime_;
+  Handle runtime_;
 };
 
-inline ResumeOnAwaiter resume_on(std::shared_ptr<Runtime> runtime) {
+inline auto resume_on(std::shared_ptr<Runtime> runtime) {
   return ResumeOnAwaiter(std::move(runtime));
+}
+
+// For coroutines that already keep their loop alive across every suspension.
+inline auto resume_on(Runtime &runtime) {
+  return ResumeOnAwaiter(&runtime);
 }
 
 // Run blocking filesystem work on a bounded pool, then return to the caller's
@@ -435,6 +474,8 @@ public:
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
     [[nodiscard]] const char *data() const noexcept { return storage_.get(); }
 
+    // Return false if the bytes must be copied before suspending.
+    [[nodiscard]] bool retain() noexcept;
     bool eof{false};
 
   private:
@@ -480,8 +521,6 @@ public:
   Task<ErrorInfo> write_buffered(std::string_view data,
                                  std::chrono::milliseconds timeout);
   using BufferedWrite = ErrorAwaiter;
-  // On-loop plain TCP only. Return the sent prefix, or no value on error.
-  std::optional<std::size_t> try_stream_write(std::string_view data);
   // Normally the caller owns the plaintext until await_resume. A transient
   // buffer needs to stay valid only until start_write returns.
   enum class Lifetime { borrowed, transient };
@@ -505,6 +544,8 @@ public:
 
 public: // Internal transport implementation; not exposed by the public API.
   explicit Connection(std::shared_ptr<Runtime> runtime);
+  int initialize_on_loop();
+  bool sole_socket() const noexcept { return runtime_->sockets_ == 1; }
   struct PendingRead {
     std::shared_ptr<Connection> connection;
     std::chrono::milliseconds timeout;
@@ -650,7 +691,7 @@ public: // Internal transport implementation; not exposed by the public API.
   // On complete submission the caller must immediately continue the
   // message with start_write. A partial submission owns its own retry.
   BufferedWrite stage_tls_record(std::string_view data, std::chrono::milliseconds timeout);
-  bool try_flush_tls(ErrorInfo &error, bool &skip_probe);
+  bool try_flush_tls(ErrorInfo &error, bool &skip_probe, bool staging = false);
   Task<ErrorInfo> flush_tls(std::chrono::milliseconds timeout,
                             bool skip_probe = false);
 #endif
@@ -672,6 +713,17 @@ inline void remove_active(ActiveConnections &list, const Connection &connection)
   }
   list.pop_back();
 }
+
+// A pending write only needs a reason and the libuv status. Build a
+// full ErrorInfo with a diagnostic string only when the caller needs it.
+struct WriteStatus {
+  enum Failure { none, closed, busy, start_failed, failed, timeout, cancelled };
+  Failure failure{none};
+  int status{0};
+
+  explicit operator bool() const noexcept { return failure != none; }
+  ErrorInfo error() const;
+};
 
 struct WriteAwaiter {
   // A queued TLS fallback already owns the unsent suffix, starting at zero.
@@ -699,18 +751,29 @@ struct WriteAwaiter {
   std::chrono::milliseconds timeout;
   std::unique_ptr<uv_write_t> request;
   std::coroutine_handle<> continuation;
-  ErrorInfo result;
+  WriteStatus result;
   std::size_t offset;
   std::array<char, 7> chunk_header;
   unsigned char chunk_header_size{0};
 
-  // Only large blocks already destined for the write queue use three buffers.
+  // Larger chunks can carry the header and terminator as separate buffers.
   static constexpr std::size_t chunk_threshold = 16 * 1024;
+  static constexpr std::size_t probe_payload = 256 * 1024;
+  static constexpr std::size_t probe_limit = probe_payload + 512;
   void queue_chunk();
+  bool probe_stream(bool chunked);
+  bool probe_event(std::string_view prefix, bool chunked, std::string &pending);
+  std::string stream_suffix(std::string_view following = {}) const;
   bool await_ready();
   bool await_suspend(std::coroutine_handle<> handle);
-  bool start();
-  ErrorInfo await_resume() { return std::move(result); }
+  bool start(uv_write_t *submission = nullptr);
+  ErrorInfo await_resume() const { return result ? result.error() : ErrorInfo{}; }
+};
+
+// Stream and WebSocket writers only report success to their caller.
+struct WriteSucceeded : WriteAwaiter {
+  using WriteAwaiter::WriteAwaiter;
+  bool await_resume() const noexcept { return !result; }
 };
 
 class Listener : public std::enable_shared_from_this<Listener> {
@@ -741,8 +804,14 @@ private:
 // One exchange owns this observer, including a fresh byte count per redirect.
 // The reader needs an owning head snapshot only for a user callback.
 struct DownloadProgress {
-  ProgressHandler update;
-  decltype(RequestOptions::on_progress) legacy;
+  using Legacy = decltype(RequestOptions::on_progress);
+  std::variant<ProgressHandler, Legacy> update;
+
+  DownloadProgress() = default;
+  explicit DownloadProgress(RequestOptions &options) {
+    if (options.on_progress) update = std::move(options.on_progress);
+    else update = std::move(options.on_download_progress);
+  }
 };
 
 struct ResponseDelivery {
@@ -762,6 +831,19 @@ struct HttpReadLimits {
   bool auto_decompress{false};
 };
 
+// Only the built-in server can consume synchronous callbacks directly.
+// Keep the public Source interface usable by existing implementations.
+struct ServerBodySource : RequestBodyStream::Source {
+  virtual Task<ErrorInfo> consume_sync(BodyConsumer consumer) = 0;
+};
+
+// The reader can lend a transport block for the duration of a synchronous
+// upload callback. Other sources use the asynchronous adapter.
+struct SyncUpload {
+  BodyConsumer consume;
+  Task<bool> operator()(std::string_view data) const;
+};
+
 struct HttpReadOptions {
   // The client or server owns the limits for the entire read, including
   // callbacks and any nested reads of compressed wire data.
@@ -772,7 +854,8 @@ struct HttpReadOptions {
   ResponseDelivery *delivery{};
   // Client validation only permits one delivery mode. The server and
   // decoders also install at most one consumer for a body.
-  using Consumer = std::variant<std::monostate, BodyConsumer, AsyncBodyConsumer>;
+  using Consumer =
+      std::variant<std::monostate, BodyConsumer, AsyncBodyConsumer, SyncUpload>;
   Consumer on_data;
   const DownloadProgress *progress{};
 
@@ -781,8 +864,10 @@ struct HttpReadOptions {
   bool report(std::uint64_t bytes, std::optional<std::uint64_t> total) const {
     if (delivery) delivery->downloaded = bytes;
     if (!progress) return true;
-    if (progress->update) return progress->update({bytes, total});
-    return !progress->legacy || progress->legacy(bytes, total.value_or(0));
+    if (const auto *callback = std::get_if<ProgressHandler>(&progress->update))
+      return !*callback || (*callback)({bytes, total});
+    const auto &legacy = std::get<DownloadProgress::Legacy>(progress->update);
+    return !legacy || legacy(bytes, total.value_or(0));
   }
 
   [[nodiscard]] bool streaming() const noexcept { return on_data.index() != 0; }
@@ -836,10 +921,17 @@ public:
     return direct() ? block_.view().substr(cursor_) : buffer.view();
   }
 
+  [[nodiscard]] bool retain() noexcept { return block_.retain(); }
   void release() noexcept { block_ = {}; }
   void restore(ReadBuffer &buffer) { save(buffer, 0); }
   void keep_tail(ReadBuffer &buffer, std::size_t body_bytes = 0) {
     save(buffer, cursor_ + body_bytes);
+  }
+
+  // Advance only after both data and progress callbacks succeed.
+  void consume(ReadBuffer &buffer, std::size_t count) {
+    if (direct()) keep_tail(buffer, count);
+    else if (count) buffer.consume(count);
   }
 
   // For a complete, fixed-length body with synchronous delivery.
@@ -877,6 +969,16 @@ Task<Result<std::string>>
 read_fixed_request_body(const std::shared_ptr<Connection> &connection,
                         ReadBuffer &buffer, RequestBodyState &state,
                         const HttpReadOptions &options, HeadInput &incoming);
+// Stream routes can hand their unencoded fields directly to the reader.
+// The source owns the state until the final callback and resumes on the loop.
+// A complete async consumer can finish inline. The caller owns the input
+// until this operation completes, even on errors or cancellation.
+ErrorAwaiter deliver_buffered(const std::shared_ptr<Connection> &connection,
+                              const HttpReadOptions &options, std::string_view bytes);
+
+Task<Result<std::string>>
+read_stream_body(const std::shared_ptr<Connection> &connection,
+                 RequestBodyState &state, const HttpReadOptions &options);
 Task<Result<std::string>>
 read_request_body(const std::shared_ptr<Connection> &connection,
                   ReadBuffer &buffer, RequestBodyState &state,
@@ -913,6 +1015,17 @@ struct TimedRead : Connection::RecordInput {
   Completion await_resume();
 };
 
+inline constexpr bool redirect_status(int status) {
+  return status == 301 || status == 302 || status == 303 || status == 307 ||
+         status == 308;
+}
+
+// A redirect or authentication challenge can require the original
+// body and a fresh copy of the consumer for another exchange.
+inline constexpr bool may_replay_request(int status) {
+  return status == 401 || redirect_status(status);
+}
+
 // The client and the standalone HTTP reader can drive the same parser
 // from their own coroutine. A complete first read needs no child task.
 class ResponseReader {
@@ -937,6 +1050,7 @@ public:
   void receive(ReadBuffer &buffer, Result<Connection::ReadChunk> &&chunk);
 
   bool has_body() const noexcept { return std::holds_alternative<Reading>(result); }
+  int body_status() const { return std::get<Reading>(result).status; }
   std::optional<Task<Result<std::string>>> start_body(
       const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
       const HttpReadOptions &options, std::string *upload);
@@ -949,7 +1063,7 @@ private:
 };
 
 // When supplied, upload belongs to the client exchange. The response
-// reader can take its storage after the final success head is accepted.
+// reader can take its storage once a final, non-replayable head is accepted.
 Task<ResponseResult> read_response(
     const std::shared_ptr<Connection> &connection, ReadBuffer &buffer,
     std::string_view request_method, const HttpReadOptions &options,
@@ -963,18 +1077,31 @@ struct OutgoingRequest {
   std::string method{"GET"};
   unsigned version{11};
   bool keep_alive{true};
+  // Only an internal transferred-byte counter observes producer writes.
+  bool count_upload_only{false};
+  bool inherit_headers{false};
   Headers headers;
   std::string body;
-  StreamHandler body_stream;
-  std::optional<std::uint64_t> body_stream_length;
+  // The operation owns this only for requests with a producer.
+  struct Stream {
+    StreamHandler produce;
+    std::optional<std::uint64_t> length;
+  };
+  Stream *stream{};
+
+  void clear_stream() noexcept {
+    if (stream) std::exchange(stream, nullptr)->produce = {};
+  }
 };
 
-// With no caller or policy fields, the writer can emit these directly
-// without first building an owning Headers container.
+// A simple client policy can lend its immutable fields to the writer
+// without growing or copying the caller's header container.
 struct DefaultRequestHeaders {
+  static constexpr std::size_t merge_limit = 64;
   const ParsedUrl *url = nullptr;
   bool auto_decompress = false;
   bool redirected = false;
+  const Headers *fields = nullptr;
 };
 
 Connection::BufferedWrite write_request(
@@ -984,6 +1111,11 @@ Connection::BufferedWrite write_request(
 Connection::BufferedWrite write_response(
     const std::shared_ptr<Connection> &connection, const Request &request,
     const Response &response, std::chrono::milliseconds timeout);
+// A file block or compressed representation can be separate from
+// response.body. The caller keeps it alive through the write.
+Connection::BufferedWrite write_response_payload(
+    const std::shared_ptr<Connection> &connection, const Request &request,
+    const Response &response, std::string_view payload, std::chrono::milliseconds timeout);
 Connection::BufferedWrite write_response_head(
     const std::shared_ptr<Connection> &connection, const Request &request,
     const Response &response, bool chunked, std::optional<std::uint64_t> content_length,
@@ -991,22 +1123,119 @@ Connection::BufferedWrite write_response_head(
 Task<ErrorInfo> write_chunk(const std::shared_ptr<Connection> &connection,
                             std::string_view data,
                             std::chrono::milliseconds timeout);
-// Optional internal fast path. A borrowed view is valid only until the
-// function returns, even if the returned task is still pending.
-struct SmallStreamSink : StreamWriter::Sink {
-  // Only the built-in response sink opts in. Match its exact type so that
-  // user-defined sinks need no hierarchy walk and keep the original ABI.
-  static inline constinit std::atomic<const std::type_info *> response_type{nullptr};
-  static constexpr std::size_t limit = 1024;
-  virtual Task<bool> write_small(std::string_view data) = 0;
+// A generated field reserves six bytes for a hexadecimal chunk header
+// and two for its terminator. A quoted JSON field also leaves room for
+// the two one-byte chunks used by its opening and closing quotes.
+struct PreparedField {
+  static constexpr std::size_t prefix = 6 + 6;
+  static constexpr std::size_t suffix = 2 + 6;
+  static constexpr std::size_t limit = 16 * 1024 - prefix - suffix;
+  char *data;
+  std::size_t size;
+  bool quoted;
+  std::size_t payload_size() const { return size + 2 * quoted; }
+  std::string_view frame(bool chunked) const;
 };
 
+// Optional internal fast path. A borrowed view is valid only until the
+// function returns, even if the returned task is still pending.
+struct BorrowedStreamSink : StreamWriter::Sink {
+  // Only the built-in sinks opt in. Matching an exact type keeps custom
+  // sinks on the owning interface without a hierarchy walk.
+  static inline constinit std::atomic<const std::type_info *> response_type{nullptr};
+  static inline constinit std::atomic<const std::type_info *> request_type{nullptr};
+  // Four hex digits and two CRLFs still fit within the TCP probe.
+  static constexpr std::size_t frame_limit = 16 * 1024 - 8;
+  static constexpr std::size_t block_limit = 64 * 1024;
+  virtual Task<bool> write_view(std::string_view data) = 0;
+
+  // An SSE line can borrow its payload directly while its fields and
+  // terminator occupy separate buffers. Otherwise use the owned writer.
+  static constexpr std::size_t event_prefix = 128;
+  static constexpr std::size_t event_blocks = 4;
+  static constexpr std::size_t event_limit = event_blocks * block_limit;
+  virtual std::optional<Task<bool>> try_event(std::string_view, std::string_view) {
+    return std::nullopt;
+  }
+
+  // Joining the quote writes must preserve the declared length, progress
+  // callbacks, chunk boundaries and the source thread's ownership contract.
+  virtual std::size_t joined_size_limit() const noexcept = 0;
+
+  template <class Fill>
+  Task<bool> generate(std::size_t size, bool quoted, Fill fill) {
+    if (size > PreparedField::limit)
+      throw std::length_error("Generated stream block is too large");
+    if (size <= 1024) return generate_field<1024>(size, quoted, fill);
+    return generate_field<PreparedField::limit>(size, quoted, fill);
+  }
+
+  static BorrowedStreamSink *get(StreamWriter::Sink *sink) noexcept {
+#ifdef __cpp_rtti
+    if (sink) {
+      const auto *type = &typeid(*sink);
+      if (type == response_type.load(std::memory_order_relaxed) ||
+          type == request_type.load(std::memory_order_relaxed))
+        return static_cast<BorrowedStreamSink *>(sink);
+    }
+#else
+    (void)sink;
+#endif
+    return nullptr;
+  }
+
+protected:
+  // On the socket loop, borrow bytes only until this call returns.
+  static Connection::BufferedWrite write_blocks(Connection &connection, std::string_view data,
+                                                 bool chunked, std::chrono::milliseconds timeout);
+
+  template <class Send>
+  static Task<bool> write_chunk(std::string_view data, Send send) {
+    if (data.size() > frame_limit) return send(data, true);
+    if (data.size() <= 1024) return write_framed<1024>(data, send);
+    return write_framed<frame_limit>(data, send);
+  }
+
+private:
+  virtual Task<bool> write_prepared(PreparedField field) = 0;
+
+  template <std::size_t N, class Fill>
+#if defined(__GNUC__) || defined(__clang__)
+  [[gnu::noinline]]
+#endif
+  Task<bool> generate_field(std::size_t size, bool quoted, Fill fill) {
+    std::array<char, PreparedField::prefix + N + PreparedField::suffix> bytes;
+    auto *data = bytes.data() + PreparedField::prefix;
+    fill(data);
+    return write_prepared({data, size, quoted});
+  }
+
+  // Keep the larger frame off the stack for ordinary small writes.
+  template <std::size_t N, class Send>
+#if defined(__GNUC__) || defined(__clang__)
+  [[gnu::noinline]]
+#endif
+  static Task<bool> write_framed(std::string_view data, Send send) {
+    char frame[N + 8];
+    static_assert(N < 0x10000);
+    auto *end = std::to_chars(frame, frame + 4, data.size(), 16).ptr;
+    *end++ = '\r';
+    *end++ = '\n';
+    std::memcpy(end, data.data(), data.size());
+    end += data.size();
+    *end++ = '\r';
+    *end++ = '\n';
+    return send({frame, static_cast<std::size_t>(end - frame)}, false);
+  }
+};
+
+unsigned char chunk_prefix(std::array<char, 7> &header, std::size_t size);
 // Prefix and terminate one nonempty producer block of at most 64 KiB.
 void frame_stream_chunk(std::string &data);
 Task<ErrorInfo> write_stream_chunk(const std::shared_ptr<Connection> &connection,
                                    std::string &data,
                                    std::chrono::milliseconds timeout);
-Task<ErrorInfo> write_last_chunk(
+Connection::BufferedWrite write_last_chunk(
     const std::shared_ptr<Connection> &connection,
     std::chrono::milliseconds timeout);
 
@@ -1035,12 +1264,17 @@ struct ServerAccess {
   // including any large values, before releasing the request.
   static void recycle(Headers &headers, Headers &spare) {
     auto &fields = headers.values_;
-    if (fields.capacity() == 0 || fields.capacity() > 12) return;
+    // A larger array can cover one smaller request. Retire it after
+    // that use so a change in traffic cannot pin excess capacity.
+    if (fields.empty() || fields.capacity() > 12 || fields.size() != fields.capacity()) return;
     fields.clear();
     spare.values_.swap(fields);
   }
+  static void append(Headers &headers, std::string_view name, std::string_view value) {
+    headers.values_.emplace_back(name, value);
+  }
   static void reserve(Headers &headers, std::size_t count, Headers *spare) {
-    if (spare && spare->values_.capacity() == count)
+    if (spare && spare->values_.capacity() >= count)
       headers.values_.swap(spare->values_);
     else
       headers.reserve(count);

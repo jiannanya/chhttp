@@ -89,6 +89,74 @@ build-bench/chhttp_benchmarks 1 memory-capacity
 build-bench/chhttp_benchmarks 1 memory-stream
 ```
 
+## Streaming uploads, multipart and response delivery
+
+The reference is `0385ff6`. Both Release builds used Apple Clang 17 on an
+M4 Max with TLS and compression enabled and LTO off. For a matching
+allocation comparison, build `chhttp_allocations` with the current
+`benchmarks/allocations.cpp` against both libraries. Pass the local test
+certificate directory for HTTPS and omit it for HTTP.
+
+Each cell shows median bytes requested through ordinary C++ `new` and
+`new[]` across both endpoints over four alternating runs. The chunked and
+fixed-length upload cases divide each request by its 2,048 writes. The
+multipart case uses one prebuilt file part and verifies its contents as
+the server consumes it. Transport read boundaries can affect the counts.
+
+| Workload | HTTP before → after | HTTPS before → after |
+|---|---:|---:|
+| GET with awaited delivery, 4 B | 1,940 → 1,321 | 1,955 → 1,321 |
+| Chunked upload, per 64 B write | 622.0 → 9.6 | 630.4 → 16.8 |
+| Multipart upload, per 512 KiB file | 1,612,128 → 531,130 | 1,607,193 → 532,516 |
+| WebSocket round trip, 32 B | 1,268 → 1,128 | 1,280 → 1,128 |
+
+Measure resident memory separately. One additional 32 KiB process-wide
+read block allows a suspended consumer to retain a block while leaving
+four available to other readers. On this build the benchmark executable's
+`__DATA` segment grew by 32 KiB and `__TEXT` grew by 128 KiB. With 128 idle
+HTTP connections after a small GET, the live heap remained at 2.72 KiB per
+connection across both endpoints. Median process peak RSS increased from
+3.91 to 4.07 MiB over 16 pairs of `memory-idle` runs at scale 2.
+
+For throughput, `compare.py --baseline-control` runs the reference twice
+in each round. The table reports the median change against the mean of
+those two runs and the median relative difference between the references.
+The file tests use loopback TCP. The other tests exercise the public APIs
+in memory, with a custom sink for the SSE writer.
+
+| Workload | Rounds × scale | Paired throughput | Baseline spread |
+|---|---:|---:|---:|
+| Static file, 1 KiB | 9 × 1 | +28.1% | 2.1% |
+| Static file, 1 MiB | 9 × 1 | +3.6% | 0.4% |
+| WebSocket message, 16 binary fragments | 12 × 4 | +22.6% | 2.9% |
+| URL encode, 1,408 unescaped bytes | 12 × 4 | +89.0% | 1.1% |
+| SSE write, 16 KiB | 12 × 4 | −3.2% | 1.8% |
+| SSE write, 16 KiB | 16 × 12 | −1.0% | 2.3% |
+
+The 16 KiB SSE result depends on the build. Across the 28 paired rounds
+above, median throughput fell by 1.6%. Including 26 earlier rounds before
+the final file read adjustment brings the decline to 2.1%. With LTO
+enabled in both builds it rose by 2.3% over 22 rounds.
+
+Two additional loopback experiments used eight pairs of fresh processes.
+
+- With the only connection busy, the client queued 8,192 GET requests.
+  Live heap per request fell from 833 to 705 bytes for plain GET and
+  from 1,025 to 769 bytes with an asynchronous body callback. Each run
+  cancelled the queue and verified that a subsequent GET succeeded.
+- Six slow readers requested 8 MiB responses with a random 1 MiB prefix
+  and automatic Zstd compression. Process peak RSS including client
+  decompression fell from 95.91 to 49.77 MiB. A response logger needs the
+  original body until delivery completes. With logging enabled, peak RSS
+  measured 95.91 and 95.98 MiB respectively.
+
+In a separate loopback test, eight concurrent 1 MiB POST requests each
+received an 8 KiB HTTP 401 response. The client suspended each callback
+on its first block until all eight reached that point. Across 26 pairs,
+median process peak RSS rose from 19.86 to 20.73 MiB. The live heap
+increase over the warmed connections fell from 8,419 to 8,407 KiB.
+Authentication retries can still need the original request bodies.
+
 ## HTTP request and connection memory
 
 Compared with `1d98dd2` on an Apple M4 Max using Apple Clang 17, Release,
