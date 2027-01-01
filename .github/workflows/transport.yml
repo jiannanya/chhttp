@@ -37,6 +37,17 @@ jobs:
         run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
       - name: Run functional, stress and property suites
         run: ctest --test-dir build -C Release --output-on-failure
+      - name: Build and run a separate consumer of the installed packages
+        run: |
+          set -eo pipefail
+          cmake --install build --config Release --prefix "$GITHUB_WORKSPACE/stage"
+          cmake -S tests/package -B consumer -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            "-DCMAKE_PREFIX_PATH=$GITHUB_WORKSPACE/stage" \
+            "-DVCPKG_INSTALLED_DIR=$GITHUB_WORKSPACE/build/vcpkg_installed" \
+            -DVCPKG_MANIFEST_MODE=OFF 2>&1 | tee consumer.log
+          cmake --build consumer --config Release 2>&1 | tee -a consumer.log
+          ctest --test-dir consumer -C Release --output-on-failure --no-tests=error
       - name: Compare to the previous revision on the same runner
         if: "!cancelled() && github.event_name == 'push' && steps.build.outcome == 'success'"
         env:
@@ -68,7 +79,7 @@ jobs:
       - name: Report build errors and failed assertions
         if: failure()
         run: |
-          for log in configure.log build.log reference.log comparison.txt build/Testing/Temporary/LastTest.log; do
+          for log in configure.log build.log consumer.log reference.log comparison.txt build/Testing/Temporary/LastTest.log; do
             if test -f "$log"; then
               awk '/CMake Error|Error: |error:|error [A-Z]+[0-9]+|undefined reference|Undefined symbols|ld: |\[FAIL\]|tests failed|Assertion/ && ++n <= 5 {
                 print "::error title=chhttp::" substr($0,1,500)
