@@ -105,7 +105,7 @@ TEST(connect_cancellation_before_and_after_start_preserves_loop_lifetime) {
 
 #ifdef CHHTTP_HAS_COMPRESSION
 TEST(compressed_responses_keep_the_encoded_bytes_for_writes_and_loggers) {
-  const std::string small(1024, 'a');
+  const std::string small_body(1024, 'a');
   std::string large(256 * 1024, 'b');
   for (std::size_t i = 0; i < large.size(); ++i)
     large[i] = static_cast<char>((i * 7 + i / 41) % 251);
@@ -113,13 +113,13 @@ TEST(compressed_responses_keep_the_encoded_bytes_for_writes_and_loggers) {
     std::atomic<int> verified{};
     chhttp::Server server({.compression_threshold = 0});
     server.get("/", [&](const auto &request, auto &response) {
-      response.body = request.headers.contains("X-Large") ? large : small;
+      response.body = request.headers.contains("X-Large") ? large : small_body;
     });
     if (log) {
       server.set_logger([&](const auto &request, const auto &response) {
         auto decoded = chhttp::detail::decompress(
             response.body, response.headers.get("Content-Encoding"), large.size());
-        if (decoded && *decoded == (request.headers.contains("X-Large") ? large : small))
+        if (decoded && *decoded == (request.headers.contains("X-Large") ? large : small_body))
           ++verified;
       });
     }
@@ -131,7 +131,7 @@ TEST(compressed_responses_keep_the_encoded_bytes_for_writes_and_loggers) {
         chhttp::Headers headers{{"Accept-Encoding", coding}};
         if (use_large) headers.set("X-Large", "yes");
         auto wire = client.get("/", std::move(headers));
-        auto expected = chhttp::detail::compress(use_large ? large : small, coding);
+        auto expected = chhttp::detail::compress(use_large ? large : small_body, coding);
         CHECK(wire && expected && wire->body == *expected);
         CHECK(wire->headers.get("Content-Encoding") == coding);
         CHECK(wire->headers.get("Content-Length") == std::to_string(expected->size()));
@@ -1106,11 +1106,14 @@ TEST(buffered_post_respects_body_limit_and_pipeline_boundaries) {
   const std::string prefix = "POST / HTTP/1.1\r\nHost: localhost\r\n";
   const auto replies = raw_http_exchange(
       server.port(), prefix + "Content-Length: 4\r\nX-ID: one\r\n\r\ndata" +
+                         prefix + "Content-Encoding: identity\r\nContent-Length: 3\r\n"
+                                  "X-ID: middle\r\n\r\nabc" +
                          prefix + "Content-Length: 2\r\nX-ID: two\r\n"
                                   "Connection: close\r\n\r\nok");
   const auto first = replies.find("data|one");
+  const auto middle = replies.find("abc|middle");
   const auto second = replies.find("ok|two");
-  CHECK(first < second && second != std::string::npos);
+  CHECK(first < middle && middle < second && second != std::string::npos);
   const auto rejected = raw_http_exchange(
       server.port(), prefix + "Content-Length: 5\r\nConnection: close\r\n\r\nextra");
   CHECK(rejected.starts_with("HTTP/1.1 413 "));
@@ -1604,9 +1607,9 @@ TEST(large_websocket_frame_ownership_masking_and_trailing_bytes) {
       for (std::size_t i = 0; i < size; ++i)
         payload[i] = static_cast<char>(i * 73 + 3);
       const auto large = frame(0x82, payload);
-      const auto small = frame(0x81, "next");
+      const auto small_frame = frame(0x81, "next");
       for (bool first : {false, true}) {
-        auto channel = reader(first ? large + small : small + large);
+        auto channel = reader(first ? large + small_frame : small_frame + large);
         auto a = channel->read().get();
         auto b = channel->read().get();
         CHECK(a && b && (first ? a : b)->data == payload && (first ? b : a)->data == "next");

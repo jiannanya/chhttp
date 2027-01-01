@@ -481,10 +481,12 @@ private:
     if (data.size() <= block_limit) {
       if (chunked_) detail::frame_stream_chunk(data);
       success = !(co_await connection_->start_write(data, timeout_));
+    } else if (chunked_) {
+      // The chunk writer borrows data across suspensions. Keep the move
+      // into the unframed writer on its own control-flow path.
+      success = !(co_await detail::write_stream_chunk(connection_, data, timeout_));
     } else {
-      success = !(co_await (chunked_
-          ? detail::write_stream_chunk(connection_, data, timeout_)
-          : connection_->write(std::move(data), timeout_)));
+      success = !(co_await connection_->write(std::move(data), timeout_));
     }
     if (!success) open_ = false;
     co_return success;
@@ -596,10 +598,13 @@ private:
       }
       buffer.consume(count);
     } else {
-      auto body = buffered && !options_.awaited()
-          ? detail::HeadInput{}.read_body(buffer, state_.content_length, options_)
-          : co_await (plain ? detail::read_stream_body(connection_, state_, options_)
-                            : detail::read_request_body(connection_, buffer, state_, options_));
+      Result<std::string> body;
+      if (buffered && !options_.awaited())
+        body = detail::HeadInput{}.read_body(buffer, state_.content_length, options_);
+      else if (plain)
+        body = co_await detail::read_stream_body(connection_, state_, options_);
+      else
+        body = co_await detail::read_request_body(connection_, buffer, state_, options_);
       if (!connection_->on_loop_thread()) co_await detail::resume_on(connection_->runtime());
       if (!body) {
         error_ = body.error();
@@ -862,6 +867,19 @@ public:
     });
   }
 
+  static bool accept_body(Request &request, Response &response, Result<std::string> &&body) {
+    if (body) {
+      request.body = std::move(*body);
+      return true;
+    }
+    const auto &error = body.error();
+    response.status = error.code == Error::body_too_large ? 413
+                    : error.code == Error::timeout ? 408 : 400;
+    response.keep_alive = false;
+    response.set_content(error.message);
+    return false;
+  }
+
   Task<void> serve(std::shared_ptr<detail::Connection> connection) {
 #ifdef CHHTTP_HAS_TLS
     if (tls_context) {
@@ -966,26 +984,19 @@ public:
             const bool fixed = !state.expect_continue && !state.chunked &&
                 (!options.auto_decompress_request ||
                  !detail::find_header(state.headers, "Content-Encoding"));
-            if (!fixed) incoming.keep_tail(buffer);
+            // Keep the synchronous, consuming read out of a conditional
+            // expression with co_await. GCC 13 can evaluate it twice.
             bool ok;
-            {
-              auto request_body = !fixed
-                ? co_await detail::read_request_body(connection, buffer, parsed.body, body_options)
-                : state.content_length.value_or(0) <= incoming.tail(buffer).size()
-                    ? incoming.read_body(buffer, state.content_length, body_options)
-                    : co_await detail::read_fixed_request_body(connection, buffer, parsed.body,
-                                                                body_options, incoming);
-              ok = static_cast<bool>(request_body);
-              if (ok) {
-                request.body = std::move(*request_body);
-              } else {
-                response.status = request_body.error().code == Error::body_too_large
-                                      ? 413
-                                      : request_body.error().code == Error::timeout ? 408
-                                                                                    : 400;
-                response.keep_alive = false;
-                response.set_content(request_body.error().message);
-              }
+            if (!fixed) {
+              incoming.keep_tail(buffer);
+              ok = accept_body(request, response, co_await detail::read_request_body(
+                  connection, buffer, parsed.body, body_options));
+            } else if (state.content_length.value_or(0) <= incoming.tail(buffer).size()) {
+              ok = accept_body(request, response,
+                               incoming.read_body(buffer, state.content_length, body_options));
+            } else {
+              ok = accept_body(request, response, co_await detail::read_fixed_request_body(
+                  connection, buffer, parsed.body, body_options, incoming));
             }
             if (!ok) {
               [[maybe_unused]] auto error = co_await detail::write_response(

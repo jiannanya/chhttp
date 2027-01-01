@@ -1268,9 +1268,11 @@ Task<Result<std::string>> read_incremental_body(
                                 : block.empty() ? buffer.view() : block.view();
       const auto count = static_cast<std::size_t>(
           std::min<std::uint64_t>(remaining, bytes.size()));
-      auto error = awaited_delivery
-                       ? co_await delivery.deliver<false>(bytes.substr(0, count), total)
-                       : deliver_now(bytes.substr(0, count), total);
+      ErrorInfo error;
+      if (awaited_delivery)
+        error = co_await delivery.deliver<false>(bytes.substr(0, count), total);
+      else
+        error = deliver_now(bytes.substr(0, count), total);
       if (error) {
         if (prefix) first->keep_tail(buffer);
         else if (until_close && block.empty()) buffer.clear();
@@ -1599,8 +1601,9 @@ Task<Result<std::string>> read_decoded_body(
     if (!encoded) co_return decode_error ? decode_error : encoded.error();
   }
   if (!state.decoder.finished()) {
-    auto error = awaited ? co_await state.feed_async({}, true)
-                         : state.decoder.feed_sync({}, true, consume);
+    ErrorInfo error;
+    if (awaited) error = co_await state.feed_async({}, true);
+    else error = state.decoder.feed_sync({}, true, consume);
     if (error) co_return error;
   }
   if (awaited) co_return std::string{};
@@ -2894,11 +2897,17 @@ read_request_body(const std::shared_ptr<Connection> &connection,
     return read_decoded_body(connection, buffer, head, options, *encoding, false,
                              BodySource::request);
   };
-  auto body = !buffered || options.awaited()
-      ? co_await start()
-      : decode ? decode_buffered(connection, buffer, options, *encoding, count,
-                                 BodySource::request)
-               : HeadInput{}.read_body(buffer, head.content_length, options);
+  // Keep the consuming fast paths separate from co_await. GCC 13 can
+  // evaluate both arms of a nested conditional when lowering the coroutine.
+  Result<std::string> body;
+  if (!buffered || options.awaited()) {
+    body = co_await start();
+  } else if (decode) {
+    body = decode_buffered(connection, buffer, options, *encoding, count,
+                           BodySource::request);
+  } else {
+    body = HeadInput{}.read_body(buffer, head.content_length, options);
+  }
   if (!connection->on_loop_thread()) co_await resume_on(connection->runtime());
   state.headers = std::move(head.headers);
   if (body && decode) {
@@ -3316,9 +3325,9 @@ private:
 
   Task<bool> write_large(std::string data, std::size_t size) {
     auto keep_alive = shared_from_this();
-    auto error = total_ ? co_await connection_->write(std::move(data), timeout_)
-                        : co_await write_stream_chunk(connection_, data, timeout_);
-    co_return account(std::move(error), size);
+    if (total_)
+      co_return account(co_await connection_->write(std::move(data), timeout_), size);
+    co_return account(co_await write_stream_chunk(connection_, data, timeout_), size);
   }
 
   std::shared_ptr<Connection> connection_;
