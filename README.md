@@ -6,8 +6,8 @@ long-running services. Its synchronous and asynchronous APIs share one
 `Task<T>` C++20 coroutine type, while `Client` is a blocking adapter over
 `AsyncClient`.
 
-By default chhttp selects the libuv backend of chtcp. The optional native
-backend uses IOCP on Windows, epoll on Linux and kqueue on macOS/FreeBSD.
+The native transport uses IOCP on Windows, epoll on Linux and kqueue on
+macOS and FreeBSD. It requires no third-party event loop.
 Connections share an event loop, so idle SSE and WebSocket connections
 do not need a dedicated operating-system thread.
 
@@ -76,12 +76,10 @@ package, set `-DCHHTTP_USE_SYSTEM_CHTCP=ON` and add its prefix to
 `CMAKE_PREFIX_PATH`. Build that package with `-DCHTCP_ENABLE_TLS=ON`
 when enabling TLS in chhttp.
 
-To build without libuv on Linux, macOS, FreeBSD or Windows, configure
-a fresh build directory with `-DCHTCP_BACKEND=native`. With the bundled
-revision, chhttp defaults to `-DCHTCP_BACKEND=libuv`. A separately
-installed chtcp package (0.2.x) uses the backend selected when it was
-built. Standalone chtcp 0.2.1 defaults to native on these platforms.
-Both backends expose the same chhttp API and support TLS and compression.
+The event loop is selected automatically for the target system. When
+upgrading, rebuild chhttp and chtcp together in a clean build directory.
+A separately installed chtcp must be 0.3.1 or a compatible 0.3.x revision
+with transport ABI 4. CMake checks this for both source and installed builds.
 
 The checked-in manifest pins dependency resolution to vcpkg. On the configured
 Windows environment:
@@ -105,7 +103,7 @@ cmake --build --preset macos
 ctest --preset macos
 ```
 
-For another generator, point CMake at vcpkg or provide libuv 1.x, OpenSSL 3,
+For another generator, point CMake at vcpkg or provide OpenSSL 3,
 zlib, Brotli and Zstd packages yourself:
 
 ```sh

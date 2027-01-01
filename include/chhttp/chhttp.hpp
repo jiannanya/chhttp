@@ -224,7 +224,7 @@ struct TaskFinalAwaiter {
 } // namespace detail
 
 // A small executor-neutral C++20 coroutine result. Network operations resume
-// on the libuv loop that owns them; get() may be used by blocking callers.
+// on the I/O loop that owns them; get() may be used by blocking callers.
 //
 // The result state lives inside the coroutine frame and is reference counted by
 // hand, so a coroutine allocates exactly one block -- the frame -- instead of a
@@ -1132,7 +1132,7 @@ struct ClientOptions {
 
 struct RequestOptions {
   // Runs before any body callback. Returning false rejects the response and
-  // closes its connection. Synchronous callbacks run on the client's libuv
+  // closes its connection. Synchronous callbacks run on the client's
   // I/O thread and therefore must return quickly.
   std::function<bool(const ResponseHead &)> on_response_head;
   std::function<bool(std::string_view)> on_data;

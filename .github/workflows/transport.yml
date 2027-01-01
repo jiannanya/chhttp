@@ -1,8 +1,5 @@
 name: HTTP transport
-on:
-  push:
-    branches: [main]
-  pull_request:
+on: [push, pull_request]
 permissions:
   contents: read
 
@@ -14,6 +11,8 @@ jobs:
         os: [ubuntu-24.04, windows-2022, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
     defaults:
       run:
         shell: bash
@@ -21,13 +20,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ matrix.os }}-${{ hashFiles('vcpkg.json') }}
       - name: Configure Release with TLS and compression
         run: |
           set -eo pipefail
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native \
+          mkdir -p .vcpkg-cache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
             "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
-            -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
+            -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON 2>&1 | tee configure.log
       - name: Build HTTP and its tests
         id: build
         run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
@@ -35,10 +39,16 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Compare to the previous revision on the same runner
         if: "!cancelled() && github.event_name == 'push' && steps.build.outcome == 'success'"
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
           set -eo pipefail
+          base=origin/main
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then base="$BEFORE"; fi
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=HEAD^; fi
+          echo "Comparing to $(git rev-parse --short "$base")" >> "$GITHUB_STEP_SUMMARY"
           mkdir previous
-          git archive HEAD^ | tar -xf - -C previous
+          git archive "$base" | tar -xf - -C previous
           cmake -S previous -B reference -DCMAKE_BUILD_TYPE=Release \
             "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
             -DCHHTTP_BUILD_TESTS=OFF -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
@@ -49,19 +59,18 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
           "$python" benchmarks/compare.py "reference/$exe" "build/$exe" --baseline-control \
             --rounds 6 --scale 1 --idle-scale 4 --cases keep-alive 8-conn 64-conn streaming echo event-wire ws-rtt \
-            | tee comparison.txt
+            2>&1 | tee comparison.txt
           sed -n '/^|/,$p' comparison.txt >> "$GITHUB_STEP_SUMMARY"
           awk -F'|' '/^\| / && $2 !~ /Case|Idle/ {printf "%s %s (spread%s) ",$2,$7,$8}
-                      /^\| Idle/ {printf "%s %s to %s ",$2,$3,$4}' comparison.txt \
+                      /^\| Idle/ {printf "%s %s to %s ",$2,$3,$4}
+                      END {print ""}' comparison.txt \
             | sed 's/^/::notice title=Paired throughput and idle memory::/'
-          echo
-
       - name: Report build errors and failed assertions
         if: failure()
         run: |
-          for log in build.log reference.log build/Testing/Temporary/LastTest.log; do
+          for log in configure.log build.log reference.log comparison.txt build/Testing/Temporary/LastTest.log; do
             if test -f "$log"; then
-              awk '/error:|error [A-Z]+[0-9]+|undefined reference|Undefined symbols|ld: |\[FAIL\]|tests failed|Assertion/ && ++n <= 5 {
+              awk '/CMake Error|Error: |error:|error [A-Z]+[0-9]+|undefined reference|Undefined symbols|ld: |\[FAIL\]|tests failed|Assertion/ && ++n <= 5 {
                 print "::error title=chhttp::" substr($0,1,500)
               }' "$log"
             fi

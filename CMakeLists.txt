@@ -1,9 +1,4 @@
 cmake_minimum_required(VERSION 3.25)
-# The vcpkg toolchain resolves manifest features during project().
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND CHTCP_BACKEND STREQUAL "native"
-   AND NOT DEFINED VCPKG_MANIFEST_NO_DEFAULT_FEATURES)
-  set(VCPKG_MANIFEST_NO_DEFAULT_FEATURES ON)
-endif()
 project(chhttp VERSION 0.4.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
@@ -21,15 +16,13 @@ option(CHHTTP_ENABLE_LTO "Compile the static library with link-time optimization
 option(CHHTTP_USE_SYSTEM_CHTCP "Use an installed chtcp package" OFF)
 if(NOT TARGET chtcp::chtcp)
   if(CHHTTP_USE_SYSTEM_CHTCP)
-    find_package(chtcp 0.2.0 CONFIG REQUIRED)
+    find_package(chtcp 0.3.1 CONFIG REQUIRED)
   else()
     include(FetchContent)
-    # Preserve chhttp's default backend independently of standalone chtcp.
-    set(CHTCP_BACKEND "libuv" CACHE STRING "Event backend (libuv or native)")
     set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
     FetchContent_Declare(chtcp
       GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
-      GIT_TAG 3b1f59a3ccf8f82a3410196fbbfcede4beccf512)
+      GIT_TAG 35e40dd55ba35b9dff12088a09f40e3f86a9da2c)
     FetchContent_MakeAvailable(chtcp)
   endif()
 endif()
@@ -37,14 +30,11 @@ get_target_property(chtcp_definitions chtcp::chtcp INTERFACE_COMPILE_DEFINITIONS
 if(CHHTTP_ENABLE_TLS AND NOT "CHTCP_HAS_TLS=1" IN_LIST chtcp_definitions)
   message(FATAL_ERROR "CHHTTP_ENABLE_TLS requires chtcp built with CHTCP_ENABLE_TLS=ON")
 endif()
-# The protocol adapter embeds transport handles. Record the backend so the
-# installed archive cannot silently link to a different handle layout.
-set(chhttp_tcp_backend libuv)
-if("CHTCP_NATIVE=1" IN_LIST chtcp_definitions)
-  set(chhttp_tcp_backend native)
-endif()
-if(DEFINED CHTCP_BACKEND AND NOT CHTCP_BACKEND STREQUAL chhttp_tcp_backend)
-  message(FATAL_ERROR "Selected chtcp uses ${chhttp_tcp_backend}, requested ${CHTCP_BACKEND}")
+# The HTTP adapter embeds private socket state. Check its layout even if
+# the parent already supplied a target instead of using find_package.
+get_target_property(chhttp_tcp_abi chtcp::chtcp CHTCP_TRANSPORT_ABI)
+if(NOT chhttp_tcp_abi STREQUAL "4")
+  message(FATAL_ERROR "This chhttp revision requires chtcp 0.3.1 with transport ABI 4")
 endif()
 find_package(OpenSSL REQUIRED)
 

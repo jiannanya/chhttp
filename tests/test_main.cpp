@@ -5442,9 +5442,9 @@ TEST(large_tls_buffered_and_streamed_bodies_preserve_integrity) {
 #endif
 
 // Verifies that a host name resolving to several addresses falls back to a
-// later candidate instead of failing on the first unreachable one. libuv binds a
-// socket to a single address family, so this also exercises rebuilding the
-// transport for the remaining family.
+// later candidate if the first one is unreachable. Each socket belongs to
+// one address family, so this also exercises creating a new socket when
+// the next address uses a different family.
 TEST(connect_falls_back_to_a_reachable_resolved_address) {
   chhttp::Server server;
   server.get("/", [](const auto &, auto &response) { response.body = "ipv6"; });

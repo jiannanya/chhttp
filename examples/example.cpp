@@ -3,7 +3,7 @@
 #include <iostream>
 
 int main() {
-  // start() is non-blocking. The Server owns its libuv loop and worker pool.
+  // start() is non-blocking. The Server owns its I/O loop and worker pool.
   chhttp::Server server;
 
   // Named path parameters are percent-decoded before the handler sees them.
