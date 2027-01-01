@@ -75,6 +75,10 @@ public:
   [[nodiscard]] bool large_for_idle() const noexcept {
     return storage_.capacity() > 4 * 1024;
   }
+  void trim_if_idle() noexcept {
+    // Moving an empty string into storage_ can retain its heap allocation.
+    if (empty() && large_for_idle()) std::string{}.swap(storage_);
+  }
   void append(std::string bytes) {
     if (empty()) {
       storage_ = std::move(bytes);
@@ -335,9 +339,7 @@ struct HttpTransport {
     bool needs_cleanup(bool secure) const {
       return http_input.empty() && (secure || http_input.large_for_idle());
     }
-    void trim() {
-      if (http_input.empty() && http_input.large_for_idle()) http_input = {};
-    }
+    void trim() { http_input.trim_if_idle(); }
   };
   struct Activity { std::atomic_bool in_request{false}; };
   struct Index { std::size_t slot{0}; };
