@@ -2439,6 +2439,13 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     CHECK(SSL_get_mode(pair.sender->ssl_) == server_mode);
     CHECK(SSL_get_mode(pair.receiver->ssl_) == client_mode);
     SSL_clear_mode(pair.receiver->ssl_, SSL_MODE_RELEASE_BUFFERS);
+    // A server can wait for the first request before any application
+    // bytes arrive. Empty probes must leave the first actual read armed.
+    chhttp::detail::Connection::ReadChunk empty;
+    for (int i = 0; i < 2; ++i) {
+      CHECK(pair.sender->read_tls_record(empty, true) == SSL_ERROR_WANT_READ);
+      CHECK(empty.empty() && pair.sender->trim_first_read_ && pair.sender->trim_first_idle_);
+    }
     pair.limit_buffers();
     const auto send_records = [&]() -> chhttp::Task<void> {
       for (std::size_t position = 0; position < payload.size(); position += 4096) {
@@ -2562,10 +2569,15 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     CHECK(!(co_await std::move(forward)) && received == block);
     auto held_record = co_await pair.sender->read(timeout);
     CHECK(held_record && held_record->view() == "held");
+    CHECK(!pair.sender->trim_first_read_ && pair.sender->trim_first_idle_);
 
     pair.sender->schedule_idle_cleanup();
     pair.receiver->schedule_idle_cleanup();
     CHECK(pair.sender->cleanup_scheduled_ && pair.receiver->cleanup_scheduled_);
+    CHECK(pair.sender->trim_first_read_ && !pair.sender->trim_first_idle_);
+    CHECK(pair.sender->read_tls_record(empty, true) == SSL_ERROR_WANT_READ);
+    CHECK(!pair.sender->trim_first_read_ && !pair.sender->trim_first_idle_);
+    CHECK(!pair.receiver->trim_first_read_ && !pair.receiver->trim_first_idle_);
 
     // Place complete records directly in the peer's input BIO to make the
     // buffered path independent of how the OS splits TCP packets.
