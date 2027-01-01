@@ -24,18 +24,27 @@ if(NOT TARGET chtcp::chtcp)
     find_package(chtcp 0.2.0 CONFIG REQUIRED)
   else()
     include(FetchContent)
+    # Preserve chhttp's default backend independently of standalone chtcp.
+    set(CHTCP_BACKEND "libuv" CACHE STRING "Event backend (libuv or native)")
     set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
     FetchContent_Declare(chtcp
       GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
-      GIT_TAG 6f8a81d4635ed80c6101981d655b88286d72fd35)
+      GIT_TAG 16632ecd43f6ca35a94cdcce483818949a35a746)
     FetchContent_MakeAvailable(chtcp)
   endif()
 endif()
-if(CHHTTP_ENABLE_TLS)
-  get_target_property(chtcp_definitions chtcp::chtcp INTERFACE_COMPILE_DEFINITIONS)
-  if(NOT "CHTCP_HAS_TLS=1" IN_LIST chtcp_definitions)
-    message(FATAL_ERROR "CHHTTP_ENABLE_TLS requires chtcp built with CHTCP_ENABLE_TLS=ON")
-  endif()
+get_target_property(chtcp_definitions chtcp::chtcp INTERFACE_COMPILE_DEFINITIONS)
+if(CHHTTP_ENABLE_TLS AND NOT "CHTCP_HAS_TLS=1" IN_LIST chtcp_definitions)
+  message(FATAL_ERROR "CHHTTP_ENABLE_TLS requires chtcp built with CHTCP_ENABLE_TLS=ON")
+endif()
+# The protocol adapter embeds transport handles. Record the backend so the
+# installed archive cannot silently link to a different handle layout.
+set(chhttp_tcp_backend libuv)
+if("CHTCP_NATIVE=1" IN_LIST chtcp_definitions)
+  set(chhttp_tcp_backend native)
+endif()
+if(DEFINED CHTCP_BACKEND AND NOT CHTCP_BACKEND STREQUAL chhttp_tcp_backend)
+  message(FATAL_ERROR "Selected chtcp uses ${chhttp_tcp_backend}, requested ${CHTCP_BACKEND}")
 endif()
 find_package(OpenSSL REQUIRED)
 

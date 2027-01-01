@@ -6,10 +6,10 @@ long-running services. Its synchronous and asynchronous APIs share one
 `Task<T>` C++20 coroutine type, while `Client` is a blocking adapter over
 `AsyncClient`.
 
-The default chtcp backend uses libuv with IOCP on Windows, epoll on Linux
-and kqueue on macOS/BSD. An optional native backend calls epoll or kqueue
-directly. Connections share an event loop, so idle SSE and WebSocket
-connections do not need a dedicated operating-system thread.
+By default chhttp selects the libuv backend of chtcp. The optional native
+backend uses IOCP on Windows, epoll on Linux and kqueue on macOS/FreeBSD.
+Connections share an event loop, so idle SSE and WebSocket connections
+do not need a dedicated operating-system thread.
 
 The HTTP/1.x protocol layer is implemented by chhttp itself. It includes the
 incremental request/response parser, serializer, message framing, Chunked and
@@ -76,11 +76,12 @@ package, set `-DCHHTTP_USE_SYSTEM_CHTCP=ON` and add its prefix to
 `CMAKE_PREFIX_PATH`. Build that package with `-DCHTCP_ENABLE_TLS=ON`
 when enabling TLS in chhttp.
 
-To build without libuv on Linux or macOS, pass `-DCHTCP_BACKEND=native`
-to CMake in a fresh build directory. The default remains
-`-DCHTCP_BACKEND=libuv`. When using an installed chtcp package (0.2.x),
-choose the backend when building that package. Both backends expose
-the same chhttp API and support TLS and compression.
+To build without libuv on Linux, macOS, FreeBSD or Windows, configure
+a fresh build directory with `-DCHTCP_BACKEND=native`. With the bundled
+revision, chhttp defaults to `-DCHTCP_BACKEND=libuv`. A separately
+installed chtcp package (0.2.x) uses the backend selected when it was
+built. Standalone chtcp 0.2.1 defaults to native on these platforms.
+Both backends expose the same chhttp API and support TLS and compression.
 
 The checked-in manifest pins dependency resolution to vcpkg. On the configured
 Windows environment:
