@@ -30,7 +30,9 @@ For noisy cases, use `--baseline-control` to run the reference twice per round
 and rotate all three executions. The paired change compares the candidate with
 the mean of the two reference rates in each round, then takes the median. The
 baseline spread reports the median relative difference between those reference
-runs.
+runs. Add `--idle-scale 4` to compare median process resident memory while
+256 HTTP connections are idle. This measures both endpoints on the same
+machine. The idle summary is separate from the timed samples in the JSON file.
 
 | Selector | Workload |
 |---|---|

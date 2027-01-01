@@ -17,6 +17,8 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--scale", type=int, default=2)
+    parser.add_argument("--idle-scale", type=int, default=0,
+                        help="Also compare resident memory with N x 64 idle TCP pairs")
     parser.add_argument("--baseline-control", action="store_true",
                         help="Run the baseline twice per round to measure baseline spread")
     parser.add_argument("--cases", nargs="+", default=[
@@ -29,6 +31,8 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or args.scale < 1:
         parser.error("rounds and scale must be positive")
+    if args.idle_scale < 0:
+        parser.error("idle scale must be non-negative")
     pattern = re.compile(
         r"^(.*?)\s+(\d+) ops/s\s+wall\s+([\d.]+) us\s+"
         r"user\s+([\d.]+) us\s+sys\s+([\d.]+) us$", re.MULTILINE)
@@ -107,6 +111,28 @@ def main():
             control = f" {change * 100:+.1f}% | {spread * 100:.1f}% |"
         print(f"| {name} | {old['ops']:.0f} | {new['ops']:.0f} | "
               f"{(new['ops'] / old['ops'] - 1) * 100:+.1f}% | {cpu} |{control}")
+
+    if args.idle_scale:
+        compare_idle(orders, args.rounds, args.idle_scale)
+
+
+def compare_idle(orders, rounds, scale):
+    # Both ends live in this process. Compare the whole idle resident set,
+    # including the loop itself, even on platforms without heap statistics.
+    samples = {"baseline": [], "candidate": [], "control": []}
+    for index in range(rounds):
+        for label, executable in orders[index % len(orders)]:
+            result = subprocess.run([str(executable.resolve()), str(scale), "memory-idle"],
+                                    check=True, capture_output=True, text=True, timeout=300)
+            match = re.search(r"^\s+all idle\s+([\d.]+) MiB", result.stdout, re.MULTILINE)
+            if not match or float(match[1]) <= 0:
+                raise RuntimeError(f"No idle resident measurement: {result.stdout}")
+            samples[label].append(float(match[1]))
+    old = statistics.median(samples["baseline"] + samples["control"])
+    new = statistics.median(samples["candidate"])
+    print("\n| Case | Baseline MiB | Candidate MiB | Change |")
+    print("|---|---:|---:|---:|")
+    print(f"| Idle RSS ({64 * scale} pairs) | {old:.2f} | {new:.2f} | {(new / old - 1)*100:+.1f}% |")
 
 
 if __name__ == "__main__":

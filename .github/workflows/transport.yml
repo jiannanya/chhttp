@@ -1,0 +1,62 @@
+name: HTTP transport
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Build Release with TLS and compression
+        run: |
+          set -eo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCHTCP_BACKEND=native \
+            "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
+          cmake --build build --config Release --parallel 4
+      - name: Run functional, stress and property suites
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Report failed assertions
+        if: failure()
+        run: |
+          log=build/Testing/Temporary/LastTest.log
+          if test -f "$log"; then
+            awk '/\[FAIL\]|tests failed|ERROR:|Assertion/ {print "::error title=chhttp::" $0}' "$log"
+          fi
+      - name: Compare to the previous revision on the same runner
+        if: github.event_name == 'push'
+        run: |
+          set -eo pipefail
+          mkdir previous
+          git archive HEAD^ | tar -xf - -C previous
+          cmake -S previous -B reference -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DCHHTTP_BUILD_TESTS=OFF -DCHHTTP_BUILD_EXAMPLES=OFF -DCHHTTP_BUILD_BENCHMARKS=ON
+          cmake --build reference --config Release --parallel 4 --target chhttp_benchmarks
+          exe=chhttp_benchmarks
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=Release/chhttp_benchmarks.exe; fi
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" benchmarks/compare.py "reference/$exe" "build/$exe" --baseline-control \
+            --rounds 6 --scale 1 --idle-scale 4 --cases keep-alive 8-conn 64-conn streaming echo event-wire ws-rtt \
+            | tee comparison.txt
+          sed -n '/^|/,$p' comparison.txt >> "$GITHUB_STEP_SUMMARY"
+          awk -F'|' '/^\| / && $2 !~ /Case|Idle/ {printf "%s %s (spread%s) ",$2,$7,$8}
+                      /^\| Idle/ {printf "%s %s to %s ",$2,$3,$4}' comparison.txt \
+            | sed 's/^/::notice title=Paired throughput and idle memory::/'
+          echo
