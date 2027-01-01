@@ -433,16 +433,30 @@ public:
       if (!write.frame) return detail::CompletedWrite::success();
       return finish_write(std::move(write));
     }
-    detail::WriteSucceeded probe{connection_.get(), data, timeout_};
-    if (probe.probe_stream(unframed)) {
+    if (!unframed) {
+      // The bytes already have their wire representation. A synchronous
+      // probe needs only an offset and status, even for a short write.
+      std::size_t offset = 0;
+      detail::Transport::WriteStatus error;
+      const auto head = data.substr(0, detail::WriteAwaiter::probe_payload);
+      const auto state = detail::Transport::probe_tcp_write(*connection_, head, offset, error);
+      if (!error) {
+        if (state == chtcp::detail::WriteProbe::complete && offset == data.size())
+          return detail::CompletedWrite::success();
+        if (owned) return queue_write(std::move(*owned), offset, false);
+        return queue_write(std::string(data.substr(offset)), 0, false);
+      }
+    } else {
+      detail::WriteSucceeded probe{connection_.get(), data, timeout_};
+      if (!probe.probe_stream(true)) {
+        if (probe.offset) return queue_write(probe.stream_suffix(), 0, false);
+        if (owned) return queue_write(std::move(*owned), 0, true);
+        return queue_write(std::string(data), 0, true);
+      }
       if (probe.await_resume()) return detail::CompletedWrite::success();
-      open_ = false;
-      return completed(false);
     }
-    if (owned && (!unframed || !probe.offset))
-      return queue_write(std::move(*owned), probe.offset, unframed);
-    if (unframed && probe.offset == 0) return queue_write(std::string(data), 0, true);
-    return queue_write(probe.stream_suffix(), 0, false);
+    open_ = false;
+    return completed(false);
   }
 
   Task<bool> flush() override { return completed(open()); }

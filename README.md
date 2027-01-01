@@ -78,7 +78,7 @@ when enabling TLS in chhttp.
 
 The event loop is selected automatically for the target system. When
 upgrading, rebuild chhttp and chtcp together in a clean build directory.
-A separately installed chtcp must be 0.3.3 or a compatible 0.3.x revision
+A separately installed chtcp must be 0.3.4 or a compatible 0.3.x revision
 with transport ABI 4. CMake checks this for both source and installed builds.
 
 The checked-in manifest pins dependency resolution to vcpkg. On the configured
