@@ -61,6 +61,7 @@ machine. The idle summary is separate from the timed samples in the JSON file.
 | `ws-large` | 65,535 to 65,537 B, 80, 128, 300, 512 and 513 KiB, and 1 MiB text message round trips over TCP |
 | `small-file` | 1 KiB mounted file over loopback TCP |
 | `streaming` | 32-byte chunked response writes over loopback TCP |
+| `tls-streaming` | 64 B and 16 KiB response writes over four concurrent HTTPS connections |
 | `keep-alive`, `1-conn`, `8-conn`, `64-conn` | TCP request round trips |
 | `static`, `echo`, `routing` | Files, buffered bodies, route-table lookup |
 | `memory-idle`, `memory-body` | Idle HTTP connections after a small GET or a 24 KiB POST with a matching response |
@@ -79,14 +80,17 @@ per unit of scale. Two concurrent batches verify response contents and compare
 the sets of peer ports to confirm connection reuse. The large-body and HTTPS
 cases wait 350 ms before the idle sample. For HTTPS, supply a directory with
 `cert.pem` and `key.pem` for a local test certificate valid for IP 127.0.0.1.
-The client trusts that certificate for this test. The TLS case runs only when
-selected explicitly.
+The client trusts that certificate for this test. The HTTPS cases run only
+when selected explicitly. The streaming case sends two warm-up batches before
+timing the writes and checking every response. Compare user CPU time per
+block as well as throughput to catch repeated TLS buffer allocations.
 
 ```sh
 build-bench/chhttp_benchmarks 4 memory-idle
 build-bench/chhttp_benchmarks 4 memory-body
 build-bench/chhttp_benchmarks 4 memory-tls /path/to/test-certificate
 build-bench/chhttp_benchmarks 4 memory-tls-body /path/to/test-certificate
+build-bench/chhttp_benchmarks 3 tls-streaming /path/to/test-certificate
 build-bench/chhttp_benchmarks 1 memory-capacity
 build-bench/chhttp_benchmarks 1 memory-stream
 ```

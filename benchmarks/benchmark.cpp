@@ -1043,6 +1043,57 @@ void benchmark_parameter_routes(std::size_t iterations) {
   measurement.report("64 routes sharing a parameter", static_cast<double>(iterations));
 }
 
+void configure_tls(chhttp::ServerOptions &server, chhttp::ClientOptions &client,
+                   const std::filesystem::path &directory) {
+  server.tls = chhttp::TlsServerOptions{.certificate_file = directory / "cert.pem",
+                                        .private_key_file = directory / "key.pem"};
+  client.tls.ca_file = directory / "cert.pem";
+  client.tls.use_system_certificates = false;
+}
+
+#ifdef CHHTTP_HAS_TLS
+// Compare active records separately from handshake and idle costs. Multiple
+// concurrent connections exercise buffer reuse on a shared event loop.
+void benchmark_tls_streaming(std::size_t batches, const char *directory,
+                             std::size_t block_size, std::size_t blocks) {
+  constexpr std::size_t connections = 4;
+  chhttp::ServerOptions options;
+  chhttp::ClientOptions client_options;
+  configure_tls(options, client_options, directory);
+  options.auto_compress_response = false;
+  options.keep_alive_max_requests = batches + 2;
+  client_options.max_connections_per_origin = connections;
+  client_options.connection_pool_size = connections;
+  const std::string block(block_size, 's');
+  const std::string expected(block_size * blocks, 's');
+  chhttp::Server server(options);
+  server.get("/stream", [&](const auto &, auto &response) {
+    response.set_stream("application/octet-stream",
+        [&](chhttp::StreamWriter &writer) -> chhttp::Task<void> {
+          for (std::size_t i = 0; i < blocks; ++i) require(co_await writer.write(block));
+        });
+  });
+  require(server.start("127.0.0.1", 0));
+  chhttp::AsyncClient client("https://127.0.0.1:" + std::to_string(server.port()), client_options);
+  const auto batch = [&] {
+    std::vector<chhttp::Task<chhttp::ResponseResult>> pending;
+    pending.reserve(connections);
+    for (std::size_t i = 0; i < connections; ++i) pending.push_back(client.get("/stream"));
+    for (auto &task : pending) {
+      auto response = task.get();
+      require(response && response->status == 200 && response->body == expected);
+    }
+  };
+  batch();
+  batch();
+  Measurement measurement;
+  for (std::size_t i = 0; i < batches; ++i) batch();
+  measurement.report("HTTPS stream " + std::to_string(block_size) + " B (4 connections)",
+                     static_cast<double>(batches) * connections * blocks);
+  server.stop();
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Memory: what a keep-alive connection costs while it is open. Both ends of the
 // loopback pair are in this process, so the delta covers the server session and
@@ -1054,13 +1105,7 @@ void benchmark_idle_connections(std::size_t connections, bool large = false,
   chhttp::ServerOptions options;
   options.auto_compress_response = false;
   chhttp::ClientOptions client_options;
-  if (tls_directory) {
-    const std::filesystem::path directory(tls_directory);
-    options.tls = chhttp::TlsServerOptions{.certificate_file = directory / "cert.pem",
-                                          .private_key_file = directory / "key.pem"};
-    client_options.tls.ca_file = directory / "cert.pem";
-    client_options.tls.use_system_certificates = false;
-  }
+  if (tls_directory) configure_tls(options, client_options, tls_directory);
   chhttp::Server server(options);
   std::atomic_size_t arrived{0};
   require(connections > 0);
@@ -1345,6 +1390,7 @@ int main(int argc, char **argv) {
                 "  memory-capacity  retained string capacity for buffered responses\n"
                 "  memory-body  idle connections after 24 KiB uploads and responses\n"
 #ifdef CHHTTP_HAS_TLS
+                "  tls-streaming  concurrent 64 B and 16 KiB HTTPS writes (pass certificate directory)\n"
                 "  memory-tls   HTTPS idle connections (pass cert.pem/key.pem directory as third argument)\n"
                 "  memory-tls-body  HTTPS idle connections after 24 KiB uploads and responses\n"
 #endif
@@ -1446,12 +1492,17 @@ int main(int argc, char **argv) {
   if (selected("memory-capacity")) benchmark_body_capacity();
   if (selected("memory-body")) benchmark_idle_connections(64 * scale, true);
 #ifdef CHHTTP_HAS_TLS
-  if (selector == "memory-tls" || selector == "memory-tls-body") {
+  if (selector == "memory-tls" || selector == "memory-tls-body" || selector == "tls-streaming") {
     if (argc < 4) {
       std::fprintf(stderr, "%s requires a certificate directory\n", argv[2]);
       return 2;
     }
-    benchmark_idle_connections(64 * scale, selector == "memory-tls-body", argv[3]);
+    if (selector == "tls-streaming") {
+      benchmark_tls_streaming(16 * scale, argv[3], 64, 1024);
+      benchmark_tls_streaming(16 * scale, argv[3], 16 * 1024, 64);
+    } else {
+      benchmark_idle_connections(64 * scale, selector == "memory-tls-body", argv[3]);
+    }
   }
 #endif
   if (selected("memory-stream"))
