@@ -1,7 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(chtcp 0.3.5 CONFIG)
+find_dependency(chtcp 0.3.6 CONFIG)
 get_target_property(_chhttp_tcp_defs chtcp::chtcp INTERFACE_COMPILE_DEFINITIONS)
 get_target_property(_chhttp_tcp_abi chtcp::chtcp CHTCP_TRANSPORT_ABI)
 if(NOT _chhttp_tcp_abi STREQUAL "@chhttp_tcp_abi@")

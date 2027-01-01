@@ -2585,6 +2585,7 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     co_await chhttp::sleep_for(std::chrono::milliseconds(350));
     co_await chhttp::detail::resume_on(pair.runtime);
     CHECK(!pair.sender->cleanup_scheduled_ && !pair.receiver->cleanup_scheduled_);
+    CHECK(pair.receiver->trim_first_read_ && pair.receiver->trim_first_idle_);
     CHECK(BIO_ctrl_pending(input) == pending_bytes);
     CHECK(BIO_ctrl_pending(output) == 0);
     CHECK(storage_of(output)->max < chhttp::detail::tls_record_size);
@@ -2594,6 +2595,7 @@ TEST(tls_small_records_preserve_bytes_when_a_socket_write_queues) {
     CHECK(first_read.await_ready() && !first_read.frame);
     auto first_record = co_await std::move(first_read);
     CHECK(first_record && first_record->view() == "one");
+    CHECK(!pair.receiver->trim_first_read_ && pair.receiver->trim_first_idle_);
     auto result = co_await pair.receiver->start_read(timeout, true, &stop_after_read);
     CHECK(!result && result.error().code == chhttp::Error::cancelled && checks == 2);
     auto last_read = pair.receiver->start_read(timeout, false);

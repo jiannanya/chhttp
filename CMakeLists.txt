@@ -16,13 +16,13 @@ option(CHHTTP_ENABLE_LTO "Compile the static library with link-time optimization
 option(CHHTTP_USE_SYSTEM_CHTCP "Use an installed chtcp package" OFF)
 if(NOT TARGET chtcp::chtcp)
   if(CHHTTP_USE_SYSTEM_CHTCP)
-    find_package(chtcp 0.3.5 CONFIG REQUIRED)
+    find_package(chtcp 0.3.6 CONFIG REQUIRED)
   else()
     include(FetchContent)
     set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
     FetchContent_Declare(chtcp
       GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
-      GIT_TAG fbea8f0f6044f7b4c3fd8339ccadef937a446f34)
+      GIT_TAG 20e1e17058ffbb00da3d2ce6c927b68cba1f48c5)
     FetchContent_MakeAvailable(chtcp)
   endif()
 endif()
@@ -34,7 +34,7 @@ endif()
 # the parent already supplied a target instead of using find_package.
 get_target_property(chhttp_tcp_abi chtcp::chtcp CHTCP_TRANSPORT_ABI)
 if(NOT chhttp_tcp_abi STREQUAL "4")
-  message(FATAL_ERROR "This chhttp revision requires chtcp 0.3.5 with transport ABI 4")
+  message(FATAL_ERROR "This chhttp revision requires chtcp 0.3.6 with transport ABI 4")
 endif()
 find_package(OpenSSL REQUIRED)
 
