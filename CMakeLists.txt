@@ -29,7 +29,7 @@ if(NOT TARGET chtcp::chtcp)
     set(CHTCP_ENABLE_TLS ${CHHTTP_ENABLE_TLS})
     FetchContent_Declare(chtcp
       GIT_REPOSITORY https://github.com/jiannanya/chtcp.git
-      GIT_TAG b183ea006b1c7c8a6726b57bbb1755805343c472)
+      GIT_TAG 3b1f59a3ccf8f82a3410196fbbfcede4beccf512)
     FetchContent_MakeAvailable(chtcp)
   endif()
 endif()
