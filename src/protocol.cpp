@@ -1615,13 +1615,11 @@ struct HeadOverride {
   struct Name {
     std::string_view text;
     Name() = default;
-    consteval Name(std::string_view name) : text(name) {
+    explicit consteval Name(std::string_view name) : text(name) {
       if (name.empty()) throw "Empty override name";
       for (unsigned char ch : name)
         if (!token_characters[ch]) throw "Invalid override name";
     }
-    template <std::size_t N>
-    consteval Name(const char (&s)[N]) : Name(std::string_view(s, N - 1)) {}
   };
   Name name;
   std::string_view bytes;
@@ -1648,7 +1646,8 @@ using LengthDigits = std::array<char, std::numeric_limits<std::uint64_t>::digits
 
 HeadOverride content_length_field(LengthDigits &digits, std::uint64_t length) {
   const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), length).ptr;
-  return {"Content-Length", {digits.data(), static_cast<std::size_t>(end - digits.data())}};
+  constexpr HeadOverride::Name name{"Content-Length"};
+  return {name, {digits.data(), static_cast<std::size_t>(end - digits.data())}};
 }
 
 // Small heads borrow a scratch buffer until start_head returns. Retain
@@ -3514,10 +3513,12 @@ Connection::BufferedWrite write_request(
   std::array<char, 264> host;
   std::string fallback;
   if (defaults.url) {
-    overrides[override_count++] = {"Host", defaults.url->authority(host, fallback)};
+    constexpr HeadOverride::Name host_name{"Host"};
+    overrides[override_count++] = {host_name, defaults.url->authority(host, fallback)};
 #ifdef CHHTTP_HAS_COMPRESSION
     if (defaults.auto_decompress && !contains("Accept-Encoding")) {
-      overrides[override_count++] = {"Accept-Encoding", accepted_encodings};
+      constexpr HeadOverride::Name encoding_name{"Accept-Encoding"};
+      overrides[override_count++] = {encoding_name, accepted_encodings};
       // Replacing Host on a redirect would move it behind Accept-Encoding.
       if (defaults.redirected) std::swap(overrides[0], overrides[1]);
     }
@@ -3954,9 +3955,12 @@ static Result<SerializedHead> websocket_upgrade_head(
     return ErrorInfo{Error::websocket_handshake, "Invalid Sec-WebSocket-Key"};
 
   const auto accept = websocket_accept(*key);
+  constexpr HeadOverride::Name accept_name{"Sec-WebSocket-Accept"};
+  constexpr HeadOverride::Name protocol_name{"Sec-WebSocket-Protocol"};
   const HeadOverride fields[] = {
-      {"Upgrade", "websocket"}, {"Connection", "Upgrade"},
-      {"Sec-WebSocket-Accept", accept}, {"Sec-WebSocket-Protocol", subprotocol}};
+      HeadOverride::line("Upgrade: websocket\r\n"),
+      HeadOverride::line("Connection: Upgrade\r\n"),
+      {accept_name, accept}, {protocol_name, subprotocol}};
   return serialize_head({"HTTP/1.1 101 Switching Protocols"}, {},
                         {fields, subprotocol.empty() ? 3u : 4u});
 }
